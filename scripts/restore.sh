@@ -7,13 +7,16 @@
 set -euo pipefail
 BACKUP_DIR_ARG=""
 PROJECT="sumaiboard-restore"
+ALLOW_LEGACY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --backup) BACKUP_DIR_ARG="$2"; shift 2;;
     --project) PROJECT="$2"; shift 2;;
+    --allow-legacy) ALLOW_LEGACY=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+export ALLOW_LEGACY
 [ -n "$BACKUP_DIR_ARG" ] || { echo "--backup is required" >&2; exit 2; }
 case "$PROJECT" in
   *-restore) ;;
@@ -30,15 +33,45 @@ mkdir -p /run/lock
 exec 9>"/run/lock/sumaiboard-${RESTORE_DEPLOYMENT_ID}.lock"
 flock -w 600 9 || { echo "could not acquire deployment lock" >&2; exit 1; }
 
-# Manifest format gate (M-10-R1): format >= 2 backups MUST carry the
-# complete frozen verification evidence set; a missing, empty or illegal
-# field is a hard refusal. Legacy generations are recognised ONLY by the
-# explicit manifest_format field (< 2 or absent), never by silently
-# skipping whichever fields happen to be missing.
+# Restore-target lock (M-12-R1a): the restore stack's fixed resource
+# names (-restore containers/volumes/networks) are shared by EVERY
+# restore regardless of source deployment, so all restores serialise on
+# one dedicated target lock in addition to the per-deployment lock
+# above. Two restores from different source deployments can no longer
+# operate on the same restore target concurrently.
+exec 8>"/run/lock/sumaiboard-restore-target.lock"
+flock -w 600 8 || { echo "could not acquire restore-target lock" >&2; exit 1; }
+
+# Manifest format gate (M-10-R1 + round-4 M-10-R1a): format >= 2 backups
+# MUST carry the complete frozen verification evidence set; a missing,
+# empty or illegal evidence field is a hard refusal. A backup must never
+# downgrade ITSELF to legacy: a missing manifest_format field is a hard
+# refusal by default, and an illegal value is refused unconditionally.
+# Historical (legacy) restores are possible only through the explicit
+# legacy mode: --allow-legacy AND LEGACY_RESTORE_BACKUP_ID exactly
+# matching the manifest backup_id (trusted-source confirmation by the
+# operator).
 MANIFEST_FORMAT=$(python3 - "$BACKUP_DIR_ARG/manifest.json" <<'PYEOF'
-import json, re, sys
+import json, os, re, sys
 m = json.load(open(sys.argv[1]))
-fmt = m.get("manifest_format") or 1
+allow_legacy = os.environ.get("ALLOW_LEGACY") == "1"
+confirm_id = os.environ.get("LEGACY_RESTORE_BACKUP_ID", "")
+def legacy_confirmed():
+    return allow_legacy and bool(confirm_id) and confirm_id == m.get("backup_id")
+raw = m.get("manifest_format")
+if raw is None:
+    if not legacy_confirmed():
+        raise SystemExit("manifest_format missing - refusing restore (M-10-R1a): a backup must not downgrade itself to legacy by omitting the format field; historical restores require --allow-legacy plus LEGACY_RESTORE_BACKUP_ID matching the manifest backup_id")
+    fmt = 1
+    print("manifest_format missing: accepted as legacy ONLY via explicit legacy mode with backup_id source confirmation (M-10-R1a)", file=sys.stderr)
+elif isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+    raise SystemExit(f"manifest_format illegal ({raw!r}) - refusing restore (M-10-R1a)")
+elif raw < 2:
+    if not legacy_confirmed():
+        raise SystemExit("legacy-format backup - refusing restore without explicit legacy mode (--allow-legacy + LEGACY_RESTORE_BACKUP_ID matching the manifest backup_id) (M-10-R1a)")
+    fmt = raw
+else:
+    fmt = raw
 if fmt >= 2:
     errors = []
     def need_sha(key, value):
@@ -70,7 +103,7 @@ PYEOF
 if [ "$MANIFEST_FORMAT" -ge 2 ]; then
   echo "manifest format $MANIFEST_FORMAT: full verification evidence set present"
 else
-  echo "manifest format $MANIFEST_FORMAT (legacy): reduced verification set, distinguished by explicit format field (M-10-R1)"
+  echo "manifest format $MANIFEST_FORMAT (legacy): reduced verification set, accepted via explicit legacy mode + backup_id source confirmation (M-10-R1a)"
 fi
 export MANIFEST_FORMAT
 
@@ -95,15 +128,19 @@ if sha(os.path.join(root, "storage.tar")) != manifest["storage_sha256"]:
 print("hash verification OK for", manifest["backup_id"])
 PYEOF
 
-# Safe unpack check for the storage tar (M-10-R2): equivalent of tarfile
-# filter='data'. ONLY regular files and directories with safe relative
-# names may be extracted; device files, FIFOs, sockets, links and any
-# name escaping the target root are refused, and the extraction target
-# is bounded to the validated member set (extraction happens into the
-# restore stack's /app only, and the restored file set is verified
-# file-by-file against the manifest below).
+# Safe unpack check for the storage tar (M-10-R2 + round-4 M-10-R2a):
+# equivalent of tarfile filter='data'. ONLY regular files and
+# directories with safe relative names may be extracted; device files,
+# FIFOs, sockets, links and any name escaping the target root are
+# refused. Members are additionally confined to the two storage
+# subtrees the backup actually contains - attachments/ and
+# private_storage/referral-documents/ (plus their directory entries) -
+# so no other path under /app can be written by a crafted archive. The
+# restored file set is verified file-by-file against the manifest below.
 python3 - "$BACKUP_DIR_ARG/storage.tar" <<'PYEOF'
 import posixpath, sys, tarfile
+SUBTREE_ROOTS = ("attachments", "private_storage", "private_storage/referral-documents")
+SUBTREE_PREFIXES = ("attachments/", "private_storage/referral-documents/")
 with tarfile.open(sys.argv[1]) as tf:
     for member in tf.getmembers():
         name = member.name
@@ -116,7 +153,9 @@ with tarfile.open(sys.argv[1]) as tf:
         norm = posixpath.normpath(name)
         if norm == ".." or norm.startswith("../") or norm.startswith("/"):
             raise SystemExit(f"tar member escapes target root: {name}")
-print("tar safety check OK (data-filter equivalent, M-10-R2)")
+        if norm not in SUBTREE_ROOTS and not norm.startswith(SUBTREE_PREFIXES):
+            raise SystemExit(f"tar member outside the storage subtrees (attachments/, private_storage/referral-documents/): {name}")
+print("tar safety check OK (data-filter equivalent + storage subtree confinement, M-10-R2/R2a)")
 PYEOF
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -190,6 +229,17 @@ for cid in run(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.pr
             raise SystemExit(f"container {name} mounts unexpected volume {m.get('Name')} - refusing restore (M-12-R1)")
         if m.get("Type") == "bind" and m.get("Source") not in exp_binds:
             raise SystemExit(f"container {name} mounts unexpected bind source {m.get('Source')} - refusing restore (M-12-R1)")
+# M-12-R1a: name-based conflict check across ALL containers. A fixed
+# restore container name may already be occupied by a container of
+# another project (or of no project at all); the label-filtered pass
+# above cannot see such containers, yet the upcoming down/up would
+# collide with them.
+for name in run(["docker", "ps", "-a", "--format", "{{.Names}}"]).split():
+    if name in exp_containers:
+        info = json.loads(run(["docker", "inspect", name]))[0]
+        owner = (info.get("Config", {}).get("Labels") or {}).get("com.docker.compose.project")
+        if owner != project:
+            raise SystemExit(f"container name {name} is already used by a container of project {owner!r} - refusing restore (M-12-R1a)")
 for vol in run(["docker", "volume", "ls", "-q"]).split():
     info = json.loads(run(["docker", "volume", "inspect", vol]))[0]
     owner = (info.get("Labels") or {}).get("com.docker.compose.project")
@@ -358,17 +408,21 @@ if diff:
 print(f"storage per-file verification OK ({len(exp)} files)")
 PYEOF
 
-# DB -> file reference existence (M-10-R2): per-file hash equality does
-# not prove the restored database's file references resolve. Every file
-# key the DB points at (company_settings.logo_file_key, referral
-# document storage_keys) must exist in the restored storage set.
+# DB -> file reference existence (M-10-R2 + round-4 M-10-R2a): per-file
+# hash equality does not prove the restored database's file references
+# resolve. Every file key the DB points at (company_settings.logo_file_key,
+# referral document storage_keys) must exist in the restored storage set.
+# Referral rows whose file the business has legitimately deleted are
+# exempt: the cleanup flow deletes the file and stamps the row EXPIRED
+# with deleted_at set, so only rows with deleted_at IS NULL (AVAILABLE /
+# QUARANTINED - the file must still be there) are existence-checked.
 LOGO_KEY=""
 if [ "$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='company_settings'")" = "1" ]; then
   LOGO_KEY=$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT COALESCE(logo_file_key,'') FROM company_settings LIMIT 1" < /dev/null)
 fi
 REF_KEYS=""
 if [ "$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='referral_document_files'")" = "1" ]; then
-  REF_KEYS=$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT storage_key FROM referral_document_files" < /dev/null)
+  REF_KEYS=$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT storage_key FROM referral_document_files WHERE deleted_at IS NULL" < /dev/null)
 fi
 python3 - "$LOGO_KEY" "$REF_KEYS" "$STORAGE_LIST" <<'PYEOF'
 import json, sys

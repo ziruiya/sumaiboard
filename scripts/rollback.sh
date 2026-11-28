@@ -9,6 +9,12 @@
 # schema summary must equal the summary recorded for the snapshot release,
 # or a verified compatibility proof must exist at
 # $TARGET/schema-compat/<snapshot_sha>.proof naming the live schema hash.
+#
+# Rework (GPT round-4, M-SMOKE-R1): readiness alone never accepts a
+# rollback. After the rolled-back release becomes ready, the SAME full
+# smoke as a normal deploy runs while the maintenance flag is still up
+# (through the controlled acceptance entry); the flag is lifted and the
+# rollback recorded as successful only when the full smoke passes.
 set -euo pipefail
 TARGET=""; SNAP=""
 while [ $# -gt 0 ]; do
@@ -86,14 +92,36 @@ printf '{"owner":"rollback.sh","pid":%s,"started_at":"%s"}\n' "$$" "$(date -Is)"
 # M-02-R2b: build, run and record with the SNAPSHOT's SHA.
 (cd "$TARGET" && BUILD_REVISION="$SNAP_SHA" BUILDX_BUILDER=sb-builder docker compose build && BUILD_REVISION="$SNAP_SHA" docker compose up -d)
 PORT=$(grep -oE '127.0.0.1:[0-9]+' "$TARGET/docker-compose.yml" | head -1 | cut -d: -f2); PORT=${PORT:-18080}
+BYPASS_TOKEN=$(grep -E "^MAINTENANCE_BYPASS_TOKEN=" "$TARGET/.env" | tail -1 | cut -d= -f2- || echo "")
+RB_READY=0
 for i in $(seq 1 40); do
   if curl -sf "http://127.0.0.1:$PORT/api/health/ready" >/dev/null 2>&1; then
-    rm -f "$TARGET/run/maintenance.flag"
-    echo "$(date -Is) rollback to snapshot $SNAP sha=$SNAP_SHA result=success" >> "$TARGET/releases.log"
-    echo "rollback complete: $SNAP"
-    exit 0
+    RB_READY=1; break
   fi
   sleep 3
 done
-echo "rollback target did not become ready; maintenance flag kept" >&2
-exit 1
+if [ "$RB_READY" != "1" ]; then
+  echo "rollback target did not become ready; maintenance flag kept" >&2
+  exit 1
+fi
+# M-SMOKE-R1: full smoke under the still-raised maintenance flag, through
+# the controlled acceptance entry - the same acceptance rule as a normal
+# deploy. Only a passing smoke lifts the flag.
+RB_SMOKE="failed"
+if curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null \
+   && curl -sf -H "X-Maintenance-Bypass: $BYPASS_TOKEN" "http://127.0.0.1:$PORT/api/public-config" >/dev/null; then
+  RB_SMOKE="ok"
+  if [ "$PROFILE" = "sample" ]; then
+    curl -sf -X POST "http://127.0.0.1:$PORT/api/auth/guest-login" \
+      -H "X-Requested-With: XMLHttpRequest" -H "X-Maintenance-Bypass: $BYPASS_TOKEN" \
+      -H "Content-Type: application/json" -d '{}' >/dev/null || RB_SMOKE="guest-login-failed"
+  fi
+fi
+if [ "$RB_SMOKE" != "ok" ]; then
+  echo "rollback smoke failed ($RB_SMOKE) - maintenance flag kept (M-SMOKE-R1)" >&2
+  exit 1
+fi
+rm -f "$TARGET/run/maintenance.flag"
+echo "$(date -Is) rollback to snapshot $SNAP sha=$SNAP_SHA result=success" >> "$TARGET/releases.log"
+echo "rollback complete: $SNAP"
+exit 0

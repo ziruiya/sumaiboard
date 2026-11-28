@@ -57,13 +57,17 @@ MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
 )
-# Controlled internal acceptance entry (GPT round-3 smoke ruling): while
-# the maintenance flag is up, deploy.sh's smoke must still exercise the
-# full request path WITHOUT opening the deployment to external business
-# traffic. Requests carrying this deployment-local token in the
-# X-Maintenance-Bypass header pass the maintenance gate only; every
-# other check (auth, CSRF, sample guard) still applies. An empty token
-# disables the entry completely.
+# Controlled internal acceptance entry (GPT round-3 smoke ruling,
+# narrowed in round-4 M-SMOKE-R1): while the maintenance flag is up,
+# deploy/rollback smoke must still exercise the acceptance request path
+# WITHOUT opening the deployment to external business traffic. Requests
+# carrying this deployment-local token in the X-Maintenance-Bypass
+# header pass the maintenance gate ONLY on the smoke endpoint set
+# (public-config, and guest-login for sample deployments); on any other
+# path the header is stripped at the entry layer, and requests arriving
+# through the public entry (Cloudflare tunnel proxy headers present)
+# never have it honoured. Every other check (auth, CSRF, sample guard)
+# still applies. An empty token disables the entry completely.
 MAINTENANCE_BYPASS_TOKEN = os.getenv("MAINTENANCE_BYPASS_TOKEN", "").strip()
 MFA_KEY_PROBE_PLAINTEXT = b"sumaiboard-mfa-key-probe-v1"
 _TRUSTED_PUBLIC_ORIGIN: Optional[tuple[str, str, int]] = None
@@ -946,6 +950,15 @@ class MaintenanceMiddleware:
     """Reject non-health API requests with 503 while MAINTENANCE_FLAG_FILE exists."""
 
     _ALLOWED_PATHS = frozenset({"/api/health", "/api/health/ready", "/api/ops/status-detail"})
+    # M-SMOKE-R1: the maintenance bypass token is honoured ONLY for the
+    # smoke endpoint set the deploy/rollback acceptance actually
+    # exercises - it is never a general maintenance pass.
+    _SMOKE_PATHS = frozenset({"/api/public-config", "/api/auth/guest-login"})
+    _BYPASS_HEADER = b"x-maintenance-bypass"
+    # Requests that arrived through the public entry (Cloudflare tunnel)
+    # carry proxy headers; a bypass header supplied from outside is
+    # never honoured.
+    _PUBLIC_ENTRY_HEADERS = (b"cf-connecting-ip", b"x-forwarded-for")
 
     def __init__(self, app):
         self.app = app
@@ -955,7 +968,17 @@ class MaintenanceMiddleware:
             raw_path = scope["path"]
             path = raw_path.removesuffix("/")
             if raw_path.startswith("/api/") and path not in self._ALLOWED_PATHS:
-                if MAINTENANCE_FLAG_FILE.exists() and not self._bypass_authorized(scope):
+                if path not in self._SMOKE_PATHS:
+                    # Outside the smoke endpoint set the bypass header
+                    # has no meaning: strip it at the entry layer so no
+                    # downstream code can ever consume it (M-SMOKE-R1).
+                    headers = scope.get("headers") or []
+                    if any(name == self._BYPASS_HEADER for name, _v in headers):
+                        scope = dict(scope)
+                        scope["headers"] = [
+                            (n, v) for n, v in headers if n != self._BYPASS_HEADER
+                        ]
+                if MAINTENANCE_FLAG_FILE.exists() and not self._bypass_authorized(scope, path):
                     await JSONResponse(
                         {"detail": "現在メンテナンス中のため利用できません"},
                         status_code=503,
@@ -964,17 +987,20 @@ class MaintenanceMiddleware:
         await self.app(scope, receive, send)
 
     @staticmethod
-    def _bypass_authorized(scope) -> bool:
+    def _bypass_authorized(scope, path) -> bool:
         if not MAINTENANCE_BYPASS_TOKEN:
             return False
-        for name, value in scope.get("headers") or []:
-            if name == b"x-maintenance-bypass":
+        if path not in MaintenanceMiddleware._SMOKE_PATHS:
+            return False
+        headers = scope.get("headers") or []
+        if any(name in MaintenanceMiddleware._PUBLIC_ENTRY_HEADERS for name, _v in headers):
+            return False
+        for name, value in headers:
+            if name == MaintenanceMiddleware._BYPASS_HEADER:
                 return hmac.compare_digest(
                     value.decode("latin-1"), MAINTENANCE_BYPASS_TOKEN
                 )
         return False
-
-
 app.add_middleware(SampleGuardMiddleware)
 app.add_middleware(CsrfMiddleware)
 app.add_middleware(MaintenanceMiddleware)

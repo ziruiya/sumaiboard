@@ -8,9 +8,8 @@
 #  - Migration state is NEVER inferred from startup logs. Before the new
 #    tree is installed we record an explicit schema summary hash of the
 #    live DB; after a failed start we record it again. Auto-rollback is
-#    allowed only when (a) the schema summary is byte-identical (proof no
-#    migration changed the schema), or (b) a verified compatibility proof
-#    exists at $TARGET/schema-compat/<snapshot_sha>.proof naming the exact
+#    allowed only under a verified compatibility proof at
+#    $TARGET/schema-compat/<snapshot_sha>.proof naming the exact
 #    post-failure schema hash (old code proven runnable on the new schema,
 #    spec D-05). Otherwise the deployment stays in maintenance.
 #  - g1_01_secure=true is written ONLY for result=success releases
@@ -33,10 +32,11 @@
 #
 # Rework (GPT round-3): M-02-R1a/R2b, M-09-R1, M-11-R1, M-13-R1, smoke.
 #  - schema_hash fails closed (a failed/empty summary query yields no
-#    hash at all). Auto-rollback now requires EITHER schema equality
-#    plus a full data fingerprint identical to the pinned backup
-#    manifest (counts, key summaries, audit head), OR a compatibility
-#    proof naming a valid non-empty post-failure SHA-256 (R1a).
+#    hash at all). Auto-rollback required EITHER schema equality plus a
+#    full data fingerprint identical to the pinned backup manifest
+#    (counts, key summaries, audit head), OR a compatibility proof
+#    naming a valid non-empty post-failure SHA-256 (R1a). [The
+#    fingerprint route was DISABLED again in round-4, see below.]
 #  - The auto-rollback build/run stamps the snapshot SHA (R2b).
 #  - The smoke runs entirely under the maintenance flag through the
 #    controlled internal acceptance entry (X-Maintenance-Bypass token);
@@ -49,6 +49,21 @@
 #  - Host backup paths are resolved like backup.sh (M-09-R1); a failed
 #    pinned backup restores the original app or leaves a recorded
 #    controlled maintenance state, never an unrecorded stop.
+#
+# Rework (GPT round-4): M-02-R1a-R1, M-SMOKE-R1, first-upgrade record.
+#  - The fingerprint auto-rollback route (a) is DISABLED: a fingerprint
+#    over row counts, key summaries and the audit head is not a complete
+#    proof of data invariance (an in-place UPDATE of an existing row can
+#    leave it identical). Auto-rollback is allowed ONLY via the verified
+#    compatibility proof route (b), and only after the failed release's
+#    stop has been positively confirmed; an unconfirmed stop forbids
+#    auto-rollback outright.
+#  - An accepted auto-rollback must pass the SAME full smoke as a normal
+#    deploy (through the controlled acceptance entry, flag still up)
+#    before the maintenance flag is lifted (M-SMOKE-R1).
+#  - abort_backup_failure records restored_original honestly: an
+#    instance that was not running before the deploy is never recorded
+#    as restored, and its maintenance state is left untouched.
 set -euo pipefail
 SOURCE=""; SHA=""; TARGET=""; PROFILE=""
 while [ $# -gt 0 ]; do
@@ -227,10 +242,17 @@ abort_backup_failure() {
   echo "$1" >&2
   local restored=0
   if [ "$APP_WAS_RUNNING" = "1" ]; then
-    if (cd "$TARGET" && docker compose start app >/dev/null 2>&1); then restored=1; fi
-  else
-    restored=1
+    # Category sweep (round 4, C8): a zero exit from `start` alone does
+    # not prove the app is back - the restoration is recorded (and the
+    # flag lifted) only when the app is OBSERVED running again, the same
+    # readback discipline as the rollback stop gate.
+    if (cd "$TARGET" && docker compose start app >/dev/null 2>&1) \
+       && (cd "$TARGET" && docker compose ps app --status running -q 2>/dev/null | grep -q .); then restored=1; fi
   fi
+  # Round-4 record correction: an instance that was NOT running before
+  # the deploy is never recorded as restored (restored stays 0) and its
+  # maintenance state is left untouched - the flag is removed only when
+  # the original running app was actually brought back.
   if [ "$restored" = "1" ]; then rm -f "$HOST_FLAG"; fi
   echo "$(date -Is) from=${FROM_SHA:-none} to=$SHA operator=${USER:-root} backup=none result=failed_backup g1_01_secure=false schema_before=${SCHEMA_BEFORE:-unknown} schema_after=unknown restored_original=$restored" >> "$TARGET/releases.log"
   exit 1
@@ -276,81 +298,22 @@ build_tree() { # $1 = revision to stamp (default: the release SHA)
 if ! build_tree; then
   echo "build failed - old containers untouched" >&2
   echo "$(date -Is) from=${FROM_SHA:-none} to=$SHA operator=${USER:-root} backup=${BACKUP_ID:-none} result=failed_build g1_01_secure=false schema_before=${SCHEMA_BEFORE:-unknown} schema_after=unknown" >> "$TARGET/releases.log"
-  if [ "$APP_WAS_RUNNING" = "1" ]; then (cd "$TARGET" && docker compose start app) || true; fi
-  rm -f "$HOST_FLAG"; exit 1
+  # Category sweep (round 4, C8): the flag is lifted only when the
+  # deployment is confirmed back in its original state - an originally
+  # running app must be observed running again; an originally stopped
+  # deployment keeps its flag for the operator, exactly like the
+  # backup-abort path. A swallowed start failure must not open the site.
+  if [ "$APP_WAS_RUNNING" = "1" ]; then
+    if (cd "$TARGET" && docker compose start app >/dev/null 2>&1) \
+       && (cd "$TARGET" && docker compose ps app --status running -q 2>/dev/null | grep -q .); then
+      rm -f "$HOST_FLAG"
+    else
+      echo "build failed and the original app restart could not be confirmed - maintenance flag kept" >&2
+    fi
+  fi
+  exit 1
 fi
 (cd "$TARGET" && BUILD_REVISION="$SHA" docker compose up -d)
-
-# Data fingerprint comparison (M-02-R1a): recomputes, from the live DB
-# (app stopped, MySQL up - the same quiesced state backup.sh used), the
-# exact evidence set stored in the pinned backup's manifest: per-table
-# row counts, schema summary (backup canonicalisation), key-record
-# summaries and the audit chain head. Exit 0 only when EVERY element is
-# identical, i.e. the failed release provably changed no data state.
-# Any query failure is a mismatch (fail closed).
-data_fingerprint_matches() {
-  [ -n "$BACKUP_ID" ] || return 1
-  python3 - "$TARGET" "$HOST_BACKUP_DIR/$BACKUP_ID/manifest.json" <<'PYEOF'
-import hashlib, json, subprocess, sys
-target, manifest_path = sys.argv[1], sys.argv[2]
-try:
-    manifest = json.load(open(manifest_path))
-except Exception:
-    raise SystemExit(1)
-def q(sql):
-    r = subprocess.run(
-        ["docker", "compose", "exec", "-T", "mysql", "sh", "-c",
-         'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" -N "$MYSQL_DATABASE"'],
-        input=sql, capture_output=True, text=True, cwd=target, timeout=120)
-    if r.returncode != 0:
-        raise SystemExit(1)
-    return r.stdout
-def sha_text(text):
-    return hashlib.sha256(text.encode()).hexdigest()
-try:
-    tables = [ln.strip() for ln in q(
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'\n"
-    ).splitlines() if ln.strip()]
-    counts = {}
-    for t in tables:
-        out = q(f"SELECT COUNT(*) FROM `{t}`\n").strip()
-        counts[t] = int(out)
-    if counts != manifest.get("table_counts"):
-        raise SystemExit(1)
-    schema_src = q(
-        "SELECT CONCAT(TABLE_NAME,'|',COLUMN_NAME,'|',COLUMN_TYPE,'|',IS_NULLABLE,'|',COALESCE(COLUMN_DEFAULT,'')) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION;\n")
-    schema_src += q(
-        "SELECT CONCAT(TABLE_NAME,'|',INDEX_NAME,'|',GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() GROUP BY TABLE_NAME,INDEX_NAME ORDER BY TABLE_NAME,INDEX_NAME;\n")
-    if sha_text(schema_src) != manifest.get("schema_summary_sha256"):
-        raise SystemExit(1)
-    ks = manifest.get("key_summaries") or {}
-    has_company = q("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='company_settings'\n").strip() == "1"
-    tenant_id = manifest.get("tenant_id") or 1
-    if has_company:
-        company = q(f"SELECT COALESCE(JSON_OBJECT('company_name',company_name,'registration_number',registration_number,'account_number',account_number,'logo_file_key',logo_file_key),'null') FROM company_settings WHERE tenant_id={tenant_id}\n")
-    else:
-        company = "absent\n"
-    if sha_text(company) != ks.get("company_settings"):
-        raise SystemExit(1)
-    has_totp = q("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='users' AND COLUMN_NAME='totp_enabled'\n").strip() == "1"
-    totp_col = "totp_enabled" if has_totp else "0"
-    admins = q(f"SELECT CONCAT(id,'|',employee_code,'|',role,'|',account_status,'|',COALESCE(password_hash,''),'|',{totp_col}) FROM users WHERE role IN ('executive','administrator') ORDER BY id\n")
-    if sha_text(admins) != ks.get("admin_users"):
-        raise SystemExit(1)
-    has_audit = q("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='audit_events'\n").strip() == "1"
-    if has_audit:
-        audit_head = q("SELECT CONCAT(COALESCE(MAX(id),0),'|',(SELECT last_hash FROM audit_chain WHERE id=1)) FROM audit_events\n").strip()
-    else:
-        audit_head = "absent"
-    if audit_head != manifest.get("audit_head"):
-        raise SystemExit(1)
-except SystemExit:
-    raise
-except Exception:
-    raise SystemExit(1)
-print("data fingerprint identical to pinned backup manifest")
-PYEOF
-}
 
 # 6. Readiness (<=120s) + smoke.
 PORT=$(grep -oE '127.0.0.1:[0-9]+' "$TARGET/docker-compose.yml" | head -1 | cut -d: -f2)
@@ -385,22 +348,30 @@ if [ "$SMOKE" = "ok" ]; then
   SCHEMA_AFTER=$(schema_hash || echo "")
 else
   RESULT="failed"
-  # Migration-state gate (M-02-R1 + R1a): stop the failed release first
-  # so the data fingerprint is taken in the same quiesced state as the
-  # pinned backup manifest. Never inferred from startup logs.
-  (cd "$TARGET" && docker compose stop -t 30 app) || true
+  # Migration-state gate (M-02-R1 + R1a + round-4 R1a-R1): stop the
+  # failed release and CONFIRM the stop before any rollback judgement.
+  # If the stop command fails or the app is still running afterwards,
+  # the failed release's state is unconfirmed and auto-rollback is
+  # forbidden outright. Never inferred from startup logs.
+  STOP_CONFIRMED=0
+  if (cd "$TARGET" && docker compose stop -t 30 app >/dev/null 2>&1); then
+    RUNNING=$(cd "$TARGET" && docker compose ps app --status running -q 2>/dev/null) || RUNNING="query-failed"
+    [ -z "$RUNNING" ] && STOP_CONFIRMED=1
+  fi
+  if [ "$STOP_CONFIRMED" != "1" ]; then
+    echo "failed release stop could not be confirmed - auto-rollback forbidden (M-02-R1a-R1)" >&2
+  fi
   SCHEMA_AFTER=$(schema_hash || echo "")
   MIGRATION_CLEAR=0
-  # Route (a): schema summary identical AND full data fingerprint
-  # identical to the pinned backup manifest.
-  if [ -n "$SCHEMA_BEFORE" ] && [ -n "$SCHEMA_AFTER" ] && [ "$SCHEMA_AFTER" = "$SCHEMA_BEFORE" ] \
-     && data_fingerprint_matches; then
-    MIGRATION_CLEAR=1
-  # Route (b): a verified compatibility proof naming the exact
-  # post-failure schema hash. The post-failure hash must be a valid
-  # non-empty SHA-256 (M-02-R1a): a failed summary query (empty
-  # SCHEMA_AFTER) can never satisfy this route.
-  elif [ -n "$FROM_SHA" ] && [[ "$SCHEMA_AFTER" =~ ^[0-9a-f]{64}$ ]] \
+  # Route (b) ONLY (M-02-R1a-R1): the former fingerprint route (a) is
+  # disabled - it could not prove that the failed release changed no
+  # data (an in-place UPDATE of an existing row leaves counts, key
+  # summaries and the audit head identical). Auto-rollback requires a
+  # verified compatibility proof naming the exact post-failure schema
+  # hash. The post-failure hash must be a valid non-empty SHA-256
+  # (M-02-R1a): a failed summary query (empty SCHEMA_AFTER) can never
+  # satisfy this route.
+  if [ "$STOP_CONFIRMED" = "1" ] && [ -n "$FROM_SHA" ] && [[ "$SCHEMA_AFTER" =~ ^[0-9a-f]{64}$ ]] \
        && [ -f "$TARGET/schema-compat/$FROM_SHA.proof" ] \
        && grep -q "^schema_sha256=$SCHEMA_AFTER\$" "$TARGET/schema-compat/$FROM_SHA.proof" 2>/dev/null; then
     MIGRATION_CLEAR=1
@@ -428,16 +399,33 @@ else
     # release record all carry the SNAPSHOT's SHA, never the failed
     # release's.
     if build_tree "$SNAP_SHA" >/dev/null 2>&1 && (cd "$TARGET" && BUILD_REVISION="$SNAP_SHA" docker compose up -d >/dev/null 2>&1); then
+      RB_READY=0
       for i in $(seq 1 40); do
         if curl -sf "http://127.0.0.1:$PORT/api/health/ready" >/dev/null 2>&1; then
-          RESULT="failed_rolled_back"; break
+          RB_READY=1; break
         fi
         sleep 3
       done
+      # M-SMOKE-R1: readiness alone never accepts a rollback. The
+      # rolled-back release must pass the SAME full smoke as a normal
+      # deploy, executed while the maintenance flag is still up through
+      # the controlled acceptance entry; only then is the rollback
+      # accepted (and the flag lifted below).
+      if [ "$RB_READY" = "1" ] \
+         && curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null \
+         && curl -sf -H "X-Maintenance-Bypass: $BYPASS_TOKEN" "http://127.0.0.1:$PORT/api/public-config" >/dev/null; then
+        RB_SMOKE="ok"
+        if [ "$PROFILE" = "sample" ]; then
+          curl -sf -X POST "http://127.0.0.1:$PORT/api/auth/guest-login" \
+            -H "X-Requested-With: XMLHttpRequest" -H "X-Maintenance-Bypass: $BYPASS_TOKEN" \
+            -H "Content-Type: application/json" -d '{}' >/dev/null || RB_SMOKE="guest-login-failed"
+        fi
+        [ "$RB_SMOKE" = "ok" ] && RESULT="failed_rolled_back"
+      fi
     fi
   fi
   if [ "$RESULT" != "failed_rolled_back" ] && [ "$GATE_OK" = "1" ]; then
-    echo "auto-rollback did not restore readiness; left in maintenance" >&2
+    echo "auto-rollback did not pass readiness + full smoke; left in maintenance" >&2
     (cd "$TARGET" && BUILD_REVISION="$SHA" docker compose up -d >/dev/null 2>&1) || true
   fi
 fi

@@ -23,6 +23,16 @@
 #    configuration about to be installed, not only the old one;
 #  - a deployment whose rendered configuration cannot be obtained fails
 #    the check closed instead of being skipped.
+# Rework (GPT round-4, M-11-R1a):
+#  - the staged tree is rendered with the FINAL deployment directory as
+#    the compose project directory, so relative bind sources resolve to
+#    the paths the deployment will actually use (not the mktemp staging
+#    dir) and the project name is the real one;
+#  - rendered bind sources are compared as real host resources: any
+#    realpath equality or parent/child overlap between this deployment's
+#    and another deployment's bind sources is refused (previously only
+#    exact string-set intersection was checked). Only rendered host bind
+#    sources participate - container-internal paths never count.
 set -euo pipefail
 ENV_FILE=""; OTHER_ENVS=(); RENDER_DIR=""
 while [ $# -gt 0 ]; do
@@ -52,10 +62,19 @@ PYEOF
 # Rendered compose configuration of a deployment dir as JSON. Fails
 # (nonzero) when the configuration cannot be rendered - callers treat
 # that as a hard refusal (M-11-R1).
-rendered_json() { # $1 = dir, $2 = env file to interpolate with
-  local dir="$1" envf="$2"
-  (cd "$dir" && docker compose --env-file "$envf" config --format json 2>/dev/null) \
-    | python3 -c "import json, sys; json.dump(json.load(sys.stdin), sys.stdout)" 2>/dev/null
+# With $3 (project directory), the compose file is taken from $1 but
+# rendered AS IF installed in $3 (M-11-R1a): relative bind sources and
+# the project name resolve against the final deployment directory.
+rendered_json() { # $1 = dir, $2 = env file to interpolate with, $3 = optional project directory
+  local dir="$1" envf="$2" projdir="${3:-}"
+  if [ -n "$projdir" ]; then
+    docker compose --project-directory "$projdir" -f "$dir/docker-compose.yml" \
+      --env-file "$envf" config --format json 2>/dev/null \
+      | python3 -c "import json, sys; json.dump(json.load(sys.stdin), sys.stdout)" 2>/dev/null
+  else
+    (cd "$dir" && docker compose --env-file "$envf" config --format json 2>/dev/null) \
+      | python3 -c "import json, sys; json.dump(json.load(sys.stdin), sys.stdout)" 2>/dev/null
+  fi
 }
 # Facts extracted from a rendered config: project name, bind sources,
 # resolved volume names, published host ports (one JSON object).
@@ -81,7 +100,15 @@ print(json.dumps({'project': cfg.get('name'), 'binds': sorted(binds),
 
 DEPLOY_DIR="$(cd "$(dirname "$ENV_FILE")" && pwd)"
 MY_RENDER_DIR="${RENDER_DIR:-$DEPLOY_DIR}"
-MY_JSON=$(rendered_json "$MY_RENDER_DIR" "$ENV_FILE") || fail "docker compose config does not render for $MY_RENDER_DIR"
+if [ -n "$RENDER_DIR" ]; then
+  # M-11-R1a: render the staged tree against the FINAL deployment
+  # directory (project directory = the target), never against the
+  # mktemp staging dir - the check must prove isolation of the
+  # environment about to be installed, not of a temporary one.
+  MY_JSON=$(rendered_json "$RENDER_DIR" "$ENV_FILE" "$DEPLOY_DIR") || fail "docker compose config does not render for $RENDER_DIR (as installed in $DEPLOY_DIR)"
+else
+  MY_JSON=$(rendered_json "$DEPLOY_DIR" "$ENV_FILE") || fail "docker compose config does not render for $DEPLOY_DIR"
+fi
 [ -n "$MY_JSON" ] || fail "could not render compose config for $MY_RENDER_DIR"
 MY_FACTS=$(config_facts "$MY_JSON") || fail "could not extract rendered facts for $MY_RENDER_DIR"
 echo "compose renders OK for $MY_RENDER_DIR; facts: $MY_FACTS"
@@ -118,13 +145,18 @@ PYEOF
   [ -n "$OTHER_JSON" ] || fail "could not render compose config for other deployment $OTHER_DIR"
   OTHER_FACTS=$(config_facts "$OTHER_JSON") || fail "could not extract rendered facts for other deployment $OTHER_DIR"
   python3 - "$MY_FACTS" "$OTHER_FACTS" "$OTHER_DIR" <<'PYEOF' || fail "rendered configuration collides with $OTHER_DIR"
-import json, sys
+import json, os, sys
 mine, other, odir = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
 if mine.get("project") and mine.get("project") == other.get("project"):
     raise SystemExit(f"compose project name shared: {mine['project']} (other={odir})")
-shared_bind = sorted(set(mine["binds"]) & set(other["binds"]))
-if shared_bind:
-    raise SystemExit(f"rendered bind-mount source shared with {odir}: {shared_bind}")
+# M-11-R1a: bind sources are real host resources - compare by realpath
+# with parent/child overlap semantics (same rule as the storage-root
+# matrix), not by exact string intersection.
+for a in mine["binds"]:
+    for b in other["binds"]:
+        ra, rb = os.path.realpath(a), os.path.realpath(b)
+        if ra == rb or ra.startswith(rb + os.sep) or rb.startswith(ra + os.sep):
+            raise SystemExit(f"rendered bind-mount source overlaps with {odir}: {a} vs {b} (realpath {ra} vs {rb})")
 # Equal resolved volume names with different project names cannot be
 # project-generated on both sides: at least one side declared the name
 # explicitly or the volume is external -> shared volume -> refuse.
