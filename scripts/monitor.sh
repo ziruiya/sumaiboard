@@ -12,6 +12,31 @@ STATE_DIR="${MONITOR_STATE_DIR:-$DEPLOY_DIR/.monitor}"
 mkdir -p "$STATE_DIR"
 STATE_FILE="$STATE_DIR/state.json"
 QUEUE_FILE="$STATE_DIR/pending-notifications.jsonl"
+# Host-side backup status dir (M-09-R1): BACKUP_STATUS_FILE in .env may
+# be the container path (/app/backups/status/...). Resolve the host
+# location exactly like backup.sh: a genuine host path wins, otherwise
+# the rendered /app/backups bind source, else ./backups - then /status.
+case "${BACKUP_STATUS_FILE:-}" in
+  /app/*|"")
+    BIND_BACKUP_DIR=$(docker compose config --format json 2>/dev/null | python3 -c "
+import json, os, sys
+try:
+    cfg = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+vols = [vol for svc in (cfg.get('services') or {}).values() for vol in svc.get('volumes') or []]
+for vol in vols:
+    if vol.get('target') == '/app/backups' and vol.get('source'):
+        print(vol['source']); sys.exit(0)
+for vol in vols:
+    if vol.get('target') == '/app/backups/status' and vol.get('source'):
+        print(os.path.dirname(vol['source'])); sys.exit(0)
+" 2>/dev/null || echo "")
+    MONITOR_STATUS_DIR="${BIND_BACKUP_DIR:-$DEPLOY_DIR/backups}/status"
+    ;;
+  *) MONITOR_STATUS_DIR="$(dirname "$BACKUP_STATUS_FILE")" ;;
+esac
+export MONITOR_STATUS_DIR
 PORT=$(grep -oE '127.0.0.1:[0-9]+' docker-compose.yml | head -1 | cut -d: -f2); PORT=${PORT:-18080}
 BASE="http://127.0.0.1:$PORT"
 NOW=$(date +%s)
@@ -100,8 +125,8 @@ if profile == "product" and os.environ.get("OPS_STATUS_TOKEN"):
     else:
         recovered("ops-detail", "app")
 
-# Backup status files.
-status_dir = os.path.dirname(os.environ.get("BACKUP_STATUS_FILE", "")) or "."
+# Backup status files (host-resolved by the shell wrapper, M-09-R1).
+status_dir = os.environ.get("MONITOR_STATUS_DIR") or "."
 def load_json(p):
     try: return json.load(open(p))
     except Exception: return None

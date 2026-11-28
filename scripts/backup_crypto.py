@@ -18,11 +18,18 @@ import json
 import os
 import struct
 import sys
+import tempfile
 
 from cryptography.fernet import Fernet, InvalidToken
 
 CHUNK = 4 * 1024 * 1024
 ITERATIONS = 480_000
+# Input bounds (M-03-R1a): every externally supplied byte stream is read
+# with an explicit cap - the manifest on the encrypt side, the header line
+# on the decrypt side - and decrypt outputs go to exclusive random temp
+# files so concurrent runs can never overwrite each other.
+MAX_MANIFEST = 16 * 1024 * 1024
+MAX_HEADER = 64 * 1024
 
 
 def derive_key(passphrase: bytes, salt: bytes) -> bytes:
@@ -40,7 +47,14 @@ def encrypt(archive_path: str, manifest_path: str, out_path: str,
     passphrase = read_passphrase(passphrase_file)
     salt = os.urandom(16)
     fernet = Fernet(derive_key(passphrase, salt))
-    manifest = open(manifest_path, "rb").read()
+    # Bounded manifest read (M-03-R1a): refuse oversize manifests instead
+    # of loading them without a limit.
+    if os.path.getsize(manifest_path) > MAX_MANIFEST:
+        raise SystemExit(f"manifest exceeds {MAX_MANIFEST} bytes - refusing to encrypt")
+    with open(manifest_path, "rb") as mfh:
+        manifest = mfh.read(MAX_MANIFEST + 1)
+    if len(manifest) > MAX_MANIFEST:
+        raise SystemExit(f"manifest exceeds {MAX_MANIFEST} bytes - refusing to encrypt")
     archive_name = os.path.basename(archive_path)
     payload_size = 8 + len(manifest) + os.path.getsize(archive_path)
     total_chunks = max(1, (payload_size + CHUNK - 1) // CHUNK)
@@ -103,15 +117,24 @@ def decrypt(enc_path: str, out_archive: str, out_manifest: str,
     any failure removes the temp outputs.
     """
     MAX_TOKEN = CHUNK * 2
-    MAX_MANIFEST = 16 * 1024 * 1024
     MAX_CHUNKS = 100000
     passphrase = read_passphrase(passphrase_file)
     out_dir = os.path.dirname(os.path.abspath(out_archive)) or "."
-    tmp_archive = os.path.join(out_dir, ".dec-archive.tmp")
-    tmp_manifest = os.path.join(out_dir, ".dec-manifest.tmp")
+    # Exclusive random temp files (M-03-R1a): mkstemp creates with
+    # O_EXCL, so two decrypts targeting the same outputs never share a
+    # temp path.
+    fd_a, tmp_archive = tempfile.mkstemp(dir=out_dir, prefix=".dec-archive-", suffix=".tmp")
+    os.close(fd_a)
+    fd_m, tmp_manifest = tempfile.mkstemp(dir=out_dir, prefix=".dec-manifest-", suffix=".tmp")
+    os.close(fd_m)
     try:
         with open(enc_path, "rb") as fh:
-            header = json.loads(fh.readline().decode("utf-8"))
+            # Bounded header read (M-03-R1a): the header is a single
+            # newline-terminated JSON line; anything longer is refused.
+            raw_header = fh.readline(MAX_HEADER + 1)
+            if len(raw_header) > MAX_HEADER or not raw_header.endswith(b"\n"):
+                raise SystemExit("crypto header line missing or exceeds length limit")
+            header = json.loads(raw_header.decode("utf-8"))
             if header.get("format") != "sumaiboard-backup-crypto-v1":
                 raise SystemExit("unknown backup crypto format")
             if int(header.get("chunk_size", 0)) != CHUNK:

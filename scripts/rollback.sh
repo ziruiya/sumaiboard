@@ -34,31 +34,57 @@ if [ "$PROFILE" = "product" ]; then
     exit 1
   fi
 fi
-# Schema compatibility (M-02-R2): compare the live schema summary with the
-# summary recorded at the snapshot release; a proof file may attest that
-# the snapshot code was verified on the live (newer) schema (spec D-05).
+# Schema compatibility (M-02-R2 + round-3 R2a): compare the live schema
+# summary with the summary recorded at the snapshot release; a proof
+# file may attest that the snapshot code was verified on the live
+# (newer) schema (spec D-05). R2a: a missing or illegal summary on
+# EITHER side is a HARD REFUSAL - a failed query or missing history is
+# never interpreted as compatible. schema_hash itself fails closed: a
+# failed/empty query produces no hash at all (never the hash of an
+# empty stream).
 schema_hash() {
-  (cd "$TARGET" && docker compose exec -T mysql sh -c \
+  local out
+  out=$(cd "$TARGET" && docker compose exec -T mysql sh -c \
     'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" -N "$MYSQL_DATABASE" -e "
 SELECT CONCAT(TABLE_NAME,CHAR(124),COLUMN_NAME,CHAR(124),COLUMN_TYPE,CHAR(124),IS_NULLABLE,CHAR(124),COALESCE(COLUMN_DEFAULT,CHAR(45))) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION;
-SELECT CONCAT(TABLE_NAME,CHAR(124),INDEX_NAME,CHAR(124),GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() GROUP BY TABLE_NAME,INDEX_NAME ORDER BY TABLE_NAME,INDEX_NAME;"' 2>/dev/null) \
-    | sha256sum | cut -d' ' -f1
+SELECT CONCAT(TABLE_NAME,CHAR(124),INDEX_NAME,CHAR(124),GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() GROUP BY TABLE_NAME,INDEX_NAME ORDER BY TABLE_NAME,INDEX_NAME;"' 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  printf '%s' "$out" | sha256sum | cut -d' ' -f1
 }
 LIVE_SCHEMA=$(schema_hash || echo "")
 SNAP_SCHEMA=$(grep -F "to=$SNAP_SHA" "$TARGET/releases.log" 2>/dev/null | grep "result=success" | tail -1 | sed -n 's/.*schema_after=\([0-9a-f]*\).*/\1/p' || true)
-if [ -n "$LIVE_SCHEMA" ] && [ -n "$SNAP_SCHEMA" ] && [ "$LIVE_SCHEMA" != "$SNAP_SCHEMA" ]; then
-  if [ -f "$TARGET/schema-compat/$SNAP_SHA.proof" ] && grep -q "^schema_sha256=$LIVE_SCHEMA" "$TARGET/schema-compat/$SNAP_SHA.proof"; then
+if ! [[ "$LIVE_SCHEMA" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "refusing: live schema summary unavailable or illegal ('$LIVE_SCHEMA') - a failed query is not compatibility (M-02-R2a)" >&2
+  exit 1
+fi
+if ! [[ "$SNAP_SCHEMA" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "refusing: no valid schema summary recorded for the snapshot release ('$SNAP_SCHEMA') - missing history is not compatibility (M-02-R2a)" >&2
+  exit 1
+fi
+if [ "$LIVE_SCHEMA" != "$SNAP_SCHEMA" ]; then
+  if [ -f "$TARGET/schema-compat/$SNAP_SHA.proof" ] && grep -q "^schema_sha256=$LIVE_SCHEMA\$" "$TARGET/schema-compat/$SNAP_SHA.proof"; then
     echo "schema differs from snapshot release; verified compatibility proof accepted"
   else
     echo "refusing: live schema ($LIVE_SCHEMA) differs from snapshot release schema ($SNAP_SCHEMA) and no compatibility proof exists" >&2
     exit 1
   fi
 fi
+# Dedicated builder gate (M-13-R1): no silent downgrade to an unlimited
+# build. The builder must exist, be running and carry the frozen limits.
+docker buildx inspect sb-builder >/dev/null 2>&1 || {
+  echo "refusing: dedicated builder sb-builder is unavailable (M-13-R1)" >&2; exit 1; }
+BUILDER_CID=$(docker ps --filter "name=buildkit_sb-builder" --format '{{.ID}}' | head -1)
+[ -n "$BUILDER_CID" ] || { echo "refusing: sb-builder container is not running (M-13-R1)" >&2; exit 1; }
+BUILDER_NANO=$(docker inspect "$BUILDER_CID" --format '{{.HostConfig.NanoCpus}}') || exit 1
+BUILDER_MEM=$(docker inspect "$BUILDER_CID" --format '{{.HostConfig.Memory}}') || exit 1
+if [ "$BUILDER_NANO" != "2000000000" ] || [ "$BUILDER_MEM" != "8589934592" ]; then
+  echo "refusing: sb-builder limits non-conforming (NanoCpus=$BUILDER_NANO Memory=$BUILDER_MEM, expected 2000000000/8589934592) (M-13-R1)" >&2
+  exit 1
+fi
 printf '{"owner":"rollback.sh","pid":%s,"started_at":"%s"}\n' "$$" "$(date -Is)" > "$TARGET/run/maintenance.flag"
 (cd "$SNAP" && tar -cf - --exclude='.env' .) | (cd "$TARGET" && tar -xf -)
-BUILDER_ENV=""
-docker buildx inspect sb-builder >/dev/null 2>&1 && BUILDER_ENV="BUILDX_BUILDER=sb-builder"
-(cd "$TARGET" && env $BUILDER_ENV docker compose build && docker compose up -d)
+# M-02-R2b: build, run and record with the SNAPSHOT's SHA.
+(cd "$TARGET" && BUILD_REVISION="$SNAP_SHA" BUILDX_BUILDER=sb-builder docker compose build && BUILD_REVISION="$SNAP_SHA" docker compose up -d)
 PORT=$(grep -oE '127.0.0.1:[0-9]+' "$TARGET/docker-compose.yml" | head -1 | cut -d: -f2); PORT=${PORT:-18080}
 for i in $(seq 1 40); do
   if curl -sf "http://127.0.0.1:$PORT/api/health/ready" >/dev/null 2>&1; then

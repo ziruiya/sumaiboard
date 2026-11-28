@@ -57,6 +57,14 @@ MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
 )
+# Controlled internal acceptance entry (GPT round-3 smoke ruling): while
+# the maintenance flag is up, deploy.sh's smoke must still exercise the
+# full request path WITHOUT opening the deployment to external business
+# traffic. Requests carrying this deployment-local token in the
+# X-Maintenance-Bypass header pass the maintenance gate only; every
+# other check (auth, CSRF, sample guard) still applies. An empty token
+# disables the entry completely.
+MAINTENANCE_BYPASS_TOKEN = os.getenv("MAINTENANCE_BYPASS_TOKEN", "").strip()
 MFA_KEY_PROBE_PLAINTEXT = b"sumaiboard-mfa-key-probe-v1"
 _TRUSTED_PUBLIC_ORIGIN: Optional[tuple[str, str, int]] = None
 _PUBLIC_ORIGIN_SCHEME: str = "http"
@@ -947,13 +955,24 @@ class MaintenanceMiddleware:
             raw_path = scope["path"]
             path = raw_path.removesuffix("/")
             if raw_path.startswith("/api/") and path not in self._ALLOWED_PATHS:
-                if MAINTENANCE_FLAG_FILE.exists():
+                if MAINTENANCE_FLAG_FILE.exists() and not self._bypass_authorized(scope):
                     await JSONResponse(
                         {"detail": "現在メンテナンス中のため利用できません"},
                         status_code=503,
                     )(scope, receive, send)
                     return
         await self.app(scope, receive, send)
+
+    @staticmethod
+    def _bypass_authorized(scope) -> bool:
+        if not MAINTENANCE_BYPASS_TOKEN:
+            return False
+        for name, value in scope.get("headers") or []:
+            if name == b"x-maintenance-bypass":
+                return hmac.compare_digest(
+                    value.decode("latin-1"), MAINTENANCE_BYPASS_TOKEN
+                )
+        return False
 
 
 app.add_middleware(SampleGuardMiddleware)

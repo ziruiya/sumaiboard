@@ -46,20 +46,25 @@ services:
       BUILD_REVISION: ${BUILD_REVISION:-}
       APP_VERSION: ${APP_VERSION:-3.1.0}
       MAINTENANCE_FLAG_FILE: /app/run/maintenance.flag
+      # Token for the controlled internal acceptance entry (deploy smoke
+      # while the maintenance flag is up). Deployment-local secret from
+      # .env; empty = the bypass does not exist.
+      MAINTENANCE_BYPASS_TOKEN: ${MAINTENANCE_BYPASS_TOKEN:-}
       BACKUP_STATUS_FILE: /app/backups/status/last-success.json
       LEGACY_MIGRATION_AUTHORIZED: ${LEGACY_MIGRATION_AUTHORIZED:-}
       MONITOR_WEBHOOK_URL: ${MONITOR_WEBHOOK_URL:-}
     volumes:
       - referral-documents:/app/private_storage/referral-documents
       # M-09 persistent wiring: the env paths above only work because these
-      # host bind mounts exist. The deployment directory itself is mounted
-      # at /deploy so the app reads the SAME maintenance flag file that
-      # deploy.sh/backup.sh write on the host ($TARGET/.maintenance.flag),
-      # the backup status directory written by backup.sh, the attachment
-      # root and the initial-admin password file directory.
+      # host bind mounts exist. The app reads the SAME maintenance flag
+      # file that deploy.sh/backup.sh write on the host (./run), the
+      # attachment root and the initial-admin password file directory.
+      # M-09-R2: the app receives ONLY the backup status directory,
+      # read-only - it has no write access to backup generations, so a
+      # compromised app cannot modify or delete backups.
       - ./run:/app/run
       - ./attachments:/app/attachments
-      - ./backups:/app/backups
+      - ./backups/status:/app/backups/status:ro
       - ./secrets:/app/secrets:ro
 
   mysql:

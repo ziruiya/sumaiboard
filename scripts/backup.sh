@@ -7,9 +7,67 @@ cd "$DEPLOY_DIR"
 set -a; [ -f .env ] && . ./.env; set +a
 : "${DEPLOYMENT_ID:?DEPLOYMENT_ID required}"
 : "${BACKUP_DIR:?BACKUP_DIR required}"
+# --- Host path resolution (M-09-R1) -------------------------------------
+# .env values are written for the APP (container paths such as
+# /app/backups appear in some deployments), while this script runs on the
+# HOST. Host paths are therefore resolved deterministically:
+#   1. a .env BACKUP_DIR that is a genuine host path (not the /app
+#      container namespace) is the declared host location;
+#   2. otherwise the bind source that the rendered compose mounts at
+#      /app/backups is the host location;
+#   3. otherwise (first upgrade: legacy compose has no such bind yet) the
+#      deployment-local ./backups, which the new compose binds to
+#      /app/backups.
+# When both (1) and (2) exist they must agree, and the resolved host dir
+# is verified to be the very directory the app sees via the bind mount,
+# so host writes and app reads provably hit the same files.
+resolve_bind_source() { # $1 = container target path
+  docker compose config --format json 2>/dev/null | python3 -c "
+import json, sys
+try:
+    cfg = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for svc in (cfg.get('services') or {}).values():
+    for vol in svc.get('volumes') or []:
+        if vol.get('target') == '$1' and vol.get('source'):
+            print(vol['source']); sys.exit(0)
+sys.exit(1)
+" 2>/dev/null
+}
+DECLARED_BACKUP_DIR="$BACKUP_DIR"
+BIND_BACKUP_DIR="$(resolve_bind_source /app/backups || echo "")"
+if [ -z "$BIND_BACKUP_DIR" ]; then
+  # M-09-R2 mounts only the status subdir into the app; derive the host
+  # backups root from the /app/backups/status bind source's parent so the
+  # "same file" property is proven from the rendered config, not assumed.
+  _status_src="$(resolve_bind_source /app/backups/status || echo "")"
+  [ -n "$_status_src" ] && BIND_BACKUP_DIR="$(dirname "$_status_src")"
+fi
+case "$DECLARED_BACKUP_DIR" in
+  /app/*) HOST_BACKUP_DIR="$BIND_BACKUP_DIR" ;;
+  *)      HOST_BACKUP_DIR="$DECLARED_BACKUP_DIR" ;;
+esac
+[ -n "$HOST_BACKUP_DIR" ] || HOST_BACKUP_DIR="$DEPLOY_DIR/backups"
+if [ -n "$BIND_BACKUP_DIR" ] && [ -n "$DECLARED_BACKUP_DIR" ]; then
+  case "$DECLARED_BACKUP_DIR" in
+    /app/*) ;;
+    *) [ "$(realpath -m "$DECLARED_BACKUP_DIR")" = "$(realpath -m "$BIND_BACKUP_DIR")" ] || {
+         echo "BACKUP_DIR ($DECLARED_BACKUP_DIR) disagrees with the rendered /app/backups bind source ($BIND_BACKUP_DIR) - refusing (M-09-R1)" >&2; exit 1; } ;;
+  esac
+fi
+BACKUP_DIR="$HOST_BACKUP_DIR"
+export RESOLVED_BACKUP_DIR="$BACKUP_DIR"
 PINNED=0; [ "${1:-}" = "--pinned" ] && PINNED=1
 LOCK_FILE="/run/lock/sumaiboard-${DEPLOYMENT_ID}.lock"
-STATUS_DIR="$(dirname "${BACKUP_STATUS_FILE:-$BACKUP_DIR/status/last-success.json}")"
+STATUS_DIR="$BACKUP_DIR/status"
+if [ -n "${BACKUP_STATUS_FILE:-}" ]; then
+  case "$BACKUP_STATUS_FILE" in
+    /app/*) ;; # container path: its status dir maps onto $STATUS_DIR via the bind
+    *) [ "$(dirname "$(realpath -m "$BACKUP_STATUS_FILE")")" = "$(realpath -m "$STATUS_DIR")" ] || {
+         echo "BACKUP_STATUS_FILE ($BACKUP_STATUS_FILE) does not resolve into the host status dir $STATUS_DIR - refusing (M-09-R1)" >&2; exit 1; } ;;
+  esac
+fi
 mkdir -p "$BACKUP_DIR" "$STATUS_DIR" "$(dirname "$LOCK_FILE")"
 TS="$(date +%Y%m%dT%H%M%S)"
 BACKUP_ID="backup-${TS}"
@@ -46,6 +104,14 @@ open(tmp, "w").write(json.dumps(data))
 os.replace(tmp, path)
 PYEOF
 }
+FLAG_CONTENT=""
+remove_own_flag() {
+  # Remove the maintenance flag ONLY if it is still exactly the flag this
+  # run created (M-08-R1): a flag left by another maintenance transaction
+  # must never be overwritten or deleted by an independent backup.
+  [ -f "$HOST_FLAG" ] || return 0
+  [ "$(cat "$HOST_FLAG" 2>/dev/null)" = "$FLAG_CONTENT" ] && rm -f "$HOST_FLAG"
+}
 cleanup_on_error() {
   local rc=$?
   if [ $rc -ne 0 ]; then
@@ -55,7 +121,7 @@ cleanup_on_error() {
     if [ "$APP_WAS_RUNNING" = "1" ] && [ "${BACKUP_INTERNAL_MODE:-0}" != "1" ]; then
       docker compose start app >/dev/null 2>&1 || true
     fi
-    if [ "$MAINTENANCE_OWNED" = "1" ]; then rm -f "$HOST_FLAG"; fi
+    if [ "$MAINTENANCE_OWNED" = "1" ]; then remove_own_flag; fi
   fi
   exit $rc
 }
@@ -65,7 +131,12 @@ if [ "${BACKUP_INTERNAL_MODE:-0}" != "1" ]; then
   exec 9>"$LOCK_FILE"
   flock -w 600 9 || { echo "could not acquire deployment lock" >&2; exit 1; }
   mkdir -p "$(dirname "$HOST_FLAG")"
-  printf '{"owner":"backup.sh","pid":%s,"started_at":"%s"}\n' "$$" "$(date -Is)" > "$HOST_FLAG"
+  if [ -e "$HOST_FLAG" ]; then
+    echo "maintenance flag already present ($(cat "$HOST_FLAG" 2>/dev/null)) - refusing to overwrite another transaction's flag (M-08-R1); clear it via the runbook procedure" >&2
+    exit 1
+  fi
+  FLAG_CONTENT=$(printf '{"owner":"backup.sh","pid":%s,"started_at":"%s"}' "$$" "$(date -Is)")
+  printf '%s\n' "$FLAG_CONTENT" > "$HOST_FLAG"
   MAINTENANCE_OWNED=1
 fi
 
@@ -79,7 +150,20 @@ if [ "$EVENTS_ON" != "0" ]; then
 fi
 
 mkdir -p "$TMP_DIR"
-if docker compose ps app --status running -q | grep -q .; then APP_WAS_RUNNING=1; fi
+# M-08-R1: the container-state QUERY itself must succeed before its
+# result is interpreted. A failed/undetermined query is a hard refusal,
+# never evidence that the app is stopped.
+app_state() { # prints running|stopped; returns 1 when the query failed
+  local out
+  out=$(docker compose ps app --status running -q 2>/dev/null) || return 1
+  if [ -n "$out" ]; then echo "running"; else echo "stopped"; fi
+}
+APP_STATE=$(app_state) || {
+  echo "container state query failed - cannot prove the app is stopped, refusing backup (M-08-R1)" >&2
+  write_attempt "failure" "state-query-failed" "not_attempted" || true
+  exit 1
+}
+[ "$APP_STATE" = "running" ] && APP_WAS_RUNNING=1
 STOP_START=$(date +%s)
 # M-08: the consistency claim "app-stopped" must be TRUE for every backup,
 # including deploy-internal ones. In internal mode the outer deploy.sh has
@@ -88,7 +172,12 @@ STOP_START=$(date +%s)
 if [ "$APP_WAS_RUNNING" = "1" ] && [ "${BACKUP_INTERNAL_MODE:-0}" != "1" ]; then
   docker compose stop -t 30 app
 fi
-if docker compose ps app --status running -q | grep -q .; then
+APP_STATE=$(app_state) || {
+  echo "container state query failed before dump - refusing backup (M-08-R1)" >&2
+  write_attempt "failure" "state-query-failed" "not_attempted" || true
+  exit 1
+}
+if [ "$APP_STATE" = "running" ]; then
   echo "app container is still running - refusing to take an 'app-stopped' backup (M-08)" >&2
   write_attempt "failure" "app-not-stopped" "not_attempted" || true
   exit 1
@@ -103,6 +192,9 @@ docker compose exec -T mysql mysql -u"$DB_USER" -p"$DB_PASSWORD" -N "$DB_NAME" -
 while read -r t; do
   [ -z "$t" ] && continue
   c=$(docker compose exec -T mysql mysql -u"$DB_USER" -p"$DB_PASSWORD" -N "$DB_NAME" -e "SELECT COUNT(*) FROM \`$t\`" 2>/dev/null < /dev/null)
+  case "$c" in
+    ''|*[!0-9]*) echo "row count query failed for table $t - aborting backup (evidence must be complete)" >&2; exit 1 ;;
+  esac
   echo "$t $c" >> "$TMP_DIR/counts.txt"
 done < "$TMP_DIR/tables.txt"
 
@@ -133,6 +225,7 @@ for line in open(os.path.join(tmp, "counts.txt")):
     if len(parts) == 2:
         counts[parts[0]] = int(parts[1])
 manifest = {
+    "manifest_format": 2,
     "backup_id": bid,
     "deployment_id": os.environ.get("DEPLOYMENT_ID"),
     "profile": os.environ.get("DEPLOYMENT_PROFILE"),
@@ -282,45 +375,20 @@ write_attempt "success" "complete" "$OFFSITE_STATE"
 # Conditional app restore (only what this run stopped; never in internal mode).
 if [ "${BACKUP_INTERNAL_MODE:-0}" != "1" ]; then
   if [ "$APP_WAS_RUNNING" = "1" ]; then docker compose start app; fi
-  rm -f "$HOST_FLAG"
+  remove_own_flag
 fi
 
-# Rotation (spec 7.1 + M-03-R2): 14 daily + 8 ISO-weekly valid generations;
-# pinned kept. Rotation is skipped unless the newest generation's offsite
-# state is confirmed "published" (or offsite is not configured at all):
-# an unconfirmed (pending) or failed offsite copy must never let older
-# generations be deleted on the assumption the newest one is safe offsite.
-if [ "$OFFSITE_STATE" = "published" ] || [ "$OFFSITE_STATE" = "not_configured" ]; then
-  python3 - "$BACKUP_DIR" <<'PYEOF'
-import os, sys, datetime, shutil
-root = sys.argv[1]
-gens = []
-for name in sorted(os.listdir(root)):
-    path = os.path.join(root, name)
-    if name.startswith("backup-") and os.path.isdir(path) and os.path.exists(os.path.join(path, ".complete")):
-        import json
-        try:
-            pinned = json.load(open(os.path.join(path, "manifest.json"))).get("pinned")
-        except Exception:
-            pinned = False
-        gens.append((name, path, pinned))
-keep = set()
-daily = gens[-14:]
-keep.update(g[0] for g in daily)
-weeks = {}
-for g in gens:
-    try:
-        dt = datetime.datetime.strptime(g[0].replace("backup-", ""), "%Y%m%dT%H%M%S")
-        weeks.setdefault(dt.isocalendar()[:2], g)
-    except Exception:
-        pass
-keep.update(g[0] for g in list(weeks.values())[-8:])
-for name, path, pinned in gens:
-    if name not in keep and not pinned:
-        real = os.path.realpath(path)
-        if real.startswith(os.path.realpath(root) + os.sep):
-            shutil.rmtree(real)
-PYEOF
+# Rotation (spec 7.1 + M-03-R2a) is delegated to scripts/rotate-backups.sh,
+# which re-evaluates the NEWEST valid generation's offsite confirmation
+# from status/offsite-published.json at rotation time. It therefore also
+# works for asynchronously published generations: the VM puller triggers
+# the same script right after writing a fresh confirmation, so rotation
+# no longer depends on the just-created generation being confirmed inside
+# this backup run. A deferred rotation is retried at the next trigger.
+ROTATE_SCRIPT="$(cd "$(dirname "$0")" && pwd)/rotate-backups.sh"
+if [ -f "$ROTATE_SCRIPT" ]; then
+  ROTATE_ALREADY_LOCKED=1 bash "$ROTATE_SCRIPT" "$DEPLOY_DIR" \
+    || echo "rotation deferred (will retry after the next offsite confirmation)" >&2
 fi
 echo "backup complete: $BACKUP_ID (offsite=$OFFSITE_STATE)"
 trap - EXIT

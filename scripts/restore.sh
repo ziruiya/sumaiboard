@@ -22,11 +22,66 @@ esac
 [ -f "$BACKUP_DIR_ARG/.complete" ] || { echo "backup is not a complete generation" >&2; exit 1; }
 [ -f "$BACKUP_DIR_ARG/manifest.json" ] || { echo "manifest.json missing" >&2; exit 1; }
 
+# Deployment operation lock (spec 8.4): restore shares the deployment
+# flock with deploy/rollback/backup/reset (M-12-R1).
+RESTORE_DEPLOYMENT_ID=$(python3 -c "import json; print(json.load(open('$BACKUP_DIR_ARG/manifest.json'))['deployment_id'])" 2>/dev/null || echo "")
+[ -n "$RESTORE_DEPLOYMENT_ID" ] || { echo "manifest has no deployment_id - refusing restore" >&2; exit 1; }
+mkdir -p /run/lock
+exec 9>"/run/lock/sumaiboard-${RESTORE_DEPLOYMENT_ID}.lock"
+flock -w 600 9 || { echo "could not acquire deployment lock" >&2; exit 1; }
+
+# Manifest format gate (M-10-R1): format >= 2 backups MUST carry the
+# complete frozen verification evidence set; a missing, empty or illegal
+# field is a hard refusal. Legacy generations are recognised ONLY by the
+# explicit manifest_format field (< 2 or absent), never by silently
+# skipping whichever fields happen to be missing.
+MANIFEST_FORMAT=$(python3 - "$BACKUP_DIR_ARG/manifest.json" <<'PYEOF'
+import json, re, sys
+m = json.load(open(sys.argv[1]))
+fmt = m.get("manifest_format") or 1
+if fmt >= 2:
+    errors = []
+    def need_sha(key, value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value or ""):
+            errors.append(f"{key} missing/not a sha256")
+    for key in ("backup_id", "deployment_id", "profile"):
+        if not m.get(key):
+            errors.append(f"{key} missing")
+    if not isinstance(m.get("tenant_id"), int) or m["tenant_id"] < 1:
+        errors.append("tenant_id missing/illegal")
+    need_sha("db_sha256", m.get("db_sha256"))
+    need_sha("storage_sha256", m.get("storage_sha256"))
+    if not isinstance(m.get("table_counts"), dict) or not m["table_counts"]:
+        errors.append("table_counts missing/empty")
+    need_sha("schema_summary_sha256", m.get("schema_summary_sha256"))
+    ks = m.get("key_summaries") or {}
+    need_sha("key_summaries.company_settings", ks.get("company_settings"))
+    need_sha("key_summaries.admin_users", ks.get("admin_users"))
+    ah = m.get("audit_head")
+    if ah != "absent" and not (isinstance(ah, str) and re.fullmatch(r"[0-9]+\|[0-9a-f]{64}", ah or "")):
+        errors.append("audit_head missing/illegal")
+    if not isinstance(m.get("storage_files"), list):
+        errors.append("storage_files missing/not a list")
+    if errors:
+        raise SystemExit("format-2 manifest evidence incomplete - refusing restore (M-10-R1): " + "; ".join(errors))
+print(fmt)
+PYEOF
+) || exit 1
+if [ "$MANIFEST_FORMAT" -ge 2 ]; then
+  echo "manifest format $MANIFEST_FORMAT: full verification evidence set present"
+else
+  echo "manifest format $MANIFEST_FORMAT (legacy): reduced verification set, distinguished by explicit format field (M-10-R1)"
+fi
+export MANIFEST_FORMAT
+
 # Verify hashes before anything is loaded (spec 7.3: verify first).
 python3 - "$BACKUP_DIR_ARG" <<'PYEOF'
 import hashlib, json, os, sys
 root = sys.argv[1]
 manifest = json.load(open(os.path.join(root, "manifest.json")))
+for key in ("db_sha256", "storage_sha256"):
+    if not manifest.get(key):
+        raise SystemExit(f"manifest {key} missing - refusing restore")
 def sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -40,58 +95,29 @@ if sha(os.path.join(root, "storage.tar")) != manifest["storage_sha256"]:
 print("hash verification OK for", manifest["backup_id"])
 PYEOF
 
-# Safe unpack check for the storage tar (data filter semantics in python).
+# Safe unpack check for the storage tar (M-10-R2): equivalent of tarfile
+# filter='data'. ONLY regular files and directories with safe relative
+# names may be extracted; device files, FIFOs, sockets, links and any
+# name escaping the target root are refused, and the extraction target
+# is bounded to the validated member set (extraction happens into the
+# restore stack's /app only, and the restored file set is verified
+# file-by-file against the manifest below).
 python3 - "$BACKUP_DIR_ARG/storage.tar" <<'PYEOF'
-import sys, tarfile
+import posixpath, sys, tarfile
 with tarfile.open(sys.argv[1]) as tf:
     for member in tf.getmembers():
         name = member.name
-        if name.startswith("/") or ".." in name.split("/") or member.issym() or member.islnk():
-            raise SystemExit(f"unsafe tar member: {name}")
-print("tar safety check OK")
+        if member.isdev() or member.isfifo() or member.issym() or member.islnk():
+            raise SystemExit(f"unsafe tar member type: {name}")
+        if not (member.isfile() or member.isdir()):
+            raise SystemExit(f"unsafe tar member type: {name}")
+        if name.startswith("/") or "\x00" in name:
+            raise SystemExit(f"unsafe tar member name: {name!r}")
+        norm = posixpath.normpath(name)
+        if norm == ".." or norm.startswith("../") or norm.startswith("/"):
+            raise SystemExit(f"tar member escapes target root: {name}")
+print("tar safety check OK (data-filter equivalent, M-10-R2)")
 PYEOF
-
-# Full resource inventory (spec 7.3 R33-R3 + M-12): BEFORE any destructive
-# operation, verify that every resource this restore will delete or reuse
-# actually belongs to the restore project. Inventory commands must succeed
-# (fail closed); unknown resources, label anomalies or name collisions are
-# a hard refusal, not a warning.
-echo "== docker inventory (all, incl. stopped) =="
-docker compose ls -a
-docker volume ls
-docker network ls
-for vol in $(docker volume ls -q); do
-  owner=$(docker volume inspect "$vol" --format '{{ index .Labels "com.docker.compose.project" }}' 2>/dev/null) || {
-    echo "cannot inspect volume $vol - refusing restore" >&2; exit 1; }
-  if [ "$owner" = "$PROJECT" ]; then
-    case "$vol" in
-      *restore*) ;;
-      *) echo "volume $vol claims restore project but carries no restore marker - refusing" >&2; exit 1;;
-    esac
-  fi
-  case "$vol" in
-    *restore*) if [ "$owner" != "$PROJECT" ] && [ -n "$owner" ]; then
-        echo "restore-named volume $vol owned by foreign project '$owner' - refusing" >&2; exit 1; fi;;
-  esac
-done
-for net in $(docker network ls -q); do
-  nname=$(docker network inspect "$net" --format '{{ .Name }}' 2>/dev/null) || {
-    echo "cannot inspect network $net - refusing restore" >&2; exit 1; }
-  nowner=$(docker network inspect "$net" --format '{{ index .Labels "com.docker.compose.project" }}' 2>/dev/null || echo "")
-  case "$nname" in
-    *restore*) if [ "$nowner" != "$PROJECT" ] && [ -n "$nowner" ]; then
-        echo "restore-named network $nname owned by foreign project '$nowner' - refusing" >&2; exit 1; fi;;
-  esac
-done
-for cid in $(docker ps -aq); do
-  cproj=$(docker inspect "$cid" --format '{{ index .Config.Labels "com.docker.compose.project" }}' 2>/dev/null || echo "")
-  cname=$(docker inspect "$cid" --format '{{ .Name }}' 2>/dev/null || echo "")
-  case "$cname" in
-    *restore*) if [ "$cproj" != "$PROJECT" ]; then
-        echo "restore-named container $cname belongs to project '$cproj', not $PROJECT - refusing" >&2; exit 1; fi;;
-  esac
-done
-echo "resource ownership verification OK for project $PROJECT"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -121,7 +147,66 @@ export MFA_ENCRYPTION_KEY="${MFA_ENCRYPTION_KEY:-}"
 export OPS_STATUS_TOKEN=""
 
 COMPOSE="docker compose -f $REPO_DIR/docker-compose.verify.yml"
-# M-12: down -v runs only after the ownership verification above passed;
+
+# Precise resource verification (M-12-R1, spec 7.3 R33-R3): the exact set
+# of resources the upcoming down -v / up will delete or reuse is derived
+# from the RENDERED compose configuration of this restore project -
+# never from name-pattern matching. Every existing resource in that set
+# is checked for name, compose project label and actual mounts; every
+# existing resource carrying this project's label must be in the set.
+# Any inventory/inspect failure is a hard refusal.
+echo "== docker inventory (all, incl. stopped; display only) =="
+docker compose ls -a
+docker volume ls
+docker network ls
+RENDERED=$($COMPOSE config --format json) || { echo "cannot render restore compose config - refusing restore (M-12-R1)" >&2; exit 1; }
+python3 - "$PROJECT" "$RENDERED" <<'PYEOF'
+import json, subprocess, sys
+project = sys.argv[1]
+rendered = json.loads(sys.argv[2])
+def run(args):
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"inventory command failed ({' '.join(args)}): {r.stderr.strip()} - refusing restore (M-12-R1)")
+    return r.stdout
+if rendered.get("name") != project:
+    raise SystemExit(f"rendered project name {rendered.get('name')!r} != target project {project!r} - refusing restore (M-12-R1)")
+exp_containers, exp_binds = set(), set()
+for svc in (rendered.get("services") or {}).values():
+    if svc.get("container_name"):
+        exp_containers.add(svc["container_name"])
+    for vol in svc.get("volumes") or []:
+        if vol.get("type") == "bind" and vol.get("source"):
+            exp_binds.add(vol["source"])
+exp_volumes = {v.get("name") for v in (rendered.get("volumes") or {}).values() if v.get("name")}
+exp_networks = {n.get("name") for n in (rendered.get("networks") or {}).values() if n.get("name")}
+for cid in run(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"]).split():
+    info = json.loads(run(["docker", "inspect", cid]))[0]
+    name = info["Name"].lstrip("/")
+    if name not in exp_containers:
+        raise SystemExit(f"container {name} carries project label {project} but is not in the rendered resource list - refusing restore (M-12-R1)")
+    for m in info.get("Mounts") or []:
+        if m.get("Type") == "volume" and m.get("Name") not in exp_volumes:
+            raise SystemExit(f"container {name} mounts unexpected volume {m.get('Name')} - refusing restore (M-12-R1)")
+        if m.get("Type") == "bind" and m.get("Source") not in exp_binds:
+            raise SystemExit(f"container {name} mounts unexpected bind source {m.get('Source')} - refusing restore (M-12-R1)")
+for vol in run(["docker", "volume", "ls", "-q"]).split():
+    info = json.loads(run(["docker", "volume", "inspect", vol]))[0]
+    owner = (info.get("Labels") or {}).get("com.docker.compose.project")
+    if vol in exp_volumes and owner != project:
+        raise SystemExit(f"volume {vol} is in the rendered resource list but owned by project {owner!r} - refusing restore (M-12-R1)")
+    if owner == project and vol not in exp_volumes:
+        raise SystemExit(f"volume {vol} carries project label {project} but is not in the rendered resource list - refusing restore (M-12-R1)")
+for net in run(["docker", "network", "ls", "-q"]).split():
+    info = json.loads(run(["docker", "network", "inspect", net]))[0]
+    owner = (info.get("Labels") or {}).get("com.docker.compose.project")
+    if info["Name"] in exp_networks and owner != project:
+        raise SystemExit(f"network {info['Name']} is in the rendered resource list but owned by project {owner!r} - refusing restore (M-12-R1)")
+    if owner == project and info["Name"] not in exp_networks:
+        raise SystemExit(f"network {info['Name']} carries project label {project} but is not in the rendered resource list - refusing restore (M-12-R1)")
+print(f"precise resource verification OK for project {project}: containers={sorted(exp_containers)} volumes={sorted(exp_volumes)} networks={sorted(exp_networks)}")
+PYEOF
+# M-12: down -v runs only after the precise verification above passed;
 # its failure is fatal, never ignored.
 $COMPOSE down -v
 $COMPOSE up -d mysql
@@ -191,21 +276,32 @@ python3 - "$BACKUP_DIR_ARG/manifest.json" "$WORK" <<'PYEOF'
 import hashlib, json, os, sys
 manifest = json.load(open(sys.argv[1]))
 work = sys.argv[2]
+fmt = int(os.environ.get("MANIFEST_FORMAT", "1"))
 def h(name):
     return hashlib.sha256(open(os.path.join(work, name), "rb").read()).hexdigest()
-errors = []
-if manifest.get("schema_summary_sha256") and h("schema-summary-src.txt") != manifest["schema_summary_sha256"]:
-    errors.append("schema summary mismatch")
+errors, skipped = [], []
+# M-10-R1: format >= 2 manifests passed the evidence gate at load time,
+# so EVERY check below is unconditional - a field can no longer skip its
+# own verification by being absent. Legacy formats keep the conditional
+# behaviour, but every skipped check is named explicitly.
+def check(label, expected, actual):
+    if expected:
+        if actual != expected:
+            errors.append(f"{label} mismatch")
+    elif fmt >= 2:
+        errors.append(f"{label}: expected value missing in format-{fmt} manifest")
+    else:
+        skipped.append(label)
+check("schema summary", manifest.get("schema_summary_sha256"), h("schema-summary-src.txt"))
 ks = manifest.get("key_summaries") or {}
-if ks.get("company_settings") and h("key-company.txt") != ks["company_settings"]:
-    errors.append("company_settings key summary mismatch")
-if ks.get("admin_users") and h("key-admins.txt") != ks["admin_users"]:
-    errors.append("admin users key summary mismatch")
+check("company_settings key summary", ks.get("company_settings"), h("key-company.txt"))
+check("admin users key summary", ks.get("admin_users"), h("key-admins.txt"))
 audit_head = open(os.path.join(work, "audit-head.txt")).read().strip()
-if manifest.get("audit_head") and audit_head != manifest["audit_head"]:
-    errors.append(f"audit head mismatch: {audit_head} != {manifest['audit_head']}")
+check("audit head", manifest.get("audit_head"), audit_head)
 if errors:
     raise SystemExit("stage-1 verification FAILED: " + "; ".join(errors))
+if skipped:
+    print("stage-1 legacy format: checks skipped by explicit format distinction (M-10-R1): " + ", ".join(skipped))
 print("stage-1 pristine verification OK: counts + schema + key summaries + audit head")
 PYEOF
 if [ "$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='audit_events'")" != "1" ]; then
@@ -241,11 +337,13 @@ for root in ('/app/attachments', '/app/private_storage'):
 print(json.dumps(sorted(out, key=lambda e: e['path'])))
 ")
 python3 - "$BACKUP_DIR_ARG/manifest.json" "$STORAGE_LIST" <<'PYEOF'
-import json, sys
+import json, os, sys
 manifest = json.load(open(sys.argv[1]))
 expected = manifest.get("storage_files")
 if expected is None:
-    print("manifest has no storage_files inventory (legacy generation) - skipping per-file check")
+    if int(os.environ.get("MANIFEST_FORMAT", "1")) >= 2:
+        raise SystemExit("format>=2 manifest without storage_files inventory - refusing (M-10-R1)")
+    print("manifest has no storage_files inventory (legacy format generation) - skipping per-file check")
     raise SystemExit(0)
 actual = json.loads(sys.argv[2])
 exp = {e["path"]: e for e in expected}
@@ -258,6 +356,38 @@ for p in sorted(set(exp) | set(act)):
 if diff:
     raise SystemExit("storage per-file verification FAILED: " + "; ".join(diff[:10]))
 print(f"storage per-file verification OK ({len(exp)} files)")
+PYEOF
+
+# DB -> file reference existence (M-10-R2): per-file hash equality does
+# not prove the restored database's file references resolve. Every file
+# key the DB points at (company_settings.logo_file_key, referral
+# document storage_keys) must exist in the restored storage set.
+LOGO_KEY=""
+if [ "$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='company_settings'")" = "1" ]; then
+  LOGO_KEY=$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT COALESCE(logo_file_key,'') FROM company_settings LIMIT 1" < /dev/null)
+fi
+REF_KEYS=""
+if [ "$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='referral_document_files'")" = "1" ]; then
+  REF_KEYS=$($COMPOSE exec -T mysql mysql -u"$VERIFY_DB_USER" -p"$VERIFY_DB_PASSWORD" -N sb_restore -e "SELECT storage_key FROM referral_document_files" < /dev/null)
+fi
+python3 - "$LOGO_KEY" "$REF_KEYS" "$STORAGE_LIST" <<'PYEOF'
+import json, sys
+logo_key, ref_keys_raw, storage_list = sys.argv[1], sys.argv[2], sys.argv[3]
+actual = {e["path"] for e in json.loads(storage_list)}
+missing = []
+if logo_key.strip():
+    p = "attachments/" + logo_key.strip()
+    if p not in actual:
+        missing.append(f"company_settings.logo_file_key -> {p} not in restored storage")
+for key in ref_keys_raw.splitlines():
+    key = key.strip()
+    if key:
+        p = "private_storage/referral-documents/" + key
+        if p not in actual:
+            missing.append(f"referral_document_files.storage_key -> {p} not in restored storage")
+if missing:
+    raise SystemExit("DB file-reference verification FAILED (M-10-R2): " + "; ".join(missing[:10]))
+print("DB file-reference verification OK (M-10-R2)")
 PYEOF
 
 # ---- Stage 2: safe start (sessions/challenges/enrollments/grants revoked) ----
