@@ -10,6 +10,11 @@ reordered. Memory use is bounded (<64 MiB) regardless of archive size:
 encryption streams chunk by chunk and decryption (M-03-R1) authenticates
 and writes chunk by chunk to temp files, atomically publishing the result
 only after every chunk, the total length and the exact EOF are verified.
+The manifest is streamed too (GPT round-5, M-03-R1a): on encryption it is
+fed from its file in bounded reads, and on decryption its bytes are
+written straight to the manifest temp file as they are authenticated -
+the manifest is never accumulated in memory, so a maximum-size manifest
+(16 MiB) no longer pushes peak RSS over the frozen 64 MiB cap.
 """
 import argparse
 import base64
@@ -32,6 +37,25 @@ MAX_MANIFEST = 16 * 1024 * 1024
 MAX_HEADER = 64 * 1024
 
 
+def _tame_allocator() -> None:
+    """Keep peak RSS at the true working set (round-5 M-03-R1a).
+
+    glibc raises its mmap threshold dynamically (up to 32 MiB), so the
+    per-chunk multi-MiB blocks (chunk plaintext, Fernet token) end up
+    served from the heap arena and are not returned to the OS when
+    freed - RSS ratchets upward chunk after chunk even though live
+    memory stays flat (measured: 69.5 MiB peak without this, 61.8 MiB
+    with it, at maximum manifest + archive input). Pinning the mmap
+    threshold to 256 KiB makes every large block mmap-backed and
+    immediately releasable. Best-effort: a no-op without glibc.
+    """
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").mallopt(-3, 256 * 1024)  # M_MMAP_THRESHOLD
+    except Exception:
+        pass
+
+
 def derive_key(passphrase: bytes, salt: bytes) -> bytes:
     key = hashlib.pbkdf2_hmac("sha256", passphrase, salt, ITERATIONS, dklen=32)
     return base64.urlsafe_b64encode(key)
@@ -44,19 +68,18 @@ def read_passphrase(path: str) -> bytes:
 
 def encrypt(archive_path: str, manifest_path: str, out_path: str,
             passphrase_file: str, backup_id: str) -> None:
+    _tame_allocator()
     passphrase = read_passphrase(passphrase_file)
     salt = os.urandom(16)
     fernet = Fernet(derive_key(passphrase, salt))
-    # Bounded manifest read (M-03-R1a): refuse oversize manifests instead
-    # of loading them without a limit.
-    if os.path.getsize(manifest_path) > MAX_MANIFEST:
-        raise SystemExit(f"manifest exceeds {MAX_MANIFEST} bytes - refusing to encrypt")
-    with open(manifest_path, "rb") as mfh:
-        manifest = mfh.read(MAX_MANIFEST + 1)
-    if len(manifest) > MAX_MANIFEST:
+    # Bounded manifest (M-03-R1a + round-5 M-03-R1a memory): refuse
+    # oversize manifests by size; the manifest is then fed into the
+    # payload via readinto (see below) - never held in memory in full.
+    manifest_size = os.path.getsize(manifest_path)
+    if manifest_size > MAX_MANIFEST:
         raise SystemExit(f"manifest exceeds {MAX_MANIFEST} bytes - refusing to encrypt")
     archive_name = os.path.basename(archive_path)
-    payload_size = 8 + len(manifest) + os.path.getsize(archive_path)
+    payload_size = 8 + manifest_size + os.path.getsize(archive_path)
     total_chunks = max(1, (payload_size + CHUNK - 1) // CHUNK)
     header = {
         "format": "sumaiboard-backup-crypto-v1",
@@ -68,56 +91,81 @@ def encrypt(archive_path: str, manifest_path: str, out_path: str,
         "backup_id": backup_id,
         "archive": archive_name,
     }
-    with open(archive_path, "rb") as archive, open(out_path, "wb") as out:
+    with open(manifest_path, "rb") as mfh, open(archive_path, "rb") as archive, \
+            open(out_path, "wb") as out:
         out.write(json.dumps(header).encode("utf-8") + b"\n")
+        # Zero-copy payload assembly (round-5 M-03-R1a memory): each
+        # chunk's plaintext buffer is allocated at its final size, the
+        # binding header is written into its head, and the payload bytes
+        # are readinto() the rest of the buffer straight from the
+        # manifest/archive files - the payload is never copied through
+        # intermediate buffers. (This cryptography build's Fernet.encrypt
+        # accepts bytes only, so one bytes() copy of the assembled chunk
+        # remains; it is the minimum the format allows.)
+        reader = _PayloadReader(struct.pack(">Q", manifest_size), [mfh, archive])
+        for index in range(total_chunks):
+            size = min(CHUNK, payload_size - index * CHUNK)
+            binding = json.dumps({
+                "backup_id": backup_id, "archive": archive_name,
+                "index": index, "total": total_chunks,
+            }).encode("utf-8")
+            start = len(binding) + 1
+            plain = bytearray(start + size)
+            plain[:len(binding)] = binding
+            plain[len(binding)] = 0x0A  # b"\n"
+            if reader.readinto(memoryview(plain)[start:]) != size:
+                raise SystemExit("payload shorter than declared input sizes")
+            token = fernet.encrypt(bytes(plain))
+            out.write(struct.pack(">Q", len(token)))
+            out.write(token)
 
-        def payload_stream():
-            yield struct.pack(">Q", len(manifest))
-            yield manifest
-            while True:
-                data = archive.read(CHUNK)
-                if not data:
-                    break
-                yield data
 
-        buffer = b""
-        index = 0
-        for piece in payload_stream():
-            buffer += piece
-            while len(buffer) >= CHUNK:
-                chunk, buffer = buffer[:CHUNK], buffer[CHUNK:]
-                _write_chunk(out, fernet, backup_id, archive_name, index, total_chunks, chunk)
-                index += 1
-        if buffer or index == 0:
-            _write_chunk(out, fernet, backup_id, archive_name, index, total_chunks, buffer)
-            index += 1
-        if index != total_chunks:
-            raise SystemExit(f"chunk count mismatch: wrote {index}, header says {total_chunks}")
+class _PayloadReader:
+    """Sequential readinto over the payload: 8-byte manifest-length
+    prefix, then the manifest file, then the archive file."""
 
+    def __init__(self, prefix: bytes, files):
+        self._prefix = memoryview(prefix)
+        self._files = list(files)
 
-def _write_chunk(out, fernet, backup_id, archive, index, total, data):
-    binding = json.dumps({
-        "backup_id": backup_id, "archive": archive, "index": index, "total": total,
-    }).encode("utf-8")
-    token = fernet.encrypt(binding + b"\n" + data)
-    out.write(struct.pack(">Q", len(token)))
-    out.write(token)
+    def readinto(self, view) -> int:
+        n = 0
+        while n < len(view):
+            if len(self._prefix):
+                take = min(len(self._prefix), len(view) - n)
+                view[n:n + take] = self._prefix[:take]
+                self._prefix = self._prefix[take:]
+                n += take
+                continue
+            if not self._files:
+                break
+            got = self._files[0].readinto(view[n:])
+            if got:
+                n += got
+            else:
+                self._files.pop(0)
+        return n
 
 
 def decrypt(enc_path: str, out_archive: str, out_manifest: str,
             passphrase_file: str, expect_backup_id: str = "") -> dict:
     """Streaming decrypt (M-03-R1).
 
-    Authenticates and writes chunk by chunk. Peak memory is bounded by one
-    chunk plus the (size-capped) manifest; the archive is never accumulated
-    in memory. Token length, manifest length and chunk count are validated
-    before data is trusted. Results are written to temp files in the
+    Authenticates and writes chunk by chunk. Peak memory is bounded by
+    one chunk plus small fixed buffers: neither the archive nor the
+    manifest is ever accumulated in memory - manifest bytes are written
+    straight to the manifest temp file as they are authenticated
+    (round-5 M-03-R1a; previously the size-capped manifest was buffered
+    whole, which pushed a maximum-size manifest over the 64 MiB cap).
+    Token length, manifest length and chunk count are validated before
+    data is trusted. Results are written to temp files in the
     destination directory and atomically renamed only after every chunk,
     the total payload length and the exact end-of-file position verify;
     any failure removes the temp outputs.
     """
     MAX_TOKEN = CHUNK * 2
     MAX_CHUNKS = 100000
+    _tame_allocator()
     passphrase = read_passphrase(passphrase_file)
     out_dir = os.path.dirname(os.path.abspath(out_archive)) or "."
     # Exclusive random temp files (M-03-R1a): mkstemp creates with
@@ -146,10 +194,11 @@ def decrypt(enc_path: str, out_archive: str, out_manifest: str,
             if expect_backup_id and header["backup_id"] != expect_backup_id:
                 raise SystemExit("backup_id mismatch in header")
             manifest_len = None
-            manifest_buf = bytearray()
+            manifest_written = 0
             prefix_buf = bytearray()
             archive_bytes = 0
-            with open(tmp_archive, "wb") as archive_out:
+            with open(tmp_archive, "wb") as archive_out, \
+                    open(tmp_manifest, "wb") as manifest_out:
                 for index in range(total):
                     raw_len = fh.read(8)
                     if len(raw_len) != 8:
@@ -164,37 +213,43 @@ def decrypt(enc_path: str, out_archive: str, out_manifest: str,
                         plain = fernet.decrypt(token)
                     except InvalidToken:
                         raise SystemExit(f"chunk {index} authentication failed")
-                    binding_line, _, data = plain.partition(b"\n")
-                    binding = json.loads(binding_line.decode("utf-8"))
+                    nl = plain.find(b"\n")
+                    if nl < 0:
+                        raise SystemExit(f"chunk {index} binding separator missing")
+                    binding = json.loads(plain[:nl].decode("utf-8"))
                     if (binding["backup_id"] != header["backup_id"]
                             or binding["archive"] != header["archive"]
                             or binding["index"] != index or binding["total"] != total):
                         raise SystemExit(f"chunk {index} binding mismatch")
-                    view = data
+                    # memoryview: the payload slice is written to disk
+                    # without copying the chunk a second time.
+                    view = memoryview(plain)[nl + 1:]
                     if manifest_len is None:
-                        prefix_buf += view
+                        need = 8 - len(prefix_buf)
+                        head = view[:need]
+                        prefix_buf += head.tobytes()
+                        view = view[len(head):]
                         if len(prefix_buf) < 8:
                             continue
-                        (manifest_len,) = struct.unpack(">Q", bytes(prefix_buf[:8]))
+                        (manifest_len,) = struct.unpack(">Q", bytes(prefix_buf))
                         if manifest_len < 0 or manifest_len > MAX_MANIFEST:
                             raise SystemExit("manifest length out of bounds")
-                        view = bytes(prefix_buf[8:])
                         prefix_buf = bytearray()
-                    if manifest_len is not None and len(manifest_buf) < manifest_len:
-                        take = min(manifest_len - len(manifest_buf), len(view))
-                        manifest_buf += view[:take]
-                        view = view[take:]
-                    if view:
+                    if manifest_written < manifest_len:
+                        take = min(manifest_len - manifest_written, len(view))
+                        if take:
+                            manifest_out.write(view[:take])
+                            manifest_written += take
+                            view = view[take:]
+                    if len(view):
                         archive_out.write(view)
                         archive_bytes += len(view)
                 if fh.read(1):
                     raise SystemExit("trailing data after final chunk")
-            if manifest_len is None or len(manifest_buf) != manifest_len:
+            if manifest_len is None or manifest_written != manifest_len:
                 raise SystemExit("payload shorter than declared manifest")
             if archive_bytes <= 0:
                 raise SystemExit("empty archive payload")
-        with open(tmp_manifest, "wb") as fh:
-            fh.write(bytes(manifest_buf))
         os.replace(tmp_manifest, out_manifest)
         os.replace(tmp_archive, out_archive)
     except BaseException:

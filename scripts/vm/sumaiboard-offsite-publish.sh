@@ -18,8 +18,17 @@
 # what gets published (no verify-then-move TOCTOU). Ownership and
 # permissions must be set successfully AND read back (owner root:root,
 # mode 444, sha256 equal to the verified copy); any failure is a failed
-# publish: the destination is removed, the staging file is kept for a
-# later retry, and nothing is recorded as published.
+# publish: the staging file is kept for a later retry, and nothing is
+# recorded as published.
+#
+# Rework (GPT round-5, M-03-PUBLISH-R1a): finalisation ORDER. Ownership,
+# permissions, stat and hash readback ALL complete on the intake copy
+# BEFORE the generation becomes visible in the archive; the atomic
+# rename into the archive is the very last step. An interruption at any
+# earlier point therefore leaves nothing in the archive - important
+# because the pull side builds its published-confirmation purely from
+# archive filenames, so a non-finalised file in the archive would be
+# misreported as published.
 set -euo pipefail
 STAGING="${SB_STAGING:-/home/sbbackup/staging}"
 ARCHIVE="${SB_ARCHIVE:-/home/hatch/workspace/backups/sumaiboard-offsite}"
@@ -62,28 +71,33 @@ for dep_dir in "$STAGING"/*/; do
       continue
     fi
     verified_sha=$(sha256sum "$intake/verified.tar.enc" | cut -d' ' -f1)
-    # Atomic publish of the verified copy (intake and archive share a
-    # filesystem), then ownership/permission finalisation with readback.
-    mv "$intake/verified.tar.enc" "$dest"
+    # Finalisation ENTIRELY inside the intake (M-03-PUBLISH-R1a):
+    # ownership, permissions, stat and hash readback must all succeed on
+    # the intake copy before anything appears in the archive. On failure
+    # the intake copy is discarded with the temp dirs, the staging file
+    # is kept for a later retry, and the archive is never touched.
     PUBLISH_OK=1
-    chown root:root "$dest" 2>/dev/null || PUBLISH_OK=0
-    if [ "$PUBLISH_OK" = "1" ]; then chmod 444 "$dest" || PUBLISH_OK=0; fi
+    chown root:root "$intake/verified.tar.enc" 2>/dev/null || PUBLISH_OK=0
+    if [ "$PUBLISH_OK" = "1" ]; then chmod 444 "$intake/verified.tar.enc" || PUBLISH_OK=0; fi
     if [ "$PUBLISH_OK" = "1" ]; then
-      [ "$(stat -c '%U:%G' "$dest" 2>/dev/null)" = "root:root" ] || PUBLISH_OK=0
+      [ "$(stat -c '%U:%G' "$intake/verified.tar.enc" 2>/dev/null)" = "root:root" ] || PUBLISH_OK=0
     fi
     if [ "$PUBLISH_OK" = "1" ]; then
-      [ "$(stat -c '%a' "$dest" 2>/dev/null)" = "444" ] || PUBLISH_OK=0
+      [ "$(stat -c '%a' "$intake/verified.tar.enc" 2>/dev/null)" = "444" ] || PUBLISH_OK=0
     fi
     if [ "$PUBLISH_OK" = "1" ]; then
-      [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$verified_sha" ] || PUBLISH_OK=0
+      [ "$(sha256sum "$intake/verified.tar.enc" | cut -d' ' -f1)" = "$verified_sha" ] || PUBLISH_OK=0
     fi
     if [ "$PUBLISH_OK" != "1" ]; then
-      rm -f "$dest"
-      echo "$(date -Is) REJECT $enc publish finalisation failed (ownership/permission/hash readback) - staging file kept for retry (M-03-PUBLISH-R1)" >> "$LOG"
-      echo "PUBLISH FAILED (finalisation/readback): $enc" >&2
+      echo "$(date -Is) REJECT $enc publish finalisation failed inside intake (ownership/permission/hash readback) - staging file kept for retry (M-03-PUBLISH-R1a)" >> "$LOG"
+      echo "PUBLISH FAILED (finalisation/readback in intake): $enc" >&2
       rm -rf "$tmp" "$intake"; trap - EXIT
       continue
     fi
+    # Atomic publish LAST (intake and archive share a filesystem): the
+    # rename lands the generation in the archive already owned root:root,
+    # mode 444, with a read-back-verified hash.
+    mv "$intake/verified.tar.enc" "$dest"
     echo "$(date -Is) PUBLISHED $dest (deployment=$dep_id backup=$bid)" >> "$LOG"
     echo "published: $dest"
     published=$((published+1))
