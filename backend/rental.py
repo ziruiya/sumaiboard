@@ -361,6 +361,7 @@ TABLE_DEFINITIONS = {
     "liability_fulfillments": """
         liability_id BIGINT NOT NULL, fulfillment_type VARCHAR(28) NOT NULL,
         amount BIGINT NOT NULL, matched_amount BIGINT, pending_amount BIGINT,
+        payment_id BIGINT,
         source_kind VARCHAR(28) NOT NULL, source_id BIGINT NOT NULL, reversal_of_id BIGINT,
         accounting_month DATE, idempotency_key VARCHAR(120) NOT NULL,
         created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
@@ -576,6 +577,7 @@ RELATIONSHIPS = {
     },
     "liability_fulfillments": {
         "liability_id": "expense_liabilities", "reversal_of_id": "liability_fulfillments",
+        "payment_id": "expense_payments",
     },
     "expense_reservations": {
         "liability_id": "expense_liabilities", "settlement_id": "owner_settlements",
@@ -739,6 +741,8 @@ def add_g102_columns(db):
             db.execute(
                 f"ALTER TABLE fund_accounts ADD UNIQUE KEY uq_fa_{purpose.lower()} "
                 f"(tenant_id, {key_column})")
+    _g102_add_column(db, "liability_fulfillments", "payment_id",
+                     "payment_id BIGINT NULL")
     _g102_add_column(db, "deposits", "custodian_party_id", "custodian_party_id BIGINT NULL")
     _g102_add_column(db, "deposits", "applied_amount", "applied_amount BIGINT NOT NULL DEFAULT 0")
     _g102_add_column(db, "deposits", "migration_batch_id", "migration_batch_id BIGINT NULL")
@@ -1016,8 +1020,12 @@ def _g102_normalize_expr(expr):
 
 def _g102_ensure_check(db, table, name, expression):
     row = db.execute(
-        """SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS
-           WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_NAME=?""",
+        """SELECT cc.CHECK_CLAUSE, tc.ENFORCED
+           FROM information_schema.CHECK_CONSTRAINTS cc
+           JOIN information_schema.TABLE_CONSTRAINTS tc
+             ON tc.CONSTRAINT_SCHEMA=cc.CONSTRAINT_SCHEMA
+            AND tc.CONSTRAINT_NAME=cc.CONSTRAINT_NAME
+           WHERE cc.CONSTRAINT_SCHEMA=DATABASE() AND cc.CONSTRAINT_NAME=?""",
         (name,),
     ).fetchone()
     if row is not None:
@@ -1025,6 +1033,9 @@ def _g102_ensure_check(db, table, name, expression):
             raise RuntimeError(
                 f"G1-02 schema verify: CHECK {name} on {table} has clause "
                 f"{row['CHECK_CLAUSE']!r}, expected {expression!r}")
+        if (row.get("ENFORCED") or "YES") != "YES":
+            raise RuntimeError(
+                f"G1-02 schema verify: CHECK {name} on {table} is NOT ENFORCED")
         return
     db.execute(f"ALTER TABLE `{table}` ADD CONSTRAINT `{name}` CHECK ({expression})")
 
@@ -1071,7 +1082,12 @@ G102_CHECK_CONSTRAINTS = (
     ("management_fee_accruals", "ck_g102_mfa_orig",
      "(accrual_kind='ORIGINAL' AND accrued_amount >= 0) OR accrual_kind<>'ORIGINAL'"),
     ("management_fee_deductions", "ck_g102_mfd_status",
-     "effective_status IN ('CANDIDATE','EFFECTIVE','REVERSED')"),
+     "effective_status IN ('CANDIDATE','EFFECTIVE')"),
+    ("management_fee_accruals", "ck_g102_mfa_reversal_sign",
+     "(accrual_kind<>'REVERSAL' OR accrued_amount < 0)"),
+    ("management_fee_credit_movements", "ck_g102_mfcm_sign",
+     "(movement_type IN ('OFFSET','REPAYMENT') AND amount > 0) OR "
+     "(movement_type='REVERSAL' AND amount < 0)"),
     ("management_fee_dispositions", "ck_g102_mfdisp_type",
      "disposition_type IN ('EXTERNAL_RECOVERY','WRITE_OFF')"),
     ("management_fee_credits", "ck_g102_mfc_amount", "amount > 0"),
@@ -1177,7 +1193,8 @@ G102_ADDED_COLUMN_SPECS = (
     ("payments", "migration_batch_id", "bigint", "YES", None),
     ("fund_ledger_entries", "migration_batch_id", "bigint", "YES", None),
     ("rent_charges", "migration_batch_id", "bigint", "YES", None),
-    ("owner_settlements", "settlement_kind", "varchar(16)", "NO", None),
+        ("owner_settlements", "settlement_kind", "varchar(16)", "NO", None),
+    ("liability_fulfillments", "payment_id", "bigint", "YES", None),
     ("owner_settlements", "branch_id_snapshot", "bigint", "YES", None),
     ("owner_settlements", "branch_terms_version_id", "bigint", "YES", None),
     ("owner_settlements", "migration_batch_id", "bigint", "YES", None),
@@ -1186,6 +1203,40 @@ G102_ADDED_COLUMN_SPECS = (
      "('SUBMITTED','APPROVED','FINALIZED') THEN "
      "CONCAT(management_contract_id, ':', LEFT(settlement_month, 7)) END"),
 )
+
+G102_GENERATED_COLUMN_SPECS = (
+    ("migration_batch_items", "root_identity_key",
+     "CASE WHEN item_role = 'ROOT' THEN source_identity_key END"),
+    ("management_fee_accruals", "root_key",
+     "CASE WHEN accrual_kind = 'ORIGINAL' THEN "
+     "CONCAT(management_contract_id, ':', LEFT(period_month, 7), ':', fee_item) END"),
+    ("management_fee_deductions", "effective_key",
+     "CASE WHEN effective_status = 'EFFECTIVE' AND amount > 0 THEN "
+     "CONCAT(settlement_line_id, ':', root_accrual_id) END"),
+    ("contract_month_dispositions", "current_key",
+     "CASE WHEN status = 'CONFIRMED' THEN "
+     "CONCAT(management_contract_id, ':', LEFT(period_month, 7)) END"),
+)
+
+
+def _g102_require_generated_column(db, table, column, expected_expr):
+    gen = db.execute(
+        """SELECT GENERATION_EXPRESSION, EXTRA FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?""",
+        (table, column)).fetchone()
+    if gen is None:
+        raise RuntimeError(
+            f"G1-02 schema verify: missing generated column {table}.{column}")
+    if "STORED GENERATED" not in (gen["EXTRA"] or ""):
+        raise RuntimeError(
+            f"G1-02 schema verify: {table}.{column} is not a stored "
+            "generated column")
+    if _g102_normalize_expr(gen["GENERATION_EXPRESSION"] or "") != \
+            _g102_normalize_expr(expected_expr):
+        raise RuntimeError(
+            f"G1-02 schema verify: {table}.{column} generation expression "
+            f"is {gen['GENERATION_EXPRESSION']!r}, expected {expected_expr!r}")
+
 
 def verify_and_extend_g102(db):
     """G1-02 migration v5 (rework R1-F): verify the v3/v4 schema objects are
@@ -1274,6 +1325,8 @@ def verify_and_extend_g102(db):
                                ("tenant_id", "default_payout_key"))
     _g102_require_unique_index(db, "owner_settlements", "uq_os_active_month",
                                ("tenant_id", "active_month_key"))
+    for _t, _c, _e in G102_GENERATED_COLUMN_SPECS:
+        _g102_require_generated_column(db, _t, _c, _e)
 
 def _g102_config_set(db, key, value):
     db.execute(
@@ -1553,18 +1606,28 @@ def g102_share_gate_violation(db, unit_id, start, end, *, locking_reads=False):
 def g102_assert_share_gate(db, contract_id, start, end):
     """Raise HTTPException(422) when any unit assigned to the contract has a
     share-gate violation in [start, end) (spec 4.3 entry points)."""
-    rows = db.execute(
-        """SELECT unit_id, valid_from, valid_to FROM management_contract_units
+    # Shared lock protocol (M-06-R1-R1): lock order is contract row ->
+    # unit rows (id order) -> assignment rows, and the assignment set is
+    # read only AFTER the locks are held (with locking reads), so the
+    # judged set cannot change between judgement and commit. replace_shares
+    # takes the same unit locks; activation locks the contract row in its
+    # own transaction before calling this gate.
+    db.execute(
+        "SELECT id FROM management_contracts WHERE tenant_id=? AND id=? FOR UPDATE",
+        (TENANT_ID, contract_id)).fetchone()
+    unit_ids = db.execute(
+        """SELECT DISTINCT unit_id FROM management_contract_units
            WHERE tenant_id=? AND management_contract_id=?""",
         (TENANT_ID, contract_id),
     ).fetchall()
-    # Shared lock protocol (M-06): every gate consumer locks the unit rows
-    # FOR UPDATE in id order before judging, the same lock replace_shares
-    # takes, so activation / settlement / share replacement cannot interleave
-    # their checks and writes.
-    for unit_id in sorted({row["unit_id"] for row in rows}):
+    for unit_id in sorted({row["unit_id"] for row in unit_ids}):
         db.execute("SELECT id FROM units WHERE tenant_id=? AND id=? FOR UPDATE",
                    (TENANT_ID, unit_id))
+    rows = db.execute(
+        """SELECT unit_id, valid_from, valid_to FROM management_contract_units
+           WHERE tenant_id=? AND management_contract_id=? FOR UPDATE""",
+        (TENANT_ID, contract_id),
+    ).fetchall()
     for row in rows:
         seg_start = max(start, row["valid_from"])
         seg_end = min(end, row["valid_to"]) if row["valid_to"] else end
@@ -4203,6 +4266,24 @@ def register_rental_routes(app, connect, require_actor, audit):
 
     def calculate_settlement(db, contract, month):
         contract_id = contract["id"]
+        terms_row = db.execute(
+            """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+                AND contract_id=? AND version_status<>'SUPERSEDED'
+                AND effective_from<=? AND (effective_to IS NULL OR effective_to>?)
+                ORDER BY effective_from DESC, terms_version DESC LIMIT 1""",
+            (TENANT_ID, contract_id, month, month)).fetchone()
+        if terms_row is not None:
+            snap = terms_row["terms_snapshot"]
+            snap = json.loads(snap) if isinstance(snap, (str, bytes)) else snap
+            if isinstance(snap, dict):
+                contract = dict(contract)
+                for key in ("fee_plan_id", "fee_plan_version", "fee_plan_snapshot",
+                            "charge_rule_snapshot", "settlement_cutoff_day",
+                            "remittance_day", "deposit_custodian", "branch_id",
+                            "payee_party_id"):
+                    if key in snap and snap[key] is not None:
+                        contract[key] = snap[key]
+                contract["terms_version"] = terms_row["terms_version"]
         cutoff = month_end(month)
         prior = next((peer for peer in settlement_peers(db, contract_id)
                       if peer["settlement_month"] < month), None)

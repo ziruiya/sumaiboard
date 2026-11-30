@@ -19,6 +19,18 @@ BASE = "http://127.0.0.1:18299"
 FAILURES = []
 
 
+def transfer2(payload):
+    """Cross-type conversion under the spec-14 dual control (M-10-R1-R1):
+    hq_finance registers, then the executive confirms the identical
+    payload. Returns the confirmation response."""
+    status, body = finance.call(
+        "POST", "/api/rental/g102/fund-accounts/transfers", payload)
+    if status != 201 or body.get("status") != "PENDING_CONFIRMATION":
+        return status, body
+    return exec1.call(
+        "POST", "/api/rental/g102/fund-accounts/transfers", payload)
+
+
 def check(name, condition, detail=""):
     print(("PASS " if condition else "FAIL ") + name
           + (f" :: {detail}" if detail and not condition else ""))
@@ -271,7 +283,7 @@ sql(f"""INSERT INTO fund_ledger_entries (tenant_id, entry_code,
         VALUES (1, 'R2-SEED-1', 'R2-SEED', {escrow_id}, 2, 'UNALLOCATED',
                 'OPENING', 'IN', 3000, '2026-11-01', '2026-11-01',
                 'fixture', 1, 4, 4)""")
-status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
+status, body = transfer2({
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 3000,
     "posting_date": "2026-11-30", "reason": "r2",
     "business_ref": f"SETTLEMENT:{r2_fact}", "idempotency_key": "r2-tf-1"})
@@ -283,7 +295,7 @@ status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "business_ref": f"SETTLEMENT:{r2_fact}", "idempotency_key": "r2-tf-1"})
 check("R2B05 same key different amount is 409 conflict (M-10)",
       status == 409, f"{status} {body}")
-status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
+status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 1,
     "posting_date": "2026-11-30", "reason": "r2",
     "business_ref": f"SETTLEMENT:{r2_fact}", "idempotency_key": "r2-tf-2"})
@@ -303,7 +315,7 @@ sql("""INSERT INTO owner_settlements (tenant_id, settlement_code,
        VALUES (1, 'R2-FACT-0', 2, '2027-09-01', '2027-09-30', 0, 0, 0, 0, 0,
                0, 0, 0, '{}', 'FINALIZED', 'REGULAR', 4, 4)""")
 zero_fact = sql("SELECT id FROM owner_settlements WHERE settlement_code='R2-FACT-0'")
-status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
+status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 100,
     "posting_date": "2026-11-30", "reason": "r2",
     "business_ref": f"SETTLEMENT:{zero_fact}", "idempotency_key": "r2-tf-3"})
@@ -455,33 +467,98 @@ posted_amount = sql(f"SELECT posted_amount FROM migration_batch_items WHERE id={
 check("R2C10 posted_amount read from landed fact (M-13)",
       posted_amount == "700", posted_amount)
 
-# M-14: reverse requires a real posted correction fact, not a file.
+# M-14-R1-R1: reversal requires a REAL domain correction fact. A posted
+# correction ITEM (registration metadata) is not a fact: the correction
+# below first FAILS to post because no domain reversal exists, and only
+# posts once a management-fee accrual REVERSAL row (original link, equal
+# amount) exists as its landed target.
 status, body = exec2.call("POST", f"/api/rental/g102/migration-batches/{batch_id}/transition",
                           {"action": "reverse", "reversal_approval_ref": "AP-R2"})
 check("R2C11 reverse without correction facts 422 (M-14)",
       status == 422 and "更正事実" in detail(body), f"{status} {body}")
+# Domain accrual chain for the correction target: ORIGINAL 700 (the root's
+# landed fact lives in its own batch below) -- built via template copy.
+sql("""INSERT INTO management_fee_accruals (tenant_id, management_contract_id,
+       fee_plan_id, fee_plan_version, contract_terms_version, accrual_kind,
+       period_month, posted_month, basis_type, basis_amount, basis_detail,
+       rate_snapshot, tax_rate_snapshot, tax_inclusive_snapshot,
+       minimum_fee_snapshot, rounding_snapshot, included_charge_types_snapshot,
+       accrued_amount, tax_amount, idempotency_key, created_by, updated_by)
+       SELECT 1, 2, fee_plan_id, fee_plan_version, contract_terms_version,
+              'ORIGINAL', '2027-03-01', '2027-03-01', basis_type, basis_amount,
+              basis_detail, rate_snapshot, tax_rate_snapshot,
+              tax_inclusive_snapshot, minimum_fee_snapshot, rounding_snapshot,
+              included_charge_types_snapshot, 700, tax_amount,
+              'r2c-acc-orig', 4, 4
+       FROM management_fee_accruals WHERE accrual_kind='ORIGINAL' LIMIT 1""")
+acc_orig = int(sql("SELECT id FROM management_fee_accruals WHERE idempotency_key='r2c-acc-orig'"))
+status, abatch = finance.call("POST", "/api/rental/g102/migration-batches", {
+    "batch_code": "MB-R2-ACC", "migration_kind": "INITIAL_ONBOARDING",
+    "source_description": "r2 accrual root", "cutoff_date": "2026-11-30",
+    "first_open_month": "2026-12-01", "control_totals": {"amount": 700}})
+abatch_id = abatch["id"] if status == 201 else 0
+sql(f"UPDATE management_fee_accruals SET migration_batch_id={abatch_id} WHERE id={acc_orig}")
+acc_item = {"source_system": "LEGACY", "source_namespace": "accruals",
+            "source_record_key": "A-R2-001", "object_category": "ACCRUAL",
+            "source_amount": 700, "target_entity_type": "ACCRUAL",
+            "target_entity_id": acc_orig}
+status, ait = finance.call("POST", f"/api/rental/g102/migration-batches/{abatch_id}/items",
+                           acc_item)
+check("R2C12 accrual root item created", status == 201, str(ait)[:160])
+if status == 201:
+    manager.call("POST", f"/api/rental/g102/migration-batches/{abatch_id}/transition",
+                 {"action": "validate"})
+    status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{abatch_id}/transition",
+                              {"action": "post"})
+    check("R2C12b accrual root posts against its domain fact",
+          status == 200 and body.get("status") == "POSTED", f"{status} {body}")
 status, cbatch = finance.call("POST", "/api/rental/g102/migration-batches", {
     "batch_code": "MB-R2-CORR", "migration_kind": "OPENING_ADJUSTMENT",
     "source_description": "r2 correction", "cutoff_date": "2026-11-30",
     "first_open_month": "2026-12-01", "control_totals": {}})
 cbatch_id = cbatch["id"] if status == 201 else 0
 status, cit = finance.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/items",
-                           dict(item, item_role="CORRECTION", root_item_id=it1["id"],
-                                correction_seq=1, source_amount=-700))
-check("R2C12 correction item created", status == 201, str(cit)[:160])
+                           dict(acc_item, item_role="CORRECTION",
+                                root_item_id=ait["id"], correction_seq=1,
+                                source_amount=-700))
+check("R2C12c correction item created", status == 201, str(cit)[:160])
 if status == 201:
     manager.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
                  {"action": "validate"})
     status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
                               {"action": "post"})
-    check("R2C13 correction batch posted against POSTED root (M-14)",
+    check("R2C13 correction WITHOUT domain reversal fact does NOT post (M-14-R1-R1)",
+          status == 422, f"{status} {body}")
+    # Now create the real domain correction fact and land the correction
+    # item on it.
+    sql(f"""INSERT INTO management_fee_accruals (tenant_id, management_contract_id,
+            fee_plan_id, fee_plan_version, contract_terms_version, accrual_kind,
+            original_accrual_id, period_month, posted_month, basis_type,
+            basis_amount, basis_detail, rate_snapshot, tax_rate_snapshot,
+            tax_inclusive_snapshot, minimum_fee_snapshot, rounding_snapshot,
+            included_charge_types_snapshot, accrued_amount, tax_amount,
+            idempotency_key, created_by, updated_by)
+            SELECT 1, 2, fee_plan_id, fee_plan_version, contract_terms_version,
+                   'REVERSAL', {acc_orig}, '2027-03-01', '2027-03-01', basis_type,
+                   basis_amount, basis_detail, rate_snapshot, tax_rate_snapshot,
+                   tax_inclusive_snapshot, minimum_fee_snapshot, rounding_snapshot,
+                   included_charge_types_snapshot, -700, tax_amount,
+                   'r2c-acc-rev', 4, 4 FROM management_fee_accruals
+            WHERE id={acc_orig}""")
+    acc_rev = int(sql("SELECT id FROM management_fee_accruals WHERE idempotency_key='r2c-acc-rev'"))
+    sql(f"""UPDATE migration_batch_items SET target_entity_type='ACCRUAL',
+             target_entity_id={acc_rev}, result='PENDING', failure_reason=NULL
+             WHERE id={cit['id']}""")
+    status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
+                              {"action": "post"})
+    check("R2C13b correction posts ONLY with the domain reversal fact (M-14-R1-R1)",
           status == 200 and body.get("status") == "POSTED", f"{status} {body}")
-    status, body = exec2.call("POST", f"/api/rental/g102/migration-batches/{batch_id}/transition",
+    status, body = exec2.call("POST", f"/api/rental/g102/migration-batches/{abatch_id}/transition",
                               {"action": "reverse", "reversal_approval_ref": "AP-R2",
-                               "correction_facts": {str(it1["id"]): cit["id"]}})
+                               "correction_facts": {str(ait["id"]): cit["id"]}})
     check("R2C14 reverse with real correction fact 200 REVERSED (M-14)",
           status == 200 and body.get("status") == "REVERSED", f"{status} {body}")
-    state = sql(f"SELECT result FROM migration_batch_items WHERE id={it1['id']}")
+    state = sql(f"SELECT result FROM migration_batch_items WHERE id={ait['id']}")
     check("R2C15 original item REVERSED with correction link",
           state == "REVERSED", state)
 
@@ -616,16 +693,17 @@ def item_of(liability_id):
 
 def add_fulfillment(liability_id, ftype, amount, key, matched=None, pending=None,
                     source_kind="PAYMENT", source_id=1, month="2026-11-01",
-                    reversal_of=None):
+                    reversal_of=None, payment_id=None):
     sql(f"""INSERT INTO liability_fulfillments (tenant_id, liability_id,
             fulfillment_type, amount, matched_amount, pending_amount,
             source_kind, source_id, reversal_of_id, accounting_month,
-            idempotency_key)
+            idempotency_key, payment_id)
             VALUES (1, {liability_id}, '{ftype}', {amount},
                     {matched if matched is not None else "NULL"},
                     {pending if pending is not None else "NULL"},
                     '{source_kind}', {source_id},
-                    {reversal_of if reversal_of else "NULL"}, '{month}', '{key}')""")
+                    {reversal_of if reversal_of else "NULL"}, '{month}', '{key}',
+                    {payment_id if payment_id else "NULL"})""")
     return int(sql(f"SELECT id FROM liability_fulfillments WHERE idempotency_key='{key}'"))
 
 
@@ -643,7 +721,9 @@ def recalc_liability(liability_id, as_of=None):
 # allocated so the current-balance evidence below starts from a clean
 # contract-2 slate (evidence counts ALL unallocated payments, M-16).
 sql("UPDATE payments SET status='ALLOCATED' WHERE payment_code='R2-PAY-1'")
-sql("UPDATE remittance_obligations SET status='CANCELLED' WHERE status='OPEN'")
+sql(f"""UPDATE remittance_obligations SET status='CANCELLED'
+             WHERE status='OPEN' AND settlement_id IN
+             (SELECT id FROM owner_settlements WHERE management_contract_id={FCID})""")
 status, disp = finance.call("POST", "/api/rental/g102/contract-month-dispositions", {
     "management_contract_id": FCID, "period_month": "2028-03-01",
     "result": "SKIPPED", "reason": "r2 empty month"})
@@ -694,9 +774,9 @@ q = recalc_liability(L)
 check("R2D02 21.2c(ii) pending: F=0 U=12000 Wt=12000 D=0 (M-18)",
       q["F_fulfilled"] == 0 and q["U_unfulfilled"] == 12000
       and q["Wt_pending"] == 12000 and q["D_advance"] == 0, str(q))
-add_payment(L, I, 12000, "r2-d2-pay")
+d2_pay = add_payment(L, I, 12000, "r2-d2-pay")
 add_fulfillment(L, "ADVANCE_RECOVERY", 12000, "r2-d2-transfer",
-                source_kind="ALLOCATION", source_id=alloc)
+                source_kind="ALLOCATION", source_id=alloc, payment_id=d2_pay)
 q = recalc_liability(L)
 check("R2D03 21.2c(ii) after payment+transfer: Wt=0 R=12000 D=0 (M-18)",
       q["Wt_pending"] == 0 and q["R_recovered_advance"] == 12000
@@ -774,8 +854,18 @@ check("R2D09 22.2d start: P=9000 R=12000 L=3000 D=0 (M-18)",
 # L_target rule (spec 7.4 (1)): the obligation is first reduced to
 # L_target = max(0, R - P - T) = 1000, the remainder forms D via P.
 pay2 = add_payment(L, I, 2000, "r2-d4-pay2")
-sql(f"""UPDATE advance_refund_obligations SET amount=1000
-        WHERE idempotency_key='r2-d4-obl'""")
+# The reduction is a LEGAL correction fact (M-18-R1-R1): a posted fund
+# entry ADVANCE_REFUND_OBLIGATION_CORRECTION / OUT 2000 against the
+# obligation -- never a direct UPDATE of the obligation amount.
+d4_obl = int(sql("SELECT id FROM advance_refund_obligations WHERE idempotency_key='r2-d4-obl'"))
+sql(f"""INSERT INTO fund_ledger_entries (tenant_id, entry_code,
+        transaction_group_id, fund_account_id, fund_category, entry_type,
+        direction, amount, posting_date, accounting_month, source_type,
+        source_id, created_by, updated_by)
+        VALUES (1, 'R2-D4-CORR', 'R2-D4', {company_id}, 'ADVANCE_REFUND',
+                'EXPENSE_PAYMENT', 'OUT', 2000,
+                '2026-11-22', '2026-11-01', 'ADVANCE_REFUND_OBLIGATION_CORRECTION',
+                {d4_obl}, 4, 4)""")
 q = recalc_liability(L)
 check("R2D10 22.2d after supplementary payment: L=1000 D=0 (M-18)",
       q["L_advance_open"] == 1000 and q["D_advance"] == 0

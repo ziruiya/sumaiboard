@@ -13,6 +13,7 @@ Phases:
 
 Run on the UMIDORI host. Exit code = number of failed checks.
 """
+import hashlib
 import json
 import subprocess
 import sys
@@ -102,19 +103,33 @@ FACT_SIGNATURES = {
 def facts():
     out = {}
     for table, (signature, exclusion) in FACT_SIGNATURES.items():
-        out[table] = sql(
-            f"SELECT CONCAT(COUNT(*), ':', MD5(GROUP_CONCAT({signature} "
-            f"ORDER BY id))) FROM {table} WHERE {exclusion}")
+        rows = sql(f"SELECT {signature} FROM {table} WHERE {exclusion} "
+                   f"ORDER BY id").split("\n")
+        digest = hashlib.sha256()
+        digest.update(f"{len(rows)}:".encode())
+        for line in rows:
+            digest.update(line.encode())
+            digest.update(b"\n")
+        out[table] = digest.hexdigest()
     return out
 
 
 # --- M-39 environment hard gate (before ANY destructive operation) ------------
 for _yml in (BASE_YML, CAND_YML):
-    with open(_yml) as _fh:
-        _text = _fh.read()
-    assert "g102up" in _text and "sb_g102up" in _text and "18298" in _text, \
-        f"environment gate: {_yml} does not identify the isolated g102up stack"
-print("environment gate OK: both compose files identify g102up / sb_g102up / 18298")
+    _cfg = json.loads(run(
+        f"docker compose -f {_yml} config --format json").stdout)
+    _services = _cfg.get("services", {})
+    _containers = {svc.get("container_name") for svc in _services.values()}
+    _volumes = {v.get("name") for v in _cfg.get("volumes", {}).values()}
+    assert (_cfg.get("name") or "").endswith("g102up"), f"environment gate: project {_cfg.get('name')}"
+    assert _containers == {"g102up-app", "g102up-mysql"}, \
+        f"environment gate: containers {_containers}"
+    assert "sb_g102up" in json.dumps(_cfg), \
+        "environment gate: database sb_g102up not in parsed config"
+    assert any(v and "g102up" in v for v in _volumes), \
+        f"environment gate: volumes {_volumes}"
+print("environment gate OK: parsed identity = project g102up, containers "
+      "g102up-app/g102up-mysql, database sb_g102up, g102up volume")
 
 # --- phase 1: baseline seed ---------------------------------------------------
 compose(BASE_YML, "down", "-v")
@@ -207,6 +222,18 @@ check("P3 recovery after type restored", wait_health())
 
 # --- phase 3b: partial v5 objects are rebuilt on re-run ------------------------
 sql("DELETE FROM rental_schema_migrations WHERE version=5")
+# The recovery run above returns health 200 as soon as the app serves;
+# its v5 object rebuild may still be finishing. Wait until both objects
+# provably exist before dropping them (in-sequence runs are slower).
+for _ in range(60):
+    _idx = sql("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE "
+               "TABLE_SCHEMA='sb_g102up' AND INDEX_NAME='uq_fa_bank_identity'")
+    _chk = sql("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS "
+               "WHERE TABLE_SCHEMA='sb_g102up' AND "
+               "CONSTRAINT_NAME='ck_g102_branches_status'")
+    if _idx != "0" and _chk == "1":
+        break
+    time.sleep(2)
 sql("ALTER TABLE fund_accounts DROP INDEX uq_fa_bank_identity")
 sql("ALTER TABLE branches DROP CHECK ck_g102_branches_status")
 compose(CAND_YML, "up", "-d", "--force-recreate", "app")

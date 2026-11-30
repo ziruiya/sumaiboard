@@ -221,7 +221,7 @@ function G102Admin({ apiBase, accountRole }) {
       <table className="data-table"><tbody>
         {versionData.versions.length === 0 && <tr><td>データがありません</td></tr>}
         {versionData.versions.map((row) => <tr key={row.id}>
-          <td>{`V${row.version_no}`}</td>
+          <td>{`V${row.terms_version}`}</td>
           <td>{row.version_status || ""}</td>
           <td>{`${row.effective_from} 〜 ${row.effective_to || "∞"}`}</td>
           <td><details><summary>条項内容</summary><pre>{typeof row.terms_snapshot === "string" ? row.terms_snapshot : JSON.stringify(row.terms_snapshot, null, 2)}</pre></details></td>

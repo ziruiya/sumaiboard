@@ -70,7 +70,9 @@
 ## 4. その他の機構選択
 
 - 変更（amendment）: 変更種別ごとのフィールドホワイトリストで検証し、
-  スナップショットは before/after の完全形で保存する。確定時は同一契約・
+  スナップショットは before/after とも「変更されたフィールドの部分集合」
+  のみを保存する（R4 / M-03-R1-R1: 完全形スナップショットは変更差分の
+  証跡にならないため GPT 第3ラウンド裁決で部分集合意味論に統一）。確定時は同一契約・
   同一効力日の PENDING を全て合成して1つの新条項バージョンを作る
   （R3-01。同日既存バージョンがある場合は差し替えとして SUPERSEDED 化）。
   過去日への挿入では後続バージョンの境界のみを再構築し、後続の
@@ -122,3 +124,71 @@
   ライフサイクルで実施。本パッケージではスナップショット記録まで。
 - 条項バージョン・変更の CHECK 制約は、新規インストールでは移行 v5 の
   実行によって付与される（CREATE TABLE 直後に移行が続く構成）。
+
+## 6. 返工 R4 の機構選択（GPT 第3ラウンド残余 24 件への対応）
+
+- 条項の消費入口（M-01-R1-R1）: 精算計算（calculate_settlement）が唯一の
+  消費入口であり、精算月時点で効力を持つ条項バージョンを版連鎖から
+  解決してそのスナップショットで計算する。将来バージョンの確定は
+  ミラーを切り替えず、対象月の精算生成時に自動で新条項が適用される。
+- DESTINATION の payee 変更（M-03-R1-R1）: payee_party_id は DESTINATION
+  変更でのみ変更でき、新 payee について ACTIVE な送金先バージョンとの
+  同時指定（ペア検証）を必須とする。他 payee の送金先との組合せは拒否。
+- FINALIZED 月ゲート（M-04-R1-R1）: 管理費精算が FINALIZED の月内に
+  効力日を持つ amendment は、登録時と確定時の双方で拒否する
+  （amendment 書込経路のみに適用する狭いゲート）。
+- 持分ゲートのロック順序（M-06-R1-R1）: 契約行 → unit 行（id 順）→
+  割当て行の順に FOR UPDATE を取得し、割当て集合はロック取得後に
+  読む。replace_shares / 精算生成・確定 / 契約有効化は同一順序に従う。
+- 持分期間の内部切断（M-07-R1-R1）: 既存期間の内部に新期間を置く場合、
+  左区間は切断、右区間は複製して存続させる。右区間の静默な消失は禁止。
+- 性質変換の統一事実プールと二名制御（M-10-R1-R1）: SETTLEMENT /
+  DEDUCTION は同一の root 控除プール＋精算プールで合算検証する
+  （SETTLEMENT 変換はその精算の EFFECTIVE 控除へ按分して root プールに
+  帰属させる）。ACCRUAL は「回收済み資金」を証明しないため変換来源に
+  できない。異種別変換は hq_finance が登記（監査表への指紋付き記録のみ、
+  台帳は作らない）し、executive（登记者と別人）が同一ペイロードで
+  確認した時点で初めて台帳ペアを生成する。冪等キーの指紋は金額・口座・
+  日付・理由・business_ref・management_contract_id・fund_category の
+  全体に束縛される。
+- 口座閉鎖の帰属別検証（M-11-R1-R1）: 閉鎖可否は口座全体の純額ではなく
+  （契約×資金区分）帰属ごとの残高と、契約帰属の無い分録（未照合）の
+  有無で判定し、ブロッカーは帰属単位で列挙する。
+- 移行の目標事実認領（M-13-R1-R1）: 同一の landed fact を指す POSTED
+  ROOT は1件のみ（記帳トランザクション内で検証）。CORRECTION の検証は
+  登記メタデータではなく実在の領域更正事実による（M-14-R1-R1）:
+  ACCRUAL root なら original_accrual_id が root の target を指し金額が
+  一致する accrual REVERSAL 行、FUND_ENTRY root なら reversal_of_id が
+  root の target を指し金額が一致する台帳行。累計冲销は root の
+  posted_amount を上限とする。検証できない CORRECTION は POSTED に
+  ならず、したがって REVERSED の根拠にもならない。
+- disposition の再検証（M-16-R1-R1）: 証跡は「対象月以前の全ての未清
+  root」を含む。CONFIRMED 済み SKIPPED は、その後の事実追加で前提が
+  崩れた場合に revalidate 経路で INVALIDATED に遷移する。
+- 来源使用量の純額化（M-17-R1-R1）: REVERSAL movement は reversal_of_id
+  を辿って原 movement の来源に帰属させ、金額で差し引く。全来源（契約
+  横断）で合算し、異常は当該来源に触れた root の再計算でのみ報告する。
+- 費用数量の純額口径（M-18-R1-R1）: 部分冲销は金額で差し引く（行単位の
+  除外はしない）。W_t の振替は ADVANCE_RECOVERY＋source_kind=ALLOCATION
+  の行が payment_id で実際の支払行を指す場合にのみ成立し、支払行の
+  実効額と割当ての pending 残額の双方で上限を掛ける。L の清償は
+  settlement_lines の ADJUSTMENT 事実（ADVANCE_REFUND_OBLIGATION）と
+  ADVANCE_REFUND_OBLIGATION_CORRECTION の OUT 分録（義務の減額事実）を
+  読む。義務金額の直接 UPDATE を証跡にすることは禁止。
+- 参照関係マトリクス（M-23-R1-R1）: 参照は3類に分けて管理する。
+  (1) DB 外部キー: RELATIONSHIPS から生成される複合 FK（tenant_id, 列）
+  →（tenant_id, id）。新規35表の参照列は原則この類。
+  (2) アプリケーション守衛: 削除・解除の可否を実在事実から導出する参照
+  （file_links の対象、destination の payee ペア、amendment の対象行等、
+  FK では表現できない状態依存の参照）。
+  (3) 暫定書込不可: lease_parties の書込経路（G1-05）等、テーブルは
+  あるが本パッケージでは書込経路を持たない参照。証跡 04 に全表の
+  分類表を置く。
+- CHECK の実効性と生成列の全量照合（M-24-R1-R1）: 起動時検証は
+  CHECK_CONSTRAINTS の ENFORCED='YES' まで確認し、NOT ENFORCED は
+  起動拒否する。新規表の生成列は G102_GENERATED_COLUMN_SPECS で
+  全量を正本化し、式まで照合する。
+- 二重冲销モードの禁止（M-34-R1-R1）: 控除の冲销は負額の EFFECTIVE 行
+  のみで表現し、management_fee_deductions の状態に REVERSED は存在
+  しない（DB CHECK で排除）。accrual の REVERSAL は負額必須、
+  credit movement は種別ごとの符号を DB CHECK で強制する。

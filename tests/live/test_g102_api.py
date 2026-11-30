@@ -279,27 +279,49 @@ sql(f"""INSERT INTO fund_ledger_entries (tenant_id, entry_code,
         VALUES (1, 'TF-SEED-1', 'TF-SEED', {escrow_id}, 2, 'UNALLOCATED',
                 'OPENING', 'IN', 5000, '2026-11-01', '2026-11-01',
                 'fixture', 1, 4, 4)""")
+sql("""INSERT INTO owner_settlements (tenant_id, settlement_code,
+       management_contract_id, settlement_month, cutoff_date,
+       opening_available_balance, collected_income, management_fee,
+       approved_expenses, adjustment_amount, payable_amount,
+       closing_available_balance, outstanding_expense_balance,
+       calculation_snapshot, status, settlement_kind, created_by, updated_by)
+       VALUES (1, 'T11-DRAFT', 2, '2027-10-01', '2027-10-31', 0, 0, 5000, 0, 0,
+               0, 0, 0, '{}', 'DRAFT', 'REGULAR', 4, 4)""")
+draft_fact = sql("SELECT id FROM owner_settlements WHERE settlement_code='T11-DRAFT'")
 status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
-    "idempotency_key": "tf-11a"})
-check("T11a cross-type by finance 403", status == 403, str(body)[:160])
+    "business_ref": f"SETTLEMENT:{draft_fact}", "idempotency_key": "tf-11a"})
+check("T11a cross-type registration with unverifiable (DRAFT) fact 422 (M-10-R1-R1)",
+      status == 422, str(body)[:160])
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
     "idempotency_key": "tf-11b"})
-check("T11b cross-type exec without business_ref 422", status == 422,
-      str(body)[:160])
+check("T11b cross-type without business_ref 422 (fact is mandatory)",
+      status == 422, str(body)[:160])
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
     "business_ref": "TEST-FACT-001", "idempotency_key": "tf-11c"})
 check("T11c unverifiable business_ref 422 (M-10)", status == 422, str(body)[:160])
+status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", {
+    "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
+    "posting_date": "2026-11-30", "reason": "テスト振替",
+    "business_ref": f"SETTLEMENT:{fact_id}", "idempotency_key": "tf-11d"})
+check("T11d-reg cross-type registered by hq_finance, no entries yet (M-10-R1-R1)",
+      status == 201 and body.get("status") == "PENDING_CONFIRMATION",
+      str(body)[:200])
+n_pending = sql("SELECT COUNT(*) FROM fund_ledger_entries WHERE "
+                "source_type='business_fact:SETTLEMENT' "
+                f"AND source_id={fact_id}")
+check("T11d-reg registration alone creates no ledger pair", n_pending == "0",
+      n_pending)
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
     "business_ref": f"SETTLEMENT:{fact_id}", "idempotency_key": "tf-11d"})
-check("T11d cross-type with verified fact 201", status == 201
+check("T11d cross-type confirmed by executive 201", status == 201
       and len(body["entry_ids"]) == 2, str(body)[:200])
 group_id = body.get("transaction_group_id") if status == 201 else ""
 if status == 201:
@@ -355,19 +377,25 @@ status, body = manager.call("PUT", "/api/rental/g102/units/1/shares", {
     "acquisition_reason": "INITIAL",
     "shares": [{"party_id": 2, "numerator": 1, "denominator": 1}]})
 check("T13a single holder replace 200", status == 200, str(body)[:200])
+def share_state():
+    rows = sql("SELECT GROUP_CONCAT(CONCAT(id, ':', party_id, ':', share_numerator, '/', share_denominator, ':', IFNULL(valid_from, 'NULL'), ':', IFNULL(valid_to, 'NULL')) ORDER BY id SEPARATOR '|') FROM ownership_shares WHERE unit_id=1")
+    unit = sql("SELECT CONCAT(owner_party_id, ':', share_mode) FROM units WHERE id=1")
+    return rows + '||' + unit
+
+
+shares_before = share_state()
 status, body = manager.call("PUT", "/api/rental/g102/units/1/shares", {
     "valid_from": "2026-04-01", "valid_to": None,
     "acquisition_reason": "INHERITANCE",
     "shares": [{"party_id": 2, "numerator": 1, "denominator": 2},
                {"party_id": 3, "numerator": 1, "denominator": 2}]})
-shares_before = sql("SELECT COUNT(*) FROM ownership_shares WHERE unit_id=1")
 check("T13b shared/historical replace rejected 422", status == 422,
       str(body)[:200])
 check("T13b rejection reason is stated (M-38)",
       any(k in str(body.get("detail", "")) for k in ("持分", "更正", "締め", "精算")),
       str(body)[:200])
-shares_after = sql("SELECT COUNT(*) FROM ownership_shares WHERE unit_id=1")
-check("T13b rejection has zero side effects (M-38)",
+shares_after = share_state()
+check("T13b rejection has zero side effects in CONTENT (M-38-R1-R1)",
       shares_before == shares_after, f"{shares_before} -> {shares_after}")
 status, body = manager.call("PUT", "/api/rental/g102/units/1/shares", {
     "valid_from": "2027-01-01", "valid_to": None,

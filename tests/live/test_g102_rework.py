@@ -193,26 +193,32 @@ status, body = manager.call("POST", "/api/rental/g102/management-contracts/2/ame
     "reason": "期間外挿入", "effective_date": "2026-10-01"})
 check("A16 insertion before contract start rejected 422 (M-01)",
       status == 422 and "開始前" in str(body.get("detail", "")), str(body)[:200])
+# CF-R4-01: the original fixture inserted at 2026-11-15, but November is
+# FINALIZED by the gate suite and spec 3.3 (GPT R3 M-04) forbids new
+# effects inside a FINALIZED month. The insertion mechanism is identical
+# in December (not FINALIZED at this point of the run).
 status, a4 = manager.call("POST", "/api/rental/g102/management-contracts/2/amendments", {
-    "change_type": "SCHEDULE_TERMS", "changes": {"remittance_day": 11},
-    "reason": "過去日挿入", "effective_date": "2026-11-15"})
+    "change_type": "CONTACT_TERMS", "changes": {"contact_note": "a16b-note"},
+    "reason": "過去日挿入", "effective_date": "2026-12-15"})
 check("A16b legal historical insertion created", status == 201, str(a4)[:160])
 status, body = exec1.call(
     "POST", f"/api/rental/g102/management-contract-amendments/{a4['id']}/confirm", {})
 check("A16b historical insertion confirm 200", status == 200, str(body)[:160])
 rows = sql("""SELECT effective_from, COALESCE(effective_to,'-'),
-              JSON_EXTRACT(terms_snapshot,'$.remittance_day')
+              JSON_EXTRACT(terms_snapshot,'$.contact_note')
               FROM contract_terms_versions WHERE contract_id=2
               AND version_status='EFFECTIVE' ORDER BY effective_from""")
 parsed = [line.split("\t") for line in rows.split("\n") if line]
 by_from = {row[0]: row for row in parsed}
-check("A17 initial version now ends at the inserted version (2026-11-15)",
-      by_from.get("2026-11-01", ["", "", ""])[1] == "2026-11-15", rows)
-check("A17b inserted version spans to next version (2026-12-01) with its own value",
-      by_from.get("2026-11-15", ["", "", ""])[1] == "2026-12-01"
-      and by_from.get("2026-11-15", ["", "", ""])[2] == "11", rows)
-check("A17c December version still has replacement value 18",
-      by_from.get("2026-12-01", ["", "", ""])[2] == "18", rows)
+check("A17 December version now ends at the inserted version (2026-12-15)",
+      by_from.get("2026-12-01", ["", "", ""])[1] == "2026-12-15", rows)
+check("A17b inserted version carries its own contact_note",
+      by_from.get("2026-12-15", ["", "", ""])[2] == '"a16b-note"', rows)
+dec_day = sql("""SELECT JSON_EXTRACT(terms_snapshot,'$.remittance_day')
+                 FROM contract_terms_versions WHERE contract_id=2
+                 AND effective_from='2026-12-01' AND version_status='EFFECTIVE'""")
+check("A17c December version still has replacement remittance_day 18",
+      dec_day == "18", dec_day)
 
 # --- A: parallel conflict on the same field (lease path) ----------------------
 status, l1 = manager.call("POST", "/api/rental/g102/leases/1/amendments", {
