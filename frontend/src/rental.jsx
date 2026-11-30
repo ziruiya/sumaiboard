@@ -122,10 +122,11 @@ function G102Admin({ apiBase, accountRole }) {
   const [notice, setNotice] = useState("");
   const [unitId, setUnitId] = useState("");
   const [contractId, setContractId] = useState("");
+  const [versionData, setVersionData] = useState(null);
   const [branchForm, setBranchForm] = useState({ branch_code: "", branch_name: "" });
   const canWriteBranch = accountRole === "administrator" || accountRole === "executive";
   const load = async (target) => {
-    setError(""); setData(null);
+    setError(""); setData(null); setVersionData(null);
     const paths = {
       branches: "g102/branches",
       accounts: "g102/fund-accounts",
@@ -140,7 +141,20 @@ function G102Admin({ apiBase, accountRole }) {
       }
       if (target === "versions") {
         if (!contractId) { setError("管理契約IDを入力してください"); return; }
-        path = `g102/management-contracts/${Number(contractId)}/terms-versions`;
+        // M-35: versions AND their change records (amendments) are shown
+        // together; a version list alone hides why each version exists.
+        const [vRes, aRes] = await Promise.all([
+          apiFetch(`${apiBase}/api/rental/g102/management-contracts/${Number(contractId)}/terms-versions`, { credentials: "include" }),
+          apiFetch(`${apiBase}/api/rental/g102/management-contracts/${Number(contractId)}/amendments`, { credentials: "include" }),
+        ]);
+        const vBody = await vRes.json().catch(() => null);
+        const aBody = await aRes.json().catch(() => null);
+        if (!vRes.ok) throw new Error(vBody?.detail || `HTTP ${vRes.status}`);
+        if (!aRes.ok) throw new Error(aBody?.detail || `HTTP ${aRes.status}`);
+        setVersionData({ versions: Array.isArray(vBody) ? vBody : [],
+                         amendments: Array.isArray(aBody) ? aBody : [] });
+        setData(null);
+        return;
       }
       const response = await apiFetch(`${apiBase}/api/rental/${path}`, { credentials: "include" });
       const body = await response.json().catch(() => null);
@@ -193,7 +207,38 @@ function G102Admin({ apiBase, accountRole }) {
     </div>}
     {notice && <p role="status">{notice}</p>}
     {error && <div className="panel" role="alert">{error}</div>}
-    {data && <div className="panel"><table className="data-table"><tbody>
+    {section === "shares" && data && <div className="panel"><table className="data-table"><tbody>
+      {data.length === 0 && <tr><td>データがありません</td></tr>}
+      {data.map((row, i) => <tr key={row.id || i}>
+        <td>{`当事者 #${row.party_id}`}</td>
+        <td>{`持分 ${row.share_numerator}/${row.share_denominator}`}</td>
+        <td>{`${row.valid_from} 〜 ${row.valid_to || "∞"}`}</td>
+        <td>{row.acquisition_reason || ""}</td>
+      </tr>)}
+    </tbody></table></div>}
+    {section === "versions" && versionData && <div className="panel">
+      <h3>条項バージョン</h3>
+      <table className="data-table"><tbody>
+        {versionData.versions.length === 0 && <tr><td>データがありません</td></tr>}
+        {versionData.versions.map((row) => <tr key={row.id}>
+          <td>{`V${row.version_no}`}</td>
+          <td>{row.version_status || ""}</td>
+          <td>{`${row.effective_from} 〜 ${row.effective_to || "∞"}`}</td>
+          <td><details><summary>条項内容</summary><pre>{typeof row.terms_snapshot === "string" ? row.terms_snapshot : JSON.stringify(row.terms_snapshot, null, 2)}</pre></details></td>
+        </tr>)}
+      </tbody></table>
+      <h3>変更記録</h3>
+      <table className="data-table"><tbody>
+        {versionData.amendments.length === 0 && <tr><td>データがありません</td></tr>}
+        {versionData.amendments.map((row) => <tr key={row.id}>
+          <td>{row.change_type || ""}</td>
+          <td>{row.approval_status || ""}</td>
+          <td>{row.effective_date || ""}</td>
+          <td>{row.reason || ""}</td>
+        </tr>)}
+      </tbody></table>
+    </div>}
+    {section !== "shares" && section !== "versions" && data && <div className="panel"><table className="data-table"><tbody>
       {data.length === 0 && <tr><td>データがありません</td></tr>}
       {data.map((row, i) => <tr key={row.id || i}>
         <td>{row.branch_code || row.account_code || row.batch_code || `#${row.id}`}</td>

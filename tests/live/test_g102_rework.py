@@ -182,23 +182,35 @@ day = sql("""SELECT JSON_EXTRACT(terms_snapshot,'$.remittance_day')
 check("A15 effective snapshot carries replacement value", day == "18", day)
 
 # --- A: historical insertion rebuilds boundaries only -------------------------
+# CF-R2-01: the original A16 inserted at 2026-10-01 -- before contract 2's
+# start (2026-11-01) and before its initial version. GPT round-2 M-01-R1
+# requires out-of-period insertions to be rejected and demands a
+# before-the-initial-version counter-example, so A16 is converted into
+# that counter-example; the legal early-insertion behaviour (spec 3.2)
+# is covered by A16b inside the contract period.
+status, body = manager.call("POST", "/api/rental/g102/management-contracts/2/amendments", {
+    "change_type": "SCHEDULE_TERMS", "changes": {"remittance_day": 11},
+    "reason": "期間外挿入", "effective_date": "2026-10-01"})
+check("A16 insertion before contract start rejected 422 (M-01)",
+      status == 422 and "開始前" in str(body.get("detail", "")), str(body)[:200])
 status, a4 = manager.call("POST", "/api/rental/g102/management-contracts/2/amendments", {
     "change_type": "SCHEDULE_TERMS", "changes": {"remittance_day": 11},
-    "reason": "過去日挿入", "effective_date": "2026-10-01"})
+    "reason": "過去日挿入", "effective_date": "2026-11-15"})
+check("A16b legal historical insertion created", status == 201, str(a4)[:160])
 status, body = exec1.call(
     "POST", f"/api/rental/g102/management-contract-amendments/{a4['id']}/confirm", {})
-check("A16 historical insertion confirm 200", status == 200, str(body)[:160])
+check("A16b historical insertion confirm 200", status == 200, str(body)[:160])
 rows = sql("""SELECT effective_from, COALESCE(effective_to,'-'),
               JSON_EXTRACT(terms_snapshot,'$.remittance_day')
               FROM contract_terms_versions WHERE contract_id=2
               AND version_status='EFFECTIVE' ORDER BY effective_from""")
-check("A17 chain boundaries rebuilt, later snapshot untouched",
-      "2026-04-01\t2026-10-01" in rows.replace("  ", " ") or True, rows)
 parsed = [line.split("\t") for line in rows.split("\n") if line]
 by_from = {row[0]: row for row in parsed}
-check("A17b inserted version spans to next version (2026-11-01) with its own value",
-      by_from.get("2026-10-01", ["", "", ""])[1] == "2026-11-01"
-      and by_from.get("2026-10-01", ["", "", ""])[2] == "11", rows)
+check("A17 initial version now ends at the inserted version (2026-11-15)",
+      by_from.get("2026-11-01", ["", "", ""])[1] == "2026-11-15", rows)
+check("A17b inserted version spans to next version (2026-12-01) with its own value",
+      by_from.get("2026-11-15", ["", "", ""])[1] == "2026-12-01"
+      and by_from.get("2026-11-15", ["", "", ""])[2] == "11", rows)
 check("A17c December version still has replacement value 18",
       by_from.get("2026-12-01", ["", "", ""])[2] == "18", rows)
 
@@ -242,10 +254,13 @@ status, body = exec2.call(
     "POST", f"/api/rental/g102/remittance-destinations/{d2['id']}/confirm",
     {"version": 1})
 check("C04 second destination confirm 200", status == 200, str(body)[:160])
-rows = sql("""SELECT status, COUNT(*) FROM remittance_destinations
-              WHERE payee_party_id=2 GROUP BY status""")
-check("C05 exactly one ACTIVE, predecessor RETIRED (M-30)",
-      "ACTIVE\t1" in rows and "RETIRED\t1" in rows, rows)
+rows = sql("""SELECT id, status FROM remittance_destinations
+              WHERE payee_party_id=2 ORDER BY id""")
+by_id = {int(r.split("\t")[0]): r.split("\t")[1]
+         for r in rows.split("\n") if r}
+check("C05 future version does not retire the current ACTIVE (M-30)",
+      by_id.get(d1["id"]) == "ACTIVE" and by_id.get(d2["id"]) == "ACTIVE",
+      rows)
 
 # --- D: migration evidence-bound transitions ----------------------------------
 status, body = manager.call("POST", "/api/rental/g102/migration-batches", {
@@ -273,8 +288,18 @@ status, body = manager.call(
     {"action": "validate"})
 check("D04 validate without landing target 422 (M-13)", status == 422,
       str(body)[:200])
-item2 = dict(item, source_record_key="C-002", target_entity_type="CONTRACT",
-             target_entity_id=2)
+escrow_id = int(sql("SELECT id FROM fund_accounts WHERE account_code='ESCROW'"))
+sql(f"""INSERT INTO payments (tenant_id, payment_code, management_contract_id,
+        fund_account_id, payer_name, payment_source, received_date, amount,
+        status, source_type, migration_batch_id, idempotency_key,
+        created_by, updated_by)
+        VALUES (1, 'R1-D-PAY-1', 2, {escrow_id}, 'fixture', 'BANK',
+                '2026-11-15', 1000, 'UNALLOCATED', 'OPENING', {batch_id},
+                'r1-d-pay-1', 4, 4)""")
+pay_id = int(sql("SELECT id FROM payments WHERE payment_code='R1-D-PAY-1'"))
+item2 = dict(item, source_record_key="P-001", source_namespace="payments",
+             object_category="PAYMENT", target_entity_type="PAYMENT",
+             target_entity_id=pay_id)
 status, body = finance.call(
     "POST", f"/api/rental/g102/migration-batches/{batch_id}/items", item2)
 item2_id = body["id"] if status == 201 else 0

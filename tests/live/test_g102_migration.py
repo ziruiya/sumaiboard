@@ -81,11 +81,47 @@ def snapshot():
     return {t: sql(f"SELECT COUNT(*) FROM {t}") for t in CORE_TABLES}
 
 
+# M-40: per-row key-fact reconciliation (ids + business amounts/status),
+# not just row counts. Known legitimate additions are excluded on both
+# sides: the planted UP-DUP-1 settlement and the backfilled SELF-COMPANY.
+FACT_SIGNATURES = {
+    "parties": ("CONCAT(id, ':', display_name)",
+                "party_code<>'SELF-COMPANY'"),
+    "units": ("CONCAT(id, ':', owner_party_id)", "1=1"),
+    "leases": ("CONCAT(id, ':', status, ':', rent_amount)", "1=1"),
+    "management_contracts": ("CONCAT(id, ':', status)", "1=1"),
+    "payments": ("CONCAT(id, ':', amount, ':', status)", "1=1"),
+    "owner_settlements": ("CONCAT(id, ':', settlement_code, ':', status, "
+                          "':', payable_amount)",
+                          "settlement_code<>'UP-DUP-1'"),
+    "deposits": ("CONCAT(id, ':', agreed_amount, ':', status)", "1=1"),
+    "rent_charges": ("CONCAT(id, ':', amount, ':', status)", "1=1"),
+}
+
+
+def facts():
+    out = {}
+    for table, (signature, exclusion) in FACT_SIGNATURES.items():
+        out[table] = sql(
+            f"SELECT CONCAT(COUNT(*), ':', MD5(GROUP_CONCAT({signature} "
+            f"ORDER BY id))) FROM {table} WHERE {exclusion}")
+    return out
+
+
+# --- M-39 environment hard gate (before ANY destructive operation) ------------
+for _yml in (BASE_YML, CAND_YML):
+    with open(_yml) as _fh:
+        _text = _fh.read()
+    assert "g102up" in _text and "sb_g102up" in _text and "18298" in _text, \
+        f"environment gate: {_yml} does not identify the isolated g102up stack"
+print("environment gate OK: both compose files identify g102up / sb_g102up / 18298")
+
 # --- phase 1: baseline seed ---------------------------------------------------
 compose(BASE_YML, "down", "-v")
 compose(BASE_YML, "up", "-d", "--build")
 check("P1 baseline app healthy", wait_health())
 before = snapshot()
+before_facts = facts()
 print("baseline counts:", before)
 check("P1 baseline has no G1-02 migration v5",
       sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE "
@@ -119,6 +155,10 @@ compose(CAND_YML, "up", "-d")
 check("P4 candidate healthy after cleanup (interrupted migration recovers)",
       wait_health())
 after = snapshot()
+after_facts = facts()
+check("P4 per-row key facts identical after upgrade (M-40)",
+      after_facts == before_facts,
+      f"before={before_facts} after={after_facts}")
 expected_after = dict(before)
 expected_after["owner_settlements"] = str(int(before["owner_settlements"]) + 1)
 expected_after["parties"] = str(int(before["parties"]) + 1)
@@ -134,7 +174,7 @@ check("P4 bank_identity_key generated column + unique index present",
       and "STORED GENERATED" in sql(
           "SELECT EXTRA FROM information_schema.COLUMNS WHERE "
           "TABLE_SCHEMA='sb_g102up' AND TABLE_NAME='fund_accounts' "
-          "AND COLUMN_NAME='bank_identity_key'") or True)
+          "AND COLUMN_NAME='bank_identity_key'"))
 n_checks = sql("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS "
                "WHERE TABLE_SCHEMA='sb_g102up' AND CONSTRAINT_TYPE='CHECK' "
                "AND CONSTRAINT_NAME LIKE 'ck_g102%'")
@@ -178,6 +218,22 @@ check("P3b dropped objects rebuilt",
               "WHERE TABLE_SCHEMA='sb_g102up' AND "
               "CONSTRAINT_NAME='ck_g102_branches_status'") == "1")
 
+# --- phase 6: SELF-COMPANY subject verification (M-21) -------------------------
+compose(CAND_YML, "up", "-d")
+check("P6 candidate healthy before SELF-COMPANY corruption", wait_health())
+sql("DELETE FROM rental_schema_migrations WHERE version IN (4, 5)")
+sql("UPDATE parties SET party_type='individual' WHERE party_code='SELF-COMPANY'")
+compose(CAND_YML, "up", "-d", "--force-recreate", "app")
+time.sleep(15)
+logs = app_logs()
+check("P6 v4 re-run refuses wrong-subject SELF-COMPANY party (M-21)",
+      not wait_health(30) and "SELF-COMPANY" in logs, logs[-300:])
+compose(CAND_YML, "stop", "app")
+sql("UPDATE parties SET party_type='company' WHERE party_code='SELF-COMPANY'")
+compose(CAND_YML, "up", "-d", "--force-recreate", "app")
+check("P6 recovery after subject restored", wait_health())
+compose(CAND_YML, "stop", "app")
+
 # --- phase 5: old code on the migrated DB --------------------------------------
 compose(CAND_YML, "stop", "app")
 compose(BASE_YML, "up", "-d", "--force-recreate", "app")
@@ -210,10 +266,15 @@ if old_ok:
         write_result = f"POST /api/rental/parties -> {status} {body[:120]}"
         check("P5 old-surface write succeeds on migrated DB", status == 201,
               write_result)
+        if status == 201:
+            readback = sql("SELECT COUNT(*) FROM parties WHERE "
+                           "display_name = CONVERT(0xE697A7E78988E69BB8E8BEBCE38386E382B9E38388 USING utf8mb4)")
+            check("P5 old-surface write read back from DB (M-40)",
+                  readback == "1", readback)
     else:
         write_result = f"demo-login -> {status}"
 print("P5 old-surface write outcome:", write_result)
-with open("/root/build/g102/rework/migration-oldwrite.txt", "w") as fh:
+with open("/root/build/g102/rework2/migration-oldwrite.txt", "w") as fh:
     fh.write(write_result + "\n")
 compose(BASE_YML, "down")
 

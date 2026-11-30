@@ -127,14 +127,23 @@ manager = Client()
 _mstatus, _ = manager.call("POST", "/api/auth/demo-login", {"account_id": 2})
 assert _mstatus == 200
 unit_id = int(sql("SELECT unit_id FROM management_contract_units WHERE management_contract_id=2 LIMIT 1"))
-status0, _ = manager.call("PUT", f"/api/rental/g102/units/{unit_id}/shares", {
+seg_before = sql(f"SELECT COUNT(*) FROM ownership_shares WHERE unit_id={unit_id} AND valid_from='2026-11-01'")
+status0, body0 = manager.call("PUT", f"/api/rental/g102/units/{unit_id}/shares", {
     "valid_from": "2026-11-01", "acquisition_reason": "OTHER", "shares": [
         {"party_id": 2, "numerator": 1, "denominator": 2}]})
 check("segment sum != 1 rejected (not 500)", status0 == 422, str(status0))
-status0, _ = manager.call("PUT", f"/api/rental/g102/units/{unit_id}/shares", {
+check("segment sum rejection states the share reason (M-38)",
+      "持分" in str(body0.get("detail", "")), str(body0)[:160])
+status0, body0 = manager.call("PUT", f"/api/rental/g102/units/{unit_id}/shares", {
     "valid_from": "2026-11-01", "acquisition_reason": "OTHER", "shares": [
         {"party_id": 2, "numerator": 1, "denominator": 0}]})
 check("zero denominator rejected (not 500)", status0 == 422, str(status0))
+check("zero denominator rejection states the reason (M-38)",
+      any(k in str(body0.get("detail", "")) for k in ("分母", "持分")),
+      str(body0)[:160])
+seg_after = sql(f"SELECT COUNT(*) FROM ownership_shares WHERE unit_id={unit_id} AND valid_from='2026-11-01'")
+check("segment rejections have zero side effects (M-38)",
+      seg_before == seg_after, f"{seg_before} -> {seg_after}")
 
 # Blank coverage: a different unit whose only shares start in the future.
 unit3 = int(sql("SELECT unit_id FROM management_contract_units WHERE management_contract_id=3 LIMIT 1"))

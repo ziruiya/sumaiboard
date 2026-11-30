@@ -210,9 +210,15 @@ status, body = exec1.call("PATCH", f"/api/rental/g102/fund-accounts/{ra2}", {
     "bank_account_holder": "テスト2改", "version": ra2_version})
 check("T09d holder-only PATCH 200", status == 200, str(body)[:160])
 ra2_version = body["version"] if status == 200 else ra2_version
+audit_rows = sql(f"""SELECT COUNT(*) FROM audit_events
+                     WHERE object_type='fund_accounts'
+                       AND object_id={ra2}
+                       AND action='g102.fund_accounts.update'""")
+check("T09e audit row exists under real object_type (M-12)",
+      int(audit_rows) >= 1, audit_rows)
 audit_leaks = sql("""SELECT COUNT(*) FROM audit_events
-                     WHERE object_type='fund_account'
-                       AND reason LIKE '%7654321%'""")
+                     WHERE object_type='fund_accounts'
+                       AND (reason LIKE '%7654321%' OR reason LIKE '%1234567%')""")
 check("T09e audit never stores full account number (M-12)",
       audit_leaks == "0", audit_leaks)
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts", {
@@ -263,7 +269,7 @@ sql(f"""INSERT INTO owner_settlements (tenant_id, settlement_code,
         approved_expenses, adjustment_amount, payable_amount,
         closing_available_balance, outstanding_expense_balance,
         calculation_snapshot, status, settlement_kind, created_by, updated_by)
-        VALUES (1, 'TF-FACT-1', 2, '2027-06-01', '2027-06-30', 0, 0, 0, 0, 0,
+        VALUES (1, 'TF-FACT-1', 2, '2027-06-01', '2027-06-30', 0, 0, 5000, 0, 0,
                 0, 0, 0, '{{}}', 'FINALIZED', 'REGULAR', 4, 4)""")
 fact_id = sql("SELECT id FROM owner_settlements WHERE settlement_code='TF-FACT-1'")
 sql(f"""INSERT INTO fund_ledger_entries (tenant_id, entry_code,
@@ -303,7 +309,7 @@ if status == 201:
                    FROM fund_ledger_entries WHERE id IN
                    ({body['entry_ids'][0]},{body['entry_ids'][1]})""")
     check("T11e paired entries carry business fact",
-          rows == "2\tIN,OUT\t10000\tbusiness_fact", rows)
+          rows == "2\tIN,OUT\t10000\tbusiness_fact:SETTLEMENT", rows)
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
@@ -354,8 +360,15 @@ status, body = manager.call("PUT", "/api/rental/g102/units/1/shares", {
     "acquisition_reason": "INHERITANCE",
     "shares": [{"party_id": 2, "numerator": 1, "denominator": 2},
                {"party_id": 3, "numerator": 1, "denominator": 2}]})
+shares_before = sql("SELECT COUNT(*) FROM ownership_shares WHERE unit_id=1")
 check("T13b shared/historical replace rejected 422", status == 422,
       str(body)[:200])
+check("T13b rejection reason is stated (M-38)",
+      any(k in str(body.get("detail", "")) for k in ("持分", "更正", "締め", "精算")),
+      str(body)[:200])
+shares_after = sql("SELECT COUNT(*) FROM ownership_shares WHERE unit_id=1")
+check("T13b rejection has zero side effects (M-38)",
+      shares_before == shares_after, f"{shares_before} -> {shares_after}")
 status, body = manager.call("PUT", "/api/rental/g102/units/1/shares", {
     "valid_from": "2027-01-01", "valid_to": None,
     "acquisition_reason": "TRANSFER",

@@ -820,16 +820,198 @@ def _g102_require_unique_index(db, table, index, columns):
             f"G1-02 schema verify: {table}.{index} columns {actual} != {list(columns)}")
 
 
+_G102_EXPR_TOKEN = re.compile(r"""
+    \s*(?:
+    (?P<introducer>_[a-z0-9]+)(?P<qstr>\\?'(?:[^'\\]|\\.|'')*')
+    | (?P<str>\\?'(?:[^'\\]|\\.|'')*')
+    | (?P<num>[0-9]+(?:\.[0-9]+)?)
+    | (?P<ident>`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)
+    | (?P<op><>|!=|>=|<=|=|>|<|\+|-|\*|/|%|\(|\)|,)
+    )""", re.VERBOSE)
+
+
+def _g102_expr_tokens(expr):
+    tokens = []
+    pos = 0
+    while pos < len(expr):
+        match = _G102_EXPR_TOKEN.match(expr, pos)
+        if match is None:
+            if expr[pos].isspace():
+                pos += 1
+                continue
+            raise RuntimeError(f"G1-02 schema verify: unparsable expression {expr!r}")
+        pos = match.end()
+        raw_str = match.group("qstr")
+        if raw_str is None:
+            raw_str = match.group("str")
+        if raw_str is not None:
+            body = raw_str.lstrip("\\")[1:-1]
+            decoded = body.replace("\\'", "'").replace("''", "'").replace("\\\\", "\\")
+            tokens.append(("STR", decoded))
+        elif match.group("num") is not None:
+            tokens.append(("NUM", match.group("num")))
+        elif match.group("ident") is not None:
+            tokens.append(("ID", match.group("ident").strip("`").lower()))
+        else:
+            tokens.append(("OP", match.group("op")))
+    return tokens
+
+
+class _G102ExprParser:
+    """Recursive-descent parser for the closed set of CHECK / generation
+    expressions used by G1-02. Produces a canonical AST in which operator
+    precedence and parenthesisation are preserved semantically: removing
+    parentheses from the text can never make two different expressions
+    compare equal (M-24)."""
+
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self):
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else (None, None)
+
+    def next(self):
+        token = self.peek()
+        self.pos += 1
+        return token
+
+    def expect_op(self, op):
+        kind, value = self.next()
+        if (kind, value) != ("OP", op):
+            raise RuntimeError(f"expected {op}, got {value!r}")
+
+    def at_keyword(self, word):
+        kind, value = self.peek()
+        return kind == "ID" and value == word
+
+    def parse(self):
+        node = self.parse_or()
+        if self.pos != len(self.tokens):
+            raise RuntimeError("trailing tokens in expression")
+        return node
+
+    def parse_or(self):
+        node = self.parse_and()
+        while self.at_keyword("or"):
+            self.next()
+            node = ("OR", node, self.parse_and())
+        return node
+
+    def parse_and(self):
+        node = self.parse_not()
+        while self.at_keyword("and"):
+            self.next()
+            node = ("AND", node, self.parse_not())
+        return node
+
+    def parse_not(self):
+        if self.at_keyword("not"):
+            self.next()
+            return ("NOT", self.parse_not())
+        return self.parse_comparison()
+
+    def parse_comparison(self):
+        node = self.parse_additive()
+        kind, value = self.peek()
+        if kind == "OP" and value in ("=", "<>", "!=", ">", "<", ">=", "<="):
+            self.next()
+            return ("CMP", value, node, self.parse_additive())
+        if self.at_keyword("in"):
+            self.next()
+            self.expect_op("(")
+            items = [self.parse_or()]
+            while self.peek() == ("OP", ","):
+                self.next()
+                items.append(self.parse_or())
+            self.expect_op(")")
+            return ("IN", node, tuple(items))
+        if self.at_keyword("is"):
+            self.next()
+            negated = False
+            if self.at_keyword("not"):
+                self.next()
+                negated = True
+            kind2, value2 = self.next()
+            if not (kind2 == "ID" and value2 == "null"):
+                raise RuntimeError("only IS [NOT] NULL is supported")
+            return ("ISNULL", node, negated)
+        return node
+
+    def parse_additive(self):
+        node = self.parse_term()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("+", "-"):
+            op = self.next()[1]
+            node = ("BIN", op, node, self.parse_term())
+        return node
+
+    def parse_term(self):
+        node = self.parse_unary()
+        while self.peek()[0] == "OP" and self.peek()[1] in ("*", "/", "%"):
+            op = self.next()[1]
+            node = ("BIN", op, node, self.parse_unary())
+        return node
+
+    def parse_unary(self):
+        if self.peek() == ("OP", "-"):
+            self.next()
+            return ("NEG", self.parse_unary())
+        return self.parse_primary()
+
+    def parse_primary(self):
+        kind, value = self.next()
+        if kind in ("STR", "NUM"):
+            return (kind, value)
+        if (kind, value) == ("OP", "("):
+            node = self.parse_or()
+            self.expect_op(")")
+            return node
+        if kind == "ID":
+            if value == "case":
+                branches = []
+                else_node = None
+                while self.at_keyword("when"):
+                    self.next()
+                    condition = self.parse_or()
+                    if not self.at_keyword("then"):
+                        raise RuntimeError("CASE without THEN")
+                    self.next()
+                    branches.append((condition, self.parse_or()))
+                if self.at_keyword("else"):
+                    self.next()
+                    else_node = self.parse_or()
+                if not self.at_keyword("end"):
+                    raise RuntimeError("CASE without END")
+                self.next()
+                return ("CASE", tuple(branches), else_node)
+            if value == "null":
+                return ("NULL",)
+            if self.peek() == ("OP", "("):
+                self.next()
+                args = []
+                if self.peek() != ("OP", ")"):
+                    args.append(self.parse_or())
+                    while self.peek() == ("OP", ","):
+                        self.next()
+                        args.append(self.parse_or())
+                self.expect_op(")")
+                return ("CALL", value, tuple(args))
+            return ("COL", value)
+        raise RuntimeError(f"unexpected token {(kind, value)!r}")
+
+
 def _g102_normalize_expr(expr):
-    """Canonical form for comparing SQL expressions across MySQL's own
-    re-rendering (backticks, charset introducers, added parentheses,
-    whitespace, case). Parentheses are dropped entirely: for the closed
-    set of expressions verified here (comparisons, IN lists, CASE/CONCAT)
-    the remaining token stream still compares unambiguously."""
-    text = expr.replace("`", "").replace("\\", "")
-    text = re.sub(r"_[a-z0-9]+(?=')", "", text)
-    text = re.sub(r"\s+", "", text).lower()
-    return text.replace("(", "").replace(")", "")
+    """Canonical AST form of a SQL expression. Two expressions compare
+    equal only when their parsed operator trees are identical, so the
+    normalisation cannot erase a semantic difference (M-24); it only
+    absorbs MySQL's re-rendering (backticks, charset introducers,
+    whitespace, keyword case, redundant whole-expression parentheses)."""
+    # information_schema renders string-literal delimiters escaped
+    # (backslash-quote on BOTH ends); normalize that rendering artifact
+    # before tokenizing. The closed expression set uses only simple
+    # string constants, so this cannot merge distinct literals.
+    expr = expr.replace("\\'", "'")
+    return repr(_G102ExprParser(_g102_expr_tokens(expr)).parse())
 
 
 def _g102_ensure_check(db, table, name, expression):
@@ -921,8 +1103,89 @@ G102_CHECK_CONSTRAINTS = (
      "status IN ('REGISTERED','CONFIRMED','INVALIDATED')"),
     ("fund_accounts", "ck_g102_fa_defaults",
      "is_default_collect IN (0,1) AND is_default_payout IN (0,1)"),
+    # Section 15.1 sweep (M-34-R1): value domains declared in the frozen
+    # spec but missing from the R1 constraint register.
+    ("payments", "ck_g102_payments_source_type",
+     "source_type IN ('NORMAL','OPENING')"),
+    ("owner_settlements", "ck_g102_os_settlement_kind",
+     "settlement_kind IN ('REGULAR','FINAL','SUPPLEMENTARY','OPENING')"),
+    ("expense_payments", "ck_g102_ep_entry_kind",
+     "entry_kind IN ('ACTUAL','OPENING_TAKEN_OVER')"),
+    ("expense_payments", "ck_g102_ep_refund_kind",
+     "refund_kind IS NULL OR refund_kind IN ('COST_REDUCTION','PAYMENT_WITHDRAWAL')"),
+    ("fund_ledger_entries", "ck_g102_fle_direction", "direction IN ('IN','OUT')"),
+    ("advance_refund_obligations", "ck_g102_aro_status",
+     "status IN ('OPEN','PARTIALLY_SETTLED','SETTLED')"),
+    ("expense_reservations", "ck_g102_er_amount", "reserved_amount >= 0"),
 )
 
+
+def _g102_require_unique_columns(db, table, columns):
+    """Verify some UNIQUE index on `table` covers exactly `columns` in
+    order, whatever its name (inline UNIQUEs get generated names)."""
+    rows = db.execute(
+        """SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
+           FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY INDEX_NAME, SEQ_IN_INDEX""",
+        (table,),
+    ).fetchall()
+    by_index = {}
+    for row in rows:
+        by_index.setdefault(row["INDEX_NAME"], []).append(row)
+    for index, parts in by_index.items():
+        if any(int(part["NON_UNIQUE"]) != 0 for part in parts):
+            continue
+        if [part["COLUMN_NAME"] for part in parts] == list(columns):
+            return
+    raise RuntimeError(
+        f"G1-02 schema verify: no UNIQUE index on {table} over {list(columns)}")
+
+
+# Every column added to a pre-existing table by the G1-02 migrations
+# (v3 additive columns + the generated keys of v3/v5), with the frozen
+# type, nullability and -- for generated columns -- generation expression.
+# verify_and_extend_g102 reconciles ALL of them on every run (M-23-R1).
+G102_ADDED_COLUMN_SPECS = (
+    ("parties", "representative_name", "varchar(120)", "YES", None),
+    ("parties", "invoice_registrant_number", "varchar(20)", "YES", None),
+    ("parties", "remittance_account_holder", "varchar(200)", "YES", None),
+    ("management_contracts", "terms_version", "int", "NO", None),
+    ("management_contracts", "branch_id", "bigint", "YES", None),
+    ("leases", "terms_version", "int", "NO", None),
+    ("buildings", "branch_id", "bigint", "YES", None),
+    ("units", "share_mode", "varchar(16)", "NO", None),
+    ("fund_accounts", "capabilities", "json", "NO", None),
+    ("fund_accounts", "is_default_collect", "tinyint", "NO", None),
+    ("fund_accounts", "is_default_payout", "tinyint", "NO", None),
+    ("fund_accounts", "bank_code", "varchar(4)", "YES", None),
+    ("fund_accounts", "branch_code", "varchar(3)", "YES", None),
+    ("fund_accounts", "bank_account_type", "varchar(16)", "YES", None),
+    ("fund_accounts", "bank_account_number", "varchar(7)", "YES", None),
+    ("fund_accounts", "bank_account_holder", "varchar(200)", "YES", None),
+    ("fund_accounts", "default_collect_key", "varchar(48)", "YES",
+     "CASE WHEN is_default_collect = 1 THEN CONCAT(account_type, ':COLLECT') END"),
+    ("fund_accounts", "default_payout_key", "varchar(48)", "YES",
+     "CASE WHEN is_default_payout = 1 THEN CONCAT(account_type, ':PAYOUT') END"),
+    ("fund_accounts", "bank_identity_key", "varchar(64)", "YES",
+     "CASE WHEN status<>'CLOSED' AND bank_code IS NOT NULL THEN "
+     "CONCAT(bank_code, ':', branch_code, ':', bank_account_type, ':', "
+     "bank_account_number) END"),
+    ("deposits", "custodian_party_id", "bigint", "YES", None),
+    ("deposits", "applied_amount", "bigint", "NO", None),
+    ("deposits", "migration_batch_id", "bigint", "YES", None),
+    ("payments", "source_type", "varchar(16)", "NO", None),
+    ("payments", "migration_batch_id", "bigint", "YES", None),
+    ("fund_ledger_entries", "migration_batch_id", "bigint", "YES", None),
+    ("rent_charges", "migration_batch_id", "bigint", "YES", None),
+    ("owner_settlements", "settlement_kind", "varchar(16)", "NO", None),
+    ("owner_settlements", "branch_id_snapshot", "bigint", "YES", None),
+    ("owner_settlements", "branch_terms_version_id", "bigint", "YES", None),
+    ("owner_settlements", "migration_batch_id", "bigint", "YES", None),
+    ("owner_settlements", "active_month_key", "varchar(80)", "YES",
+     "CASE WHEN settlement_kind IN ('REGULAR','FINAL') AND status IN "
+     "('SUBMITTED','APPROVED','FINALIZED') THEN "
+     "CONCAT(management_contract_id, ':', LEFT(settlement_month, 7)) END"),
+)
 
 def verify_and_extend_g102(db):
     """G1-02 migration v5 (rework R1-F): verify the v3/v4 schema objects are
@@ -931,42 +1194,11 @@ def verify_and_extend_g102(db):
     CHECK constraints (M-34). Any mismatched residual schema aborts loudly
     instead of being treated as migrated (M-24). Idempotent: safe to re-run
     after an interruption at any point."""
-    for table, column, expected in (
-        ("fund_accounts", "bank_code", "varchar(4)"),
-        ("fund_accounts", "branch_code", "varchar(3)"),
-        ("fund_accounts", "bank_account_type", "varchar(16)"),
-        ("fund_accounts", "bank_account_number", "varchar(7)"),
-        ("fund_accounts", "bank_account_holder", "varchar(200)"),
-        ("fund_accounts", "is_default_collect", "tinyint"),
-        ("fund_accounts", "is_default_payout", "tinyint"),
-        ("management_contracts", "branch_id", "bigint"),
-        ("deposits", "custodian_party_id", "bigint"),
-        ("owner_settlements", "settlement_kind", "varchar(16)"),
-    ):
-        _g102_require_column(db, table, column, expected)
-    _g102_require_unique_index(db, "fund_accounts", "uq_fa_collect",
-                               ("tenant_id", "default_collect_key"))
-    _g102_require_unique_index(db, "fund_accounts", "uq_fa_payout",
-                               ("tenant_id", "default_payout_key"))
-    _g102_require_unique_index(db, "owner_settlements", "uq_os_active_month",
-                               ("tenant_id", "active_month_key"))
     # generated key stays NULL for CLOSED / bank-less rows so historical
-    # CLOSED duplicates remain legal, exactly as spec 5.2 allows.
-    if _g102_column_exists(db, "fund_accounts", "bank_identity_key"):
-        row = db.execute(
-            """SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS
-               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='fund_accounts'
-                 AND COLUMN_NAME='bank_identity_key'""").fetchone()
-        expected_expr = (
-            "CASE WHEN status<>'CLOSED' AND bank_code IS NOT NULL "
-            "THEN CONCAT(bank_code, ':', branch_code, ':', bank_account_type, "
-            "':', bank_account_number) END")
-        if _g102_normalize_expr(row["GENERATION_EXPRESSION"] or "") != \
-                _g102_normalize_expr(expected_expr):
-            raise RuntimeError(
-                "G1-02 schema verify: fund_accounts.bank_identity_key "
-                f"generation expression is {row['GENERATION_EXPRESSION']!r}")
-    else:
+    # CLOSED duplicates remain legal, exactly as spec 5.2 allows. When the
+    # column already exists its expression was verified above; when it is
+    # absent, scan for duplicates first and refuse loudly (never repair).
+    if not _g102_column_exists(db, "fund_accounts", "bank_identity_key"):
         duplicates = db.execute(
             """SELECT bank_code, branch_code, bank_account_type, bank_account_number,
                       COUNT(*) AS n FROM fund_accounts
@@ -993,6 +1225,55 @@ def verify_and_extend_g102(db):
     for table, name, expression in G102_CHECK_CONSTRAINTS:
         _g102_ensure_check(db, table, name, expression)
 
+
+    # M-23-R1: the reconciliation covers EVERY column the G1-02 migrations
+    # add to pre-existing tables (31 columns: type + nullability for all,
+    # generation expression for the four generated keys) -- not a sample.
+    for table, column, expected_type, expected_nullable, expected_expr in \
+            G102_ADDED_COLUMN_SPECS:
+        row = _g102_column_type(db, table, column)
+        if row is None:
+            raise RuntimeError(
+                f"G1-02 schema verify: missing column {table}.{column}")
+        if row["COLUMN_TYPE"].lower() != expected_type.lower():
+            raise RuntimeError(
+                f"G1-02 schema verify: {table}.{column} type is "
+                f"{row['COLUMN_TYPE']}, expected {expected_type}")
+        if row["IS_NULLABLE"] != expected_nullable:
+            raise RuntimeError(
+                f"G1-02 schema verify: {table}.{column} nullability is "
+                f"{row['IS_NULLABLE']}, expected {expected_nullable}")
+        if expected_expr is not None:
+            gen = db.execute(
+                """SELECT GENERATION_EXPRESSION, EXTRA FROM information_schema.COLUMNS
+                   WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?""",
+                (table, column)).fetchone()
+            if gen is None or "STORED GENERATED" not in (gen["EXTRA"] or ""):
+                raise RuntimeError(
+                    f"G1-02 schema verify: {table}.{column} is not a stored "
+                    "generated column")
+            if _g102_normalize_expr(gen["GENERATION_EXPRESSION"] or "") != \
+                    _g102_normalize_expr(expected_expr):
+                raise RuntimeError(
+                    f"G1-02 schema verify: {table}.{column} generation "
+                    f"expression is {gen['GENERATION_EXPRESSION']!r}, "
+                    f"expected {expected_expr!r}")
+    # Index structures for the two-layer migration identity and the
+    # disposition current-row key (M-24: structure, not just existence).
+    _g102_require_unique_columns(db, "migration_batch_items",
+                                 ("tenant_id", "root_identity_key"))
+    _g102_require_unique_columns(db, "migration_batch_items",
+                                 ("tenant_id", "root_item_id", "correction_seq"))
+    _g102_require_unique_columns(db, "contract_month_dispositions",
+                                 ("tenant_id", "current_key"))
+    _g102_require_unique_columns(db, "management_fee_deductions",
+                                 ("tenant_id", "effective_key"))
+    _g102_require_unique_index(db, "fund_accounts", "uq_fa_collect",
+                               ("tenant_id", "default_collect_key"))
+    _g102_require_unique_index(db, "fund_accounts", "uq_fa_payout",
+                               ("tenant_id", "default_payout_key"))
+    _g102_require_unique_index(db, "owner_settlements", "uq_os_active_month",
+                               ("tenant_id", "active_month_key"))
 
 def _g102_config_set(db, key, value):
     db.execute(
@@ -1123,6 +1404,24 @@ def backfill_g102(db):
         "SELECT id FROM parties WHERE tenant_id=? AND party_code='SELF-COMPANY'", (TENANT_ID,),
     ).fetchone()
     if self_party:
+        # M-21-R1: an existing SELF-COMPANY row is only trusted after its
+        # subject type AND identity are verified -- never adopted merely
+        # because the code matches. A wrong-subject row aborts the backfill
+        # loudly instead of silently mis-attributing deposit custody.
+        full = db.execute(
+            "SELECT * FROM parties WHERE tenant_id=? AND id=?",
+            (TENANT_ID, self_party["id"])).fetchone()
+        company = db.execute(
+            "SELECT * FROM company_settings WHERE tenant_id=?", (TENANT_ID,)).fetchone()
+        expected_name = (company or {}).get("company_name")
+        if full["party_type"] != "company" or full["status"] != "ACTIVE" or \
+                (expected_name and full["display_name"] != expected_name):
+            raise RuntimeError(
+                "G1-02 backfill blocked: existing SELF-COMPANY party fails "
+                f"identity verification (type={full['party_type']}, "
+                f"status={full['status']}, name={full['display_name']!r}, "
+                f"expected company name {expected_name!r})")
+    if self_party:
         db.execute(
             """UPDATE deposits SET custodian_party_id=? WHERE tenant_id=?
                AND custodian_type IN ('COMPANY','MANAGER') AND custodian_party_id IS NULL""",
@@ -1180,14 +1479,19 @@ def backfill_g102(db):
         _g102_config_set(db, f"cutover:{domain}", None)
 
 
-def g102_share_segments(db, unit_id, start, end):
+def g102_share_segments(db, unit_id, start, end, *, locking_reads=False):
     """Split [start, end) by ownership_shares boundaries for one unit and
-    return [(seg_start, seg_end, {party_id: Fraction})] (spec 4.2)."""
+    return [(seg_start, seg_end, {party_id: Fraction})] (spec 4.2).
+
+    With locking_reads=True the share rows are read FOR UPDATE: a locking
+    read always sees the latest committed facts, never the transaction's
+    earlier consistent-read snapshot (M-06-R1 freshness proof)."""
     from fractions import Fraction
 
     rows = db.execute(
         """SELECT * FROM ownership_shares WHERE tenant_id=? AND unit_id=?
-           AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?) ORDER BY valid_from, id""",
+           AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?) ORDER BY valid_from, id"""
+        + (" FOR UPDATE" if locking_reads else ""),
         (TENANT_ID, unit_id, end, start),
     ).fetchall()
     if not rows:
@@ -1211,19 +1515,21 @@ def g102_share_segments(db, unit_id, start, end):
     return segments
 
 
-def g102_share_gate_violation(db, unit_id, start, end):
+def g102_share_gate_violation(db, unit_id, start, end, *, locking_reads=False):
     """Spec 4.3 hard gate (share_settlement_enabled=false for all of G1):
     returns a violation message when the unit has a shared period inside
     [start, end), or when an EXPLICIT unit lacks share coverage there
     (spec 4.2: never fall back to a 100% representative). None when clear."""
     unit = db.execute(
-        "SELECT share_mode FROM units WHERE tenant_id=? AND id=?", (TENANT_ID, unit_id),
+        "SELECT share_mode FROM units WHERE tenant_id=? AND id=?"
+        + (" FOR UPDATE" if locking_reads else ""), (TENANT_ID, unit_id),
     ).fetchone()
     if unit is None:
         return "部屋が見つかりません"
     if unit["share_mode"] == "LEGACY_SINGLE":
         return None
-    segments = g102_share_segments(db, unit_id, start, end)
+    segments = g102_share_segments(db, unit_id, start, end,
+                                   locking_reads=locking_reads)
     covered_until = start
     for seg_start, seg_end, holders in segments:
         if seg_start > covered_until:
@@ -1264,7 +1570,12 @@ def g102_assert_share_gate(db, contract_id, start, end):
         seg_end = min(end, row["valid_to"]) if row["valid_to"] else end
         if seg_start >= seg_end:
             continue
-        violation = g102_share_gate_violation(db, row["unit_id"], seg_start, seg_end)
+        # M-06-R1: after the unit locks, all facts are re-read with
+        # locking reads, so the verdict is computed on post-lock facts in
+        # every isolation level (activation / generate / finalize /
+        # replace all funnel through this protocol or the unit row lock).
+        violation = g102_share_gate_violation(db, row["unit_id"], seg_start, seg_end,
+                                              locking_reads=True)
         if violation:
             raise HTTPException(422, f"部屋 {row['unit_id']}: {violation}")
 
