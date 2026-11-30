@@ -16,6 +16,12 @@ def sql(statement):
         capture_output=True, text=True)
     return out.stdout.strip()
 
+_guard = subprocess.run(["docker", "exec", "g102test-app", "printenv",
+                         "DEPLOYMENT_ID"], capture_output=True, text=True)
+assert _guard.stdout.strip().startswith("sumaiboard-g102"), _guard.stdout
+assert sql("SELECT DATABASE()") == "sb_g102"
+print("environment guard OK")
+
 
 class Client:
     def __init__(self):
@@ -51,8 +57,8 @@ failures = []
 sql("""INSERT INTO ownership_shares (tenant_id, unit_id, party_id,
        share_numerator, share_denominator, valid_from, valid_to,
        acquisition_reason, created_by, updated_by)
-       VALUES (1, 1, 2, 1, 2, '2026-04-01', NULL, 'FIXTURE', 4, 4),
-              (1, 1, 3, 1, 2, '2026-04-01', NULL, 'FIXTURE', 4, 4)""")
+       VALUES (1, 1, 2, 1, 2, '2026-04-01', NULL, 'OTHER', 4, 4),
+              (1, 1, 3, 1, 2, '2026-04-01', NULL, 'OTHER', 4, 4)""")
 sql("UPDATE units SET share_mode='EXPLICIT' WHERE id=1")
 status, body = finance.call("POST", "/api/rental/settlements/generate", {
     "management_contract_id": 2, "settlement_month": "2026-11"})
@@ -60,7 +66,7 @@ print("generate with shared period:", status, str(body)[:140])
 if status != 422:
     failures.append("gate-generate")
 
-sql("DELETE FROM ownership_shares WHERE acquisition_reason='FIXTURE'")
+sql("DELETE FROM ownership_shares WHERE acquisition_reason='OTHER' AND unit_id=1 AND party_id IN (2,3)")
 sql("UPDATE units SET share_mode='LEGACY_SINGLE' WHERE id=1")
 status, body = finance.call("POST", "/api/rental/settlements/generate", {
     "management_contract_id": 2, "settlement_month": "2026-11"})
@@ -92,8 +98,8 @@ if settlement_id:
     sql("""INSERT INTO ownership_shares (tenant_id, unit_id, party_id,
            share_numerator, share_denominator, valid_from, valid_to,
            acquisition_reason, created_by, updated_by)
-           VALUES (1, 1, 2, 1, 2, '2026-04-01', NULL, 'FIXTURE', 4, 4),
-                  (1, 1, 3, 1, 2, '2026-04-01', NULL, 'FIXTURE', 4, 4)""")
+           VALUES (1, 1, 2, 1, 2, '2026-04-01', NULL, 'OTHER', 4, 4),
+                  (1, 1, 3, 1, 2, '2026-04-01', NULL, 'OTHER', 4, 4)""")
     sql("UPDATE units SET share_mode='EXPLICIT' WHERE id=1")
     status, body = finance.call(
         "POST", f"/api/rental/settlements/{settlement_id}/finalize",
@@ -101,7 +107,7 @@ if settlement_id:
     print("finalize with shared period:", status, str(body)[:140])
     if status != 422:
         failures.append("gate-finalize")
-    sql("DELETE FROM ownership_shares WHERE acquisition_reason='FIXTURE'")
+    sql("DELETE FROM ownership_shares WHERE acquisition_reason='OTHER' AND unit_id=1 AND party_id IN (2,3)")
     sql("UPDATE units SET share_mode='LEGACY_SINGLE' WHERE id=1")
     status, body = finance.call(
         "POST", f"/api/rental/settlements/{settlement_id}/finalize",
@@ -109,6 +115,47 @@ if settlement_id:
     print("finalize after cleanup:", status, str(body)[:140])
     if status != 200:
         failures.append("finalize-ok")
+
+
+# --- M-38 segment fixtures: each illegal class must fail closed -------------
+
+def check(name, condition, detail=""):
+    print(("PASS " if condition else "FAIL ") + name)
+    if not condition:
+        failures.append(name)
+manager = Client()
+_mstatus, _ = manager.call("POST", "/api/auth/demo-login", {"account_id": 2})
+assert _mstatus == 200
+unit_id = int(sql("SELECT unit_id FROM management_contract_units WHERE management_contract_id=2 LIMIT 1"))
+status0, _ = manager.call("PUT", f"/api/rental/g102/units/{unit_id}/shares", {
+    "valid_from": "2026-11-01", "acquisition_reason": "OTHER", "shares": [
+        {"party_id": 2, "numerator": 1, "denominator": 2}]})
+check("segment sum != 1 rejected (not 500)", status0 == 422, str(status0))
+status0, _ = manager.call("PUT", f"/api/rental/g102/units/{unit_id}/shares", {
+    "valid_from": "2026-11-01", "acquisition_reason": "OTHER", "shares": [
+        {"party_id": 2, "numerator": 1, "denominator": 0}]})
+check("zero denominator rejected (not 500)", status0 == 422, str(status0))
+
+# Blank coverage: a different unit whose only shares start in the future.
+unit3 = int(sql("SELECT unit_id FROM management_contract_units WHERE management_contract_id=3 LIMIT 1"))
+owner3 = sql("SELECT owner_party_id FROM units WHERE id=" + str(unit3))
+sql(f"DELETE FROM ownership_shares WHERE unit_id={unit3}")
+status0, _ = manager.call("PUT", f"/api/rental/g102/units/{unit3}/shares", {
+    "valid_from": "2027-01-01", "acquisition_reason": "OTHER", "shares": [
+        {"party_id": int(owner3), "numerator": 1, "denominator": 1}]})
+check("future-only shares accepted as registration", status0 in (200, 201),
+      str(status0))
+count_before = sql("SELECT COUNT(*) FROM owner_settlements WHERE management_contract_id=3 AND settlement_month='2026-11-01'")
+status, body = finance.call("POST", "/api/rental/settlements/generate",
+                            {"management_contract_id": 3, "settlement_month": "2026-11"})
+check("blank coverage (future-only) blocks with share reason",
+      status == 422 and "持分" in str(body.get("detail", "")), str(body)[:160])
+count_after = sql("SELECT COUNT(*) FROM owner_settlements WHERE management_contract_id=3 AND settlement_month='2026-11-01'")
+check("blank coverage rejection has zero side effects",
+      count_before == count_after, f"{count_before} -> {count_after}")
+manager.call("PUT", f"/api/rental/g102/units/{unit3}/shares", {
+    "valid_from": "2026-04-01", "acquisition_reason": "OTHER", "shares": [
+        {"party_id": int(owner3), "numerator": 1, "denominator": 1}]})
 
 print("FAILURES:", failures)
 sys.exit(1 if failures else 0)

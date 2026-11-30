@@ -11,6 +11,7 @@ export const rentalPages = [
   ["repairs", "修繕・苦情"],
   ["settlements", "オーナー精算"],
   ["funds", "分別管理"],
+  ["g102", "基盤管理"],
   ["owner-portal", "オーナーマイページ"],
 ];
 
@@ -108,8 +109,100 @@ export default function RentalPage({ page, apiBase, accountRole, userId, view, o
             : page === "repairs" ? <RentalRepairs apiBase={apiBase} initialTab={view === "complaints" ? view : "work-orders"}/>
             : page === "settlements" ? <RentalSettlements apiBase={apiBase} accountRole={accountRole} userId={userId}/>
               : page === "funds" ? <RentalFunds apiBase={apiBase}/>
+              : page === "g102" ? <G102Admin apiBase={apiBase} accountRole={accountRole}/>
               : accountRole === "owner" ? <OwnerPortal apiBase={apiBase}/> : null}
   </section>;
+}
+
+
+function G102Admin({ apiBase, accountRole }) {
+  const [section, setSection] = useState("branches");
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [unitId, setUnitId] = useState("");
+  const [contractId, setContractId] = useState("");
+  const [branchForm, setBranchForm] = useState({ branch_code: "", branch_name: "" });
+  const canWriteBranch = accountRole === "administrator" || accountRole === "executive";
+  const load = async (target) => {
+    setError(""); setData(null);
+    const paths = {
+      branches: "g102/branches",
+      accounts: "g102/fund-accounts",
+      destinations: "g102/remittance-destinations",
+      batches: "g102/migration-batches",
+    };
+    try {
+      let path = paths[target];
+      if (target === "shares") {
+        if (!unitId) { setError("部屋IDを入力してください"); return; }
+        path = `g102/units/${Number(unitId)}/shares`;
+      }
+      if (target === "versions") {
+        if (!contractId) { setError("管理契約IDを入力してください"); return; }
+        path = `g102/management-contracts/${Number(contractId)}/terms-versions`;
+      }
+      const response = await apiFetch(`${apiBase}/api/rental/${path}`, { credentials: "include" });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(body?.detail || `HTTP ${response.status}`);
+      setData(Array.isArray(body) ? body : body?.items || body?.batch ? [body.batch || body] : []);
+      if (target === "batches" && body && !Array.isArray(body)) setData([]);
+    } catch (e) { setError(String(e.message || e)); }
+  };
+  useEffect(() => { load(section); }, [section]);
+  const createBranch = async () => {
+    setError(""); setNotice("");
+    try {
+      const response = await apiFetch(`${apiBase}/api/rental/g102/branches`, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify(branchForm),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(body?.detail || `HTTP ${response.status}`);
+      setNotice(`店舗 ${body.branch_code} を登録しました`);
+      setBranchForm({ branch_code: "", branch_name: "" });
+      load("branches");
+    } catch (e) { setError(String(e.message || e)); }
+  };
+  const tabs = [["branches", "店舗"], ["accounts", "資金口座"], ["destinations", "送金先"],
+    ["shares", "共有持分"], ["versions", "条項バージョン・変更"], ["batches", "移行バッチ"]];
+  return <div className="rental-stack">
+    <p className="muted">G1-02 基盤管理：店舗・資金口座・送金先・共有持分・条項バージョン・移行バッチ（権限は役割マトリクスに従います）</p>
+    <div className="trend-controls">
+      {tabs.map(([id, label]) => <button type="button" key={id}
+        className={`secondary-btn view-tab${section === id ? " is-active" : ""}`}
+        aria-pressed={section === id} onClick={() => setSection(id)}>{label}</button>)}
+    </div>
+    {section === "shares" && <div className="panel">
+      <label>部屋ID <input value={unitId} onChange={(e) => setUnitId(e.target.value)} inputMode="numeric"/></label>
+      <button type="button" className="secondary-btn" onClick={() => load("shares")}>持分を表示</button>
+    </div>}
+    {section === "versions" && <div className="panel">
+      <label>管理契約ID <input value={contractId} onChange={(e) => setContractId(e.target.value)} inputMode="numeric"/></label>
+      <button type="button" className="secondary-btn" onClick={() => load("versions")}>条項バージョンを表示</button>
+    </div>}
+    {section === "branches" && canWriteBranch && <div className="panel">
+      <h3>店舗を登録</h3>
+      <label>店舗コード <input value={branchForm.branch_code} maxLength={40}
+        onChange={(e) => setBranchForm({ ...branchForm, branch_code: e.target.value })}/></label>
+      <label>店舗名 <input value={branchForm.branch_name} maxLength={120}
+        onChange={(e) => setBranchForm({ ...branchForm, branch_name: e.target.value })}/></label>
+      <button type="button" className="primary-btn" onClick={createBranch}
+        disabled={!branchForm.branch_code || !branchForm.branch_name}>登録</button>
+    </div>}
+    {notice && <p role="status">{notice}</p>}
+    {error && <div className="panel" role="alert">{error}</div>}
+    {data && <div className="panel"><table className="data-table"><tbody>
+      {data.length === 0 && <tr><td>データがありません</td></tr>}
+      {data.map((row, i) => <tr key={row.id || i}>
+        <td>{row.branch_code || row.account_code || row.batch_code || `#${row.id}`}</td>
+        <td>{row.branch_name || row.account_name || row.bank_account_holder || row.source_description || ""}</td>
+        <td>{row.status || (row.terms_version ? `V${row.terms_version}` : "") || ""}</td>
+        <td>{row.bank_account_number || row.account_type || row.migration_kind || ""}</td>
+      </tr>)}
+    </tbody></table></div>}
+  </div>;
 }
 
 const statuses = {

@@ -759,16 +759,18 @@ def add_g102_columns(db):
     # Scan first: a duplicate in legacy data must stop the migration loudly,
     # never be silently repaired (plan BP-05 / spec 15.2).
     duplicates = db.execute(
-        """SELECT management_contract_id, settlement_month, COUNT(*) AS n
+        """SELECT tenant_id, management_contract_id, LEFT(settlement_month, 7) AS ym,
+                  COUNT(*) AS n
            FROM owner_settlements
            WHERE settlement_kind IN ('REGULAR','FINAL')
              AND status IN ('SUBMITTED','APPROVED','FINALIZED')
-           GROUP BY management_contract_id, settlement_month HAVING COUNT(*) > 1"""
+           GROUP BY tenant_id, management_contract_id, LEFT(settlement_month, 7)
+           HAVING COUNT(*) > 1"""
     ).fetchall()
     if duplicates:
         raise RuntimeError(
             "G1-02 migration blocked: duplicate effective periodic settlements "
-            f"for (contract, month): {[(row['management_contract_id'], str(row['settlement_month'])) for row in duplicates]}"
+            f"for (contract, month): {[(row['management_contract_id'], row['ym']) for row in duplicates]}"
         )
     _g102_add_column(
         db, "owner_settlements", "active_month_key",
@@ -780,6 +782,216 @@ def add_g102_columns(db):
         db.execute(
             "ALTER TABLE owner_settlements ADD UNIQUE KEY uq_os_active_month "
             "(tenant_id, active_month_key)")
+
+
+def _g102_column_type(db, table, column):
+    row = db.execute(
+        """SELECT COLUMN_TYPE, IS_NULLABLE FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?""",
+        (table, column),
+    ).fetchone()
+    return row
+
+
+def _g102_require_column(db, table, column, expected_type):
+    row = _g102_column_type(db, table, column)
+    if row is None:
+        raise RuntimeError(f"G1-02 schema verify: missing column {table}.{column}")
+    if row["COLUMN_TYPE"].lower() != expected_type.lower():
+        raise RuntimeError(
+            f"G1-02 schema verify: {table}.{column} type is "
+            f"{row['COLUMN_TYPE']}, expected {expected_type}")
+
+
+def _g102_require_unique_index(db, table, index, columns):
+    rows = db.execute(
+        """SELECT COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=?
+           ORDER BY SEQ_IN_INDEX""",
+        (table, index),
+    ).fetchall()
+    if not rows:
+        raise RuntimeError(f"G1-02 schema verify: missing index {table}.{index}")
+    if any(int(r["NON_UNIQUE"]) != 0 for r in rows):
+        raise RuntimeError(f"G1-02 schema verify: {table}.{index} is not UNIQUE")
+    actual = [r["COLUMN_NAME"] for r in rows]
+    if actual != list(columns):
+        raise RuntimeError(
+            f"G1-02 schema verify: {table}.{index} columns {actual} != {list(columns)}")
+
+
+def _g102_normalize_expr(expr):
+    """Canonical form for comparing SQL expressions across MySQL's own
+    re-rendering (backticks, charset introducers, added parentheses,
+    whitespace, case). Parentheses are dropped entirely: for the closed
+    set of expressions verified here (comparisons, IN lists, CASE/CONCAT)
+    the remaining token stream still compares unambiguously."""
+    text = expr.replace("`", "").replace("\\", "")
+    text = re.sub(r"_[a-z0-9]+(?=')", "", text)
+    text = re.sub(r"\s+", "", text).lower()
+    return text.replace("(", "").replace(")", "")
+
+
+def _g102_ensure_check(db, table, name, expression):
+    row = db.execute(
+        """SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS
+           WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_NAME=?""",
+        (name,),
+    ).fetchone()
+    if row is not None:
+        if _g102_normalize_expr(row["CHECK_CLAUSE"]) != _g102_normalize_expr(expression):
+            raise RuntimeError(
+                f"G1-02 schema verify: CHECK {name} on {table} has clause "
+                f"{row['CHECK_CLAUSE']!r}, expected {expression!r}")
+        return
+    db.execute(f"ALTER TABLE `{table}` ADD CONSTRAINT `{name}` CHECK ({expression})")
+
+
+# Value-domain CHECKs for the G1-02 tables (spec M-34 register; the same
+# expressions are declared in TABLE_DEFINITIONS for fresh installs).
+G102_CHECK_CONSTRAINTS = (
+    ("branches", "ck_g102_branches_status", "status IN ('ACTIVE','CLOSED')"),
+    ("ownership_shares", "ck_g102_shares_num", "share_numerator > 0"),
+    ("ownership_shares", "ck_g102_shares_den", "share_denominator > 0"),
+    ("ownership_shares", "ck_g102_shares_period", "valid_to IS NULL OR valid_to > valid_from"),
+    ("ownership_shares", "ck_g102_shares_reason",
+     "acquisition_reason IN ('PURCHASE','INHERITANCE','GIFT','TRANSFER','INITIAL','OTHER')"),
+    ("units", "ck_g102_units_share_mode", "share_mode IN ('LEGACY_SINGLE','EXPLICIT')"),
+    ("contract_terms_versions", "ck_g102_ctv_status", "version_status IN ('EFFECTIVE','SUPERSEDED')"),
+    ("lease_terms_versions", "ck_g102_ltv_status", "version_status IN ('EFFECTIVE','SUPERSEDED')"),
+    ("management_contract_amendments", "ck_g102_mca_status",
+     "approval_status IN ('PENDING','CONFIRMED','REJECTED','CANCELLED')"),
+    ("lease_amendments", "ck_g102_la_status",
+     "approval_status IN ('PENDING','CONFIRMED','REJECTED','CANCELLED')"),
+    ("management_contract_amendments", "ck_g102_mca_type",
+     "change_type IN ('FEE_TERMS','SCHEDULE_TERMS','CONTACT_TERMS','DESTINATION','UNITS','TERM','BRANCH','OTHER')"),
+    ("lease_amendments", "ck_g102_la_type",
+     "change_type IN ('FEE_TERMS','SCHEDULE_TERMS','CONTACT_TERMS','DESTINATION','UNITS','TERM','RENT_TERMS','BRANCH','OTHER')"),
+    ("lease_parties", "ck_g102_lp_role",
+     "party_role IN ('LESSEE','CO_OCCUPANT','GUARANTOR','EMERGENCY_CONTACT','CORPORATE_RESIDENT')"),
+    ("migration_batches", "ck_g102_mb_status",
+     "status IN ('DRAFT','VALIDATED','POSTED','RECONCILED','REVERSED')"),
+    ("migration_batches", "ck_g102_mb_kind",
+     "migration_kind IN ('INITIAL_ONBOARDING','OPENING_ADJUSTMENT')"),
+    ("migration_batch_items", "ck_g102_mbi_role", "item_role IN ('ROOT','CORRECTION')"),
+    ("migration_batch_items", "ck_g102_mbi_result",
+     "result IN ('PENDING','POSTED','FAILED','REVERSED')"),
+    ("migration_batch_items", "ck_g102_mbi_corr",
+     "(item_role='ROOT' AND root_item_id IS NULL AND correction_seq IS NULL) OR "
+     "(item_role='CORRECTION' AND root_item_id IS NOT NULL AND correction_seq > 0)"),
+    ("stored_files", "ck_g102_sf_status", "status IN ('ACTIVE','DELETED')"),
+    ("file_links", "ck_g102_fl_role",
+     "link_role IN ('PHOTO','ESTIMATE','REPORT','EVIDENCE','OTHER')"),
+    ("file_links", "ck_g102_fl_vis",
+     "visibility_class IN ('INTERNAL','OWNER_VISIBLE','TENANT_VISIBLE')"),
+    ("management_fee_accruals", "ck_g102_mfa_kind",
+     "accrual_kind IN ('ORIGINAL','REVERSAL','DIFFERENCE')"),
+    ("management_fee_accruals", "ck_g102_mfa_orig",
+     "(accrual_kind='ORIGINAL' AND accrued_amount >= 0) OR accrual_kind<>'ORIGINAL'"),
+    ("management_fee_deductions", "ck_g102_mfd_status",
+     "effective_status IN ('CANDIDATE','EFFECTIVE','REVERSED')"),
+    ("management_fee_dispositions", "ck_g102_mfdisp_type",
+     "disposition_type IN ('EXTERNAL_RECOVERY','WRITE_OFF')"),
+    ("management_fee_credits", "ck_g102_mfc_amount", "amount > 0"),
+    ("management_fee_credits", "ck_g102_mfc_status",
+     "status IN ('OPEN','PARTIALLY_SETTLED','SETTLED','REVERSED')"),
+    ("management_fee_credits", "ck_g102_mfc_origin",
+     "(origin_settlement_id IS NOT NULL AND origin_deduction_id IS NOT NULL AND origin_disposition_id IS NULL) "
+     "OR (origin_disposition_id IS NOT NULL AND origin_settlement_id IS NULL AND origin_deduction_id IS NULL)"),
+    ("management_fee_credit_movements", "ck_g102_mfcm_type",
+     "movement_type IN ('OFFSET','REPAYMENT','REVERSAL')"),
+    ("expense_items", "ck_g102_ei_status", "status IN ('CONFIRMED','CANCELLED')"),
+    ("expense_liabilities", "ck_g102_el_bearer",
+     "cost_bearer_type IN ('OWNER','COMPANY','TENANT','GUARANTOR')"),
+    ("expense_payments", "ck_g102_ep_amount", "paid_amount > 0 OR reversal_of_id IS NOT NULL"),
+    ("expense_reservations", "ck_g102_er_status",
+     "status IN ('ACTIVE','EXHAUSTED','RELEASED')"),
+    ("expense_reservation_movements", "ck_g102_erm_type",
+     "movement_type IN ('CONSUME','RELEASE','REVERSAL')"),
+    ("advance_refund_obligations", "ck_g102_aro_amount", "amount > 0"),
+    ("deposit_applications", "ck_g102_da_path",
+     "application_path IN ('COMPANY_HELD','OWNER_HELD')"),
+    ("guarantee_contracts", "ck_g102_gc_status", "status IN ('ACTIVE','ENDED','CANCELLED')"),
+    ("remittance_destinations", "ck_g102_rd_status",
+     "status IN ('PENDING_CONFIRMATION','ACTIVE','RETIRED')"),
+    ("remittance_obligations", "ck_g102_ro_status",
+     "status IN ('OPEN','INSTRUCTED','CONFIRMED','FAILED','UNKNOWN','CANCELLED')"),
+    ("contract_month_dispositions", "ck_g102_cmd_result", "result IN ('SETTLED','SKIPPED')"),
+    ("contract_month_dispositions", "ck_g102_cmd_status",
+     "status IN ('REGISTERED','CONFIRMED','INVALIDATED')"),
+    ("fund_accounts", "ck_g102_fa_defaults",
+     "is_default_collect IN (0,1) AND is_default_payout IN (0,1)"),
+)
+
+
+def verify_and_extend_g102(db):
+    """G1-02 migration v5 (rework R1-F): verify the v3/v4 schema objects are
+    exactly the frozen ones (type / expression / uniqueness / column set),
+    add the fund-account bank-identity unique key (M-08) and the value-domain
+    CHECK constraints (M-34). Any mismatched residual schema aborts loudly
+    instead of being treated as migrated (M-24). Idempotent: safe to re-run
+    after an interruption at any point."""
+    for table, column, expected in (
+        ("fund_accounts", "bank_code", "varchar(4)"),
+        ("fund_accounts", "branch_code", "varchar(3)"),
+        ("fund_accounts", "bank_account_type", "varchar(16)"),
+        ("fund_accounts", "bank_account_number", "varchar(7)"),
+        ("fund_accounts", "bank_account_holder", "varchar(200)"),
+        ("fund_accounts", "is_default_collect", "tinyint"),
+        ("fund_accounts", "is_default_payout", "tinyint"),
+        ("management_contracts", "branch_id", "bigint"),
+        ("deposits", "custodian_party_id", "bigint"),
+        ("owner_settlements", "settlement_kind", "varchar(16)"),
+    ):
+        _g102_require_column(db, table, column, expected)
+    _g102_require_unique_index(db, "fund_accounts", "uq_fa_collect",
+                               ("tenant_id", "default_collect_key"))
+    _g102_require_unique_index(db, "fund_accounts", "uq_fa_payout",
+                               ("tenant_id", "default_payout_key"))
+    _g102_require_unique_index(db, "owner_settlements", "uq_os_active_month",
+                               ("tenant_id", "active_month_key"))
+    # generated key stays NULL for CLOSED / bank-less rows so historical
+    # CLOSED duplicates remain legal, exactly as spec 5.2 allows.
+    if _g102_column_exists(db, "fund_accounts", "bank_identity_key"):
+        row = db.execute(
+            """SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='fund_accounts'
+                 AND COLUMN_NAME='bank_identity_key'""").fetchone()
+        expected_expr = (
+            "CASE WHEN status<>'CLOSED' AND bank_code IS NOT NULL "
+            "THEN CONCAT(bank_code, ':', branch_code, ':', bank_account_type, "
+            "':', bank_account_number) END")
+        if _g102_normalize_expr(row["GENERATION_EXPRESSION"] or "") != \
+                _g102_normalize_expr(expected_expr):
+            raise RuntimeError(
+                "G1-02 schema verify: fund_accounts.bank_identity_key "
+                f"generation expression is {row['GENERATION_EXPRESSION']!r}")
+    else:
+        duplicates = db.execute(
+            """SELECT bank_code, branch_code, bank_account_type, bank_account_number,
+                      COUNT(*) AS n FROM fund_accounts
+               WHERE tenant_id=? AND status<>'CLOSED' AND bank_code IS NOT NULL
+               GROUP BY bank_code, branch_code, bank_account_type, bank_account_number
+               HAVING COUNT(*) > 1""",
+            (TENANT_ID,),
+        ).fetchall()
+        if duplicates:
+            raise RuntimeError(
+                "G1-02 migration v5 blocked: duplicate active bank identities "
+                f"{[(r['bank_code'], r['branch_code']) for r in duplicates]}")
+        db.execute(
+            "ALTER TABLE fund_accounts ADD COLUMN bank_identity_key VARCHAR(64) "
+            "GENERATED ALWAYS AS (CASE WHEN status<>'CLOSED' AND bank_code IS NOT NULL "
+            "THEN CONCAT(bank_code, ':', branch_code, ':', bank_account_type, ':', "
+            "bank_account_number) END) STORED")
+    if not _g102_index_exists(db, "fund_accounts", "uq_fa_bank_identity"):
+        db.execute(
+            "ALTER TABLE fund_accounts ADD UNIQUE KEY uq_fa_bank_identity "
+            "(tenant_id, bank_identity_key)")
+    _g102_require_unique_index(db, "fund_accounts", "uq_fa_bank_identity",
+                               ("tenant_id", "bank_identity_key"))
+    for table, name, expression in G102_CHECK_CONSTRAINTS:
+        _g102_ensure_check(db, table, name, expression)
 
 
 def _g102_config_set(db, key, value):
@@ -830,9 +1042,30 @@ def _g102_terms_snapshot_lease(lease):
     }
 
 
+# Spec 3.2: V1 exists only for contracts that were actually established
+# (management: ACTIVE/ENDED; lease: signed at least once). DRAFT/CANCELLED
+# records must never receive a V1 (M-19).
+G102_V1_ELIGIBLE_STATUS = {
+    "management": {"ACTIVE", "ENDED"},
+    "lease": {"SIGNED", "OCCUPIED", "TERMINATION_PENDING", "ENDED"},
+}
+
+
 def g102_ensure_terms_v1(db, kind, row, *, actor_id=None, source="USER"):
     """Generate the V1 terms version for a contract/lease if missing (spec 3.2).
-    kind is 'management' or 'lease'. Idempotent; returns the version row id."""
+    kind is 'management' or 'lease'. Idempotent; returns the version row id,
+    or None when the record is not establishment-eligible. The parent row is
+    locked first so backfill, activation, signing and amendment confirmation
+    all share one lock protocol (M-20)."""
+    parent = "management_contracts" if kind == "management" else "leases"
+    locked = db.execute(
+        f"SELECT * FROM {parent} WHERE tenant_id=? AND id=? FOR UPDATE",
+        (TENANT_ID, row["id"]),
+    ).fetchone()
+    if locked is not None:
+        row = locked
+    if row["status"] not in G102_V1_ELIGIBLE_STATUS[kind]:
+        return None
     table = "contract_terms_versions" if kind == "management" else "lease_terms_versions"
     existing = db.execute(
         f"SELECT id FROM {table} WHERE tenant_id=? AND contract_id=? AND terms_version=1",
@@ -895,12 +1128,29 @@ def backfill_g102(db):
                AND custodian_type IN ('COMPANY','MANAGER') AND custodian_party_id IS NULL""",
             (self_party["id"], TENANT_ID),
         )
+    # OWNER-held deposits (spec 8.1): the custodian is the owner party of the
+    # deposit's lease unit; rows whose owner cannot be determined stay NULL
+    # (never guessed) and are visible as unbackfilled in the closing report.
+    db.execute(
+        """UPDATE deposits d
+           JOIN leases l ON l.tenant_id=d.tenant_id AND l.id=d.lease_id
+           JOIN units u ON u.tenant_id=l.tenant_id AND u.id=l.unit_id
+           SET d.custodian_party_id=u.owner_party_id
+           WHERE d.tenant_id=? AND d.custodian_type='OWNER'
+             AND d.custodian_party_id IS NULL""",
+        (TENANT_ID,),
+    )
     # lease_parties from the two lease mirror columns (spec 2.4, M-25).
     for lease in db.execute("SELECT * FROM leases WHERE tenant_id=?", (TENANT_ID,)).fetchall():
-        valid_from = lease["actual_move_in_date"] or lease["start_date"]
+        # Spec 2.4/M-25: the lease_parties period is the lease period itself
+        # (start_date, and the move-out/end date for ended leases); only the
+        # LESSEE is primary (guarantors are never primary).
+        valid_from = lease["start_date"]
+        valid_to = (lease["actual_move_out_date"] or lease["scheduled_end_date"]
+                    if lease["status"] == "ENDED" else None)
         for party_id, role, primary in (
             (lease["tenant_party_id"], "LESSEE", 1),
-            (lease["guarantor_party_id"], "GUARANTOR", 1),
+            (lease["guarantor_party_id"], "GUARANTOR", 0),
         ):
             if party_id is None:
                 continue
@@ -913,9 +1163,9 @@ def backfill_g102(db):
             db.execute(
                 """INSERT INTO lease_parties
                    (tenant_id, lease_id, party_id, party_role, is_primary, valid_from,
-                    created_actor_type)
-                   VALUES (?,?,?,?,?,?,'MIGRATION')""",
-                (TENANT_ID, lease["id"], party_id, role, primary, valid_from),
+                    valid_to, created_actor_type)
+                   VALUES (?,?,?,?,?,?,?,'MIGRATION')""",
+                (TENANT_ID, lease["id"], party_id, role, primary, valid_from, valid_to),
             )
     for contract in db.execute(
         "SELECT * FROM management_contracts WHERE tenant_id=?", (TENANT_ID,),
@@ -952,6 +1202,9 @@ def g102_share_segments(db, unit_id, start, end):
         holders = {}
         for row in rows:
             if row["valid_from"] <= seg_start and (row["valid_to"] is None or row["valid_to"] > seg_start):
+                if row["share_denominator"] <= 0 or row["share_numerator"] <= 0:
+                    holders[("__invalid__", row["id"])] = Fraction(0)
+                    continue
                 share = Fraction(row["share_numerator"], row["share_denominator"])
                 holders[row["party_id"]] = holders.get(row["party_id"], Fraction(0)) + share
         segments.append((seg_start, seg_end, holders))
@@ -976,6 +1229,14 @@ def g102_share_gate_violation(db, unit_id, start, end):
         if seg_start > covered_until:
             return "共有持分の有効期間に空白があります（代表者100%への自動フォールバックは禁止されています）"
         covered_until = max(covered_until, seg_end)
+        # Spec 4.2/4.3, fail-closed per segment (M-05): every segment must
+        # have a non-empty holder set, legal fractions, an exact total of 1
+        # and (while the split engine is disabled) a single rights holder.
+        if not holders:
+            return "共有持分の有効期間に空白があります（代表者100%への自動フォールバックは禁止されています）"
+        total = sum(holders.values())
+        if total != 1:
+            return f"持分の合計が1ではありません（{seg_start} 時点で {total}）"
         if len(holders) > 1:
             return "共有期間が存在するため処理できません（持分分账エンジン未启用：share_settlement_enabled=false）"
     if covered_until < end:
@@ -991,6 +1252,13 @@ def g102_assert_share_gate(db, contract_id, start, end):
            WHERE tenant_id=? AND management_contract_id=?""",
         (TENANT_ID, contract_id),
     ).fetchall()
+    # Shared lock protocol (M-06): every gate consumer locks the unit rows
+    # FOR UPDATE in id order before judging, the same lock replace_shares
+    # takes, so activation / settlement / share replacement cannot interleave
+    # their checks and writes.
+    for unit_id in sorted({row["unit_id"] for row in rows}):
+        db.execute("SELECT id FROM units WHERE tenant_id=? AND id=? FOR UPDATE",
+                   (TENANT_ID, unit_id))
     for row in rows:
         seg_start = max(start, row["valid_from"])
         seg_end = min(end, row["valid_to"]) if row["valid_to"] else end
@@ -1010,7 +1278,8 @@ def ensure_rental_schema(db):
     )
     applied = {row["version"] for row in db.execute("SELECT version FROM rental_schema_migrations")}
     for version, migrate in ((1, None), (2, widen_rental_columns),
-                             (3, add_g102_columns), (4, backfill_g102)):
+                             (3, add_g102_columns), (4, backfill_g102),
+                             (5, verify_and_extend_g102)):
         if version in applied:
             continue
         if migrate:

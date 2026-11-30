@@ -8270,7 +8270,7 @@ def ops_status_detail(request: Request):
 
 
 rental.register_rental_routes(app, connect, require_actor, audit)
-domain_g102.register_g102_routes(app, connect, require_actor, audit)
+domain_g102.register_g102_routes(app, connect, require_actor, audit, normalize_role=_normalized_role)
 
 
 @app.get("/api/rental/g102/fund-accounts/{account_id}/reveal")

@@ -4,152 +4,193 @@ backend/deployment_context.py:46:    if not _TENANT_ID_RE.fullmatch(raw_tenant):
 backend/deployment_context.py:48:            "DEPLOYMENT_TENANT_ID is required and must be a positive integer"
 backend/deployment_context.py:52:        raise RuntimeError("DEPLOYMENT_TENANT_ID is out of range")
 backend/deployment_context.py:55:        raise RuntimeError("DEPLOYMENT_TENANT_ID must be 1 when DEPLOYMENT_PROFILE=sample")
-backend/domain_g102.py:1010:                (TENANT_ID, entity_type, entity_id),
-backend/domain_g102.py:1042:                (TENANT_ID, contract["id"], period),
-backend/domain_g102.py:1047:                (TENANT_ID, contract["id"], period),
-backend/domain_g102.py:1052:                (TENANT_ID, contract["id"], period),
-backend/domain_g102.py:1066:                (TENANT_ID, contract["id"], period),
-backend/domain_g102.py:112:            (*values.values(), actor.user_id, TENANT_ID, row["id"], row["version"]),
-backend/domain_g102.py:1139:                (TENANT_ID, management_contract_id, period),
-backend/domain_g102.py:1148:                (TENANT_ID, management_contract_id, period),
-backend/domain_g102.py:1157:                (TENANT_ID, management_contract_id, period),
-backend/domain_g102.py:1170:                (TENANT_ID, management_contract_id, period),
-backend/domain_g102.py:1189:                (TENANT_ID, liability_id),
-backend/domain_g102.py:1195:                (TENANT_ID, liability_id),
-backend/domain_g102.py:1202:                (TENANT_ID, liability_id),
-backend/domain_g102.py:1215:                (TENANT_ID, liability_id),
-backend/domain_g102.py:162:                "SELECT * FROM branches WHERE tenant_id=? ORDER BY id", (TENANT_ID,),
-backend/domain_g102.py:205:                (TENANT_ID, unit_id),
-backend/domain_g102.py:252:                (TENANT_ID, unit_id, valid_to, valid_from),
-backend/domain_g102.py:262:                           (TENANT_ID, row["id"]))
+backend/domain_g102.py:1008:                (TENANT_ID, row["id"]),
+backend/domain_g102.py:1015:                    (TENANT_ID, row["id"]),
+backend/domain_g102.py:1051:                (TENANT_ID, row["id"])).fetchone()["v"]
+backend/domain_g102.py:1076:                (TENANT_ID, row["id"], today)).fetchone()
+backend/domain_g102.py:1128:                (TENANT_ID, row_id)).fetchall()
+backend/domain_g102.py:1137:                (TENANT_ID, row_id)).fetchall()
+backend/domain_g102.py:1147:                (TENANT_ID, row_id),
+backend/domain_g102.py:1158:                (TENANT_ID, row_id),
+backend/domain_g102.py:1178:                    (TENANT_ID, payee_party_id),
+backend/domain_g102.py:1183:                    (TENANT_ID,),
+backend/domain_g102.py:1208:                       (TENANT_ID, values["payee_party_id"]))
+backend/domain_g102.py:1212:                (TENANT_ID, values["payee_party_id"]),
+backend/domain_g102.py:1232:                       (TENANT_ID, probe["payee_party_id"]))
+backend/domain_g102.py:1242:                (TENANT_ID, row["payee_party_id"], row_id),
+backend/domain_g102.py:1265:                (TENANT_ID,)).fetchall()
+backend/domain_g102.py:1391:                (TENANT_ID, item["target_entity_id"])).fetchone() is not None
+backend/domain_g102.py:1403:                       AND batch_id=?""", (TENANT_ID, batch_id)).fetchall()
+backend/domain_g102.py:1424:                    (TENANT_ID, batch_id)).fetchall()
+backend/domain_g102.py:1452:                    (TENANT_ID, batch_id)).fetchall()
+backend/domain_g102.py:146:            (TENANT_ID, row_id),
+backend/domain_g102.py:1479:                    (TENANT_ID, batch_id)).fetchall()
+backend/domain_g102.py:1498:                        (TENANT_ID, item["id"])).fetchone()["s"]
+backend/domain_g102.py:1533:                (TENANT_ID, batch_id),
+backend/domain_g102.py:153:        values = dict(values, tenant_id=TENANT_ID,
+backend/domain_g102.py:1596:                (TENANT_ID, entity_id)).fetchone()["n"]
+backend/domain_g102.py:1600:                (TENANT_ID, entity_id)).fetchone()["n"]
+backend/domain_g102.py:1649:                       (TENANT_ID, link_id))
+backend/domain_g102.py:1671:                (TENANT_ID, entity_type, entity_id),
+backend/domain_g102.py:168:            (*values.values(), actor.user_id, TENANT_ID, row["id"], row["version"]),
+backend/domain_g102.py:1694:            (TENANT_ID, contract_id, period, month_end, period),
+backend/domain_g102.py:1699:            (TENANT_ID, contract_id, period),
+backend/domain_g102.py:1704:            (TENANT_ID, contract_id, period),
+backend/domain_g102.py:1709:            (TENANT_ID, contract_id, period),
+backend/domain_g102.py:1717:            (TENANT_ID, contract_id),
+backend/domain_g102.py:1724:            (TENANT_ID, contract_id),
+backend/domain_g102.py:1729:            (TENANT_ID, contract_id),
+backend/domain_g102.py:1735:            (TENANT_ID, contract_id),
+backend/domain_g102.py:1741:            (TENANT_ID, contract_id),
+backend/domain_g102.py:1781:                (TENANT_ID, contract["id"], period),
+backend/domain_g102.py:1860:                (TENANT_ID, management_contract_id)).fetchall()
+backend/domain_g102.py:1873:            (TENANT_ID, credit["id"])).fetchall()
+backend/domain_g102.py:1899:                (TENANT_ID, management_contract_id, period),
+backend/domain_g102.py:1908:                    (TENANT_ID, root["id"], root["id"])).fetchone()
+backend/domain_g102.py:1917:                    (TENANT_ID, root["id"], period)).fetchone()
+backend/domain_g102.py:1923:                    (TENANT_ID, root["id"], period)).fetchall()
+backend/domain_g102.py:1931:                    (TENANT_ID, root["id"])).fetchall()
+backend/domain_g102.py:1938:                        (TENANT_ID, credit["id"])).fetchall()
+backend/domain_g102.py:1968:                (TENANT_ID, management_contract_id, period)).fetchone()
+backend/domain_g102.py:1976:                (TENANT_ID, management_contract_id, period)).fetchone()
+backend/domain_g102.py:1984:                (TENANT_ID, management_contract_id, period)).fetchone()
+backend/domain_g102.py:2006:                (TENANT_ID, liability_id)).fetchall()
+backend/domain_g102.py:2030:                (TENANT_ID, liability_id)).fetchall()
+backend/domain_g102.py:2042:                (TENANT_ID, liability_id)).fetchall()
+backend/domain_g102.py:2049:                    (TENANT_ID, reservation["id"])).fetchone()
+backend/domain_g102.py:2064:                (TENANT_ID, liability_id)).fetchall()
+backend/domain_g102.py:226:                "SELECT * FROM branches WHERE tenant_id=? ORDER BY id", (TENANT_ID,),
+backend/domain_g102.py:258:                        (TENANT_ID, row_id)).fetchone()["n"]
+backend/domain_g102.py:262:                        (TENANT_ID, row_id)).fetchone()["n"]
 backend/domain_g102.py:26:TENANT_ID = deployment_tenant_id()
-backend/domain_g102.py:281:                (TENANT_ID, unit_id),
-backend/domain_g102.py:343:                "SELECT * FROM fund_accounts WHERE tenant_id=? ORDER BY id", (TENANT_ID,),
-backend/domain_g102.py:376:                    (TENANT_ID, values["bank_code"], values["branch_code"],
-backend/domain_g102.py:422:                    (TENANT_ID, row_id),
-backend/domain_g102.py:461:                (TENANT_ID, row_id),
-backend/domain_g102.py:570:                (TENANT_ID, row_id),
-backend/domain_g102.py:611:                (TENANT_ID, row["id"]),
-backend/domain_g102.py:619:                    (TENANT_ID, row["id"]),
-backend/domain_g102.py:630:                (TENANT_ID, row["id"], amendment["effective_date"], current_version["id"]),
-backend/domain_g102.py:693:                (TENANT_ID, row_id),
-backend/domain_g102.py:703:                (TENANT_ID, row_id),
-backend/domain_g102.py:723:                    (TENANT_ID, payee_party_id),
-backend/domain_g102.py:728:                    (TENANT_ID,),
-backend/domain_g102.py:754:                (TENANT_ID, values["payee_party_id"]),
-backend/domain_g102.py:875:                    (TENANT_ID, batch_id),
-backend/domain_g102.py:898:                    (TENANT_ID, batch_id),
-backend/domain_g102.py:90:            (TENANT_ID, row_id),
-backend/domain_g102.py:935:                (TENANT_ID, batch_id),
-backend/domain_g102.py:97:        values = dict(values, tenant_id=TENANT_ID,
-backend/domain_g102.py:992:                       (TENANT_ID, link_id))
-backend/rental.py:1026:        if db.execute(f"SELECT 1 FROM {table} WHERE tenant_id <> ? LIMIT 1", (TENANT_ID,)).fetchone():
-backend/rental.py:1053:                           (TENANT_ID,))
-backend/rental.py:1054:        db.execute(f"DELETE FROM {table} WHERE tenant_id=?", (TENANT_ID,))
-backend/rental.py:1063:        values = dict(tenant_id=TENANT_ID, created_at=stamp, updated_at=stamp, **fields)
-backend/rental.py:1247:                   ("CONTRACTING" if status == "APPROVED" else "APPLYING", TENANT_ID, unit_id))
-backend/rental.py:1322:        (today, today, TENANT_ID, today, today, today, today),
-backend/rental.py:1340:        (today, TENANT_ID, month),
-backend/rental.py:1354:        (TENANT_ID, TENANT_ID, TENANT_ID, today, TENANT_ID, TENANT_ID, TENANT_ID),
-backend/rental.py:1388:                   WHERE oa.tenant_id=? AND oa.user_id=?""", (TENANT_ID, actor.user_id),
-backend/rental.py:1434:                   )""", (today, today, TENANT_ID, owner_id, today, today, today, today),
-backend/rental.py:1440:                (TENANT_ID, owner_id, month, today),
-backend/rental.py:1454:                (TENANT_ID, owner_id, month, next_month),
-backend/rental.py:1459:                (TENANT_ID, owner_id, year, today),
-backend/rental.py:1463:                    {owner_settlement_scope}""", (TENANT_ID, owner_id),
-backend/rental.py:1499:                    (TENANT_ID, owner_id, today, today, today, limit, offset),
-backend/rental.py:1513:                (today, today, today, today, TENANT_ID, owner_id, limit, offset),
-backend/rental.py:1529:                (TENANT_ID, owner_id, limit, offset),
-backend/rental.py:1539:                (TENANT_ID, owner_id, settlement_id),
-backend/rental.py:1547:                    (TENANT_ID, settlement_id, owner_id),
-backend/rental.py:1558:                    ORDER BY l.id""", (TENANT_ID, owner_id, settlement_id),
-backend/rental.py:1563:                    {owner_remittance_scope} AND s.id=? ORDER BY r.id""", (TENANT_ID, owner_id, settlement_id),
-backend/rental.py:1584:                (TENANT_ID, owner_id, limit, offset),
-backend/rental.py:1749:                f"SELECT * FROM {table} WHERE tenant_id=? AND id=?{suffix}", (TENANT_ID, row_id),
-backend/rental.py:1777:                          (TENANT_ID, *([party_id] * len(columns)))).fetchone():
-backend/rental.py:1781:        values = dict(values, tenant_id=TENANT_ID, created_by=actor.user_id, updated_by=actor.user_id)
-backend/rental.py:1794:            (*values.values(), actor.user_id, TENANT_ID, row["id"], row["version"]),
-backend/rental.py:1824:            (TENANT_ID, contract_id),
-backend/rental.py:1848:                    (TENANT_ID, unit_id, contract.get("id", 0)),
+backend/domain_g102.py:282:                (TENANT_ID, unit_id),
+backend/domain_g102.py:330:                (TENANT_ID, unit_id, valid_to, valid_from),
+backend/domain_g102.py:347:                               (TENANT_ID, row["id"]))
+backend/domain_g102.py:356:                    (TENANT_ID, unit_id, row["valid_from"].replace(day=1),
+backend/domain_g102.py:371:                        (valid_from, actor.user_id, TENANT_ID, row["id"]))
+backend/domain_g102.py:397:                (TENANT_ID, unit_id),
+backend/domain_g102.py:488:            (TENANT_ID, values["bank_code"], values["branch_code"],
+backend/domain_g102.py:523:                "SELECT * FROM fund_accounts WHERE tenant_id=? ORDER BY id", (TENANT_ID,),
+backend/domain_g102.py:592:                    (TENANT_ID, row_id),
+backend/domain_g102.py:643:                (TENANT_ID, row_id),
+backend/domain_g102.py:650:                (TENANT_ID, row_id),
+backend/domain_g102.py:660:                (TENANT_ID, row["bank_account_number"]),
+backend/domain_g102.py:715:                (TENANT_ID, group_id)).fetchall()
+backend/domain_g102.py:761:                (TENANT_ID, source["id"], contract_id, category),
+backend/domain_g102.py:940:                (TENANT_ID, row_id),
+backend/domain_g102.py:971:                (TENANT_ID, amendment_id)).fetchone()
+backend/domain_g102.py:990:                (TENANT_ID, row["id"], effective_date),
+backend/rental.py:1063:        (TENANT_ID, row["id"]),
+backend/rental.py:1072:        (TENANT_ID, row["id"]),
+backend/rental.py:1084:        (TENANT_ID, row["id"], 1, json.dumps(snapshot, ensure_ascii=False), effective_from,
+backend/rental.py:1099:        (TENANT_ID, TENANT_ID),
+backend/rental.py:1102:        "SELECT id FROM branches WHERE tenant_id=? AND branch_code='MAIN'", (TENANT_ID,),
+backend/rental.py:1106:                   (main_branch["id"], TENANT_ID))
+backend/rental.py:1109:            (main_branch["id"], TENANT_ID))
+backend/rental.py:1113:        "SELECT id FROM parties WHERE tenant_id=? AND party_code='SELF-COMPANY'", (TENANT_ID,),
+backend/rental.py:1115:        company = db.execute("SELECT * FROM company_settings WHERE tenant_id=?", (TENANT_ID,)).fetchone()
+backend/rental.py:1120:            (TENANT_ID, display_name),
+backend/rental.py:1123:        "SELECT id FROM parties WHERE tenant_id=? AND party_code='SELF-COMPANY'", (TENANT_ID,),
+backend/rental.py:1129:            (self_party["id"], TENANT_ID),
+backend/rental.py:1141:        (TENANT_ID,),
+backend/rental.py:1144:    for lease in db.execute("SELECT * FROM leases WHERE tenant_id=?", (TENANT_ID,)).fetchall():
+backend/rental.py:1160:                (TENANT_ID, lease["id"], party_id, role, valid_from),
+backend/rental.py:1168:                (TENANT_ID, lease["id"], party_id, role, primary, valid_from, valid_to),
+backend/rental.py:1171:        "SELECT * FROM management_contracts WHERE tenant_id=?", (TENANT_ID,),
+backend/rental.py:1174:    for lease in db.execute("SELECT * FROM leases WHERE tenant_id=?", (TENANT_ID,)).fetchall():
+backend/rental.py:1191:        (TENANT_ID, unit_id, end, start),
+backend/rental.py:1220:        "SELECT share_mode FROM units WHERE tenant_id=? AND id=?", (TENANT_ID, unit_id),
+backend/rental.py:1253:        (TENANT_ID, contract_id),
+backend/rental.py:1261:                   (TENANT_ID, unit_id))
+backend/rental.py:1294:        if db.execute(f"SELECT 1 FROM {table} WHERE tenant_id <> ? LIMIT 1", (TENANT_ID,)).fetchone():
+backend/rental.py:1321:                           (TENANT_ID,))
+backend/rental.py:1322:        db.execute(f"DELETE FROM {table} WHERE tenant_id=?", (TENANT_ID,))
+backend/rental.py:1331:        values = dict(tenant_id=TENANT_ID, created_at=stamp, updated_at=stamp, **fields)
+backend/rental.py:1515:                   ("CONTRACTING" if status == "APPROVED" else "APPLYING", TENANT_ID, unit_id))
+backend/rental.py:1590:        (today, today, TENANT_ID, today, today, today, today),
+backend/rental.py:1608:        (today, TENANT_ID, month),
+backend/rental.py:1622:        (TENANT_ID, TENANT_ID, TENANT_ID, today, TENANT_ID, TENANT_ID, TENANT_ID),
+backend/rental.py:1656:                   WHERE oa.tenant_id=? AND oa.user_id=?""", (TENANT_ID, actor.user_id),
+backend/rental.py:1702:                   )""", (today, today, TENANT_ID, owner_id, today, today, today, today),
+backend/rental.py:1708:                (TENANT_ID, owner_id, month, today),
+backend/rental.py:1722:                (TENANT_ID, owner_id, month, next_month),
+backend/rental.py:1727:                (TENANT_ID, owner_id, year, today),
+backend/rental.py:1731:                    {owner_settlement_scope}""", (TENANT_ID, owner_id),
+backend/rental.py:1767:                    (TENANT_ID, owner_id, today, today, today, limit, offset),
+backend/rental.py:1781:                (today, today, today, today, TENANT_ID, owner_id, limit, offset),
+backend/rental.py:1797:                (TENANT_ID, owner_id, limit, offset),
+backend/rental.py:1807:                (TENANT_ID, owner_id, settlement_id),
+backend/rental.py:1815:                    (TENANT_ID, settlement_id, owner_id),
+backend/rental.py:1826:                    ORDER BY l.id""", (TENANT_ID, owner_id, settlement_id),
+backend/rental.py:1831:                    {owner_remittance_scope} AND s.id=? ORDER BY r.id""", (TENANT_ID, owner_id, settlement_id),
+backend/rental.py:1852:                (TENANT_ID, owner_id, limit, offset),
 backend/rental.py:18:TENANT_ID = deployment_tenant_id()
-backend/rental.py:1900:                (TENANT_ID, unit_id, today, today, today, today),
-backend/rental.py:1915:               FROM charge_types WHERE tenant_id=? AND status='ACTIVE' ORDER BY id""", (TENANT_ID,),
-backend/rental.py:1931:                existing = db.execute("SELECT charge_code FROM charge_types WHERE tenant_id=?", (TENANT_ID,)).fetchall()
-backend/rental.py:1952:            (TENANT_ID, lease["unit_id"], lease.get("id", 0)),
-backend/rental.py:1967:            (TENANT_ID, unit_id),
-backend/rental.py:1970:            "SELECT status FROM applications WHERE tenant_id=? AND unit_id=?", (TENANT_ID, unit_id),
-backend/rental.py:1993:                   WHERE tenant_id=? AND building_id=? GROUP BY occupancy_status""", (TENANT_ID, row_id),
-backend/rental.py:2007:                (TENANT_ID, row_id, today, today, today, today),
-backend/rental.py:2019:                (TENANT_ID, row_id, today, today, today, today),
-backend/rental.py:2024:                (TENANT_ID, row_id),
-backend/rental.py:2031:                (TENANT_ID, row_id),
-backend/rental.py:2100:                       (f"P-{row_id}", TENANT_ID, row_id))
-backend/rental.py:2151:                              (TENANT_ID, row_id)).fetchone():
-backend/rental.py:2241:                (TENANT_ID, row["unit_id"], row["id"]),
-backend/rental.py:2311:        if db.execute("SELECT id FROM leases WHERE tenant_id=? AND application_id=?", (TENANT_ID, row_id)).fetchone():
-backend/rental.py:2331:        args = [TENANT_ID]
-backend/rental.py:2393:                   WHERE tenant_id=? AND status='ACTIVE' ORDER BY id LIMIT ? OFFSET ?""", (TENANT_ID, limit, offset),
-backend/rental.py:2494:            (TENANT_ID, unit_id, end, start, end, start),
-backend/rental.py:2520:            (TENANT_ID, lease_id),
-backend/rental.py:2599:                (TENANT_ID, last_day, last_day, month),
-backend/rental.py:2606:                   AND charge_code IN ('RENT','COMMON_FEE') ORDER BY id""", (TENANT_ID,),
-backend/rental.py:2612:                    (TENANT_ID, month),
-backend/rental.py:2693:                FROM payment_allocations WHERE tenant_id=? AND {key}=?""", (TENANT_ID, row_id),
-backend/rental.py:2698:        args = [TENANT_ID]
-backend/rental.py:2718:        args = [TENANT_ID]
-backend/rental.py:2782:                    ORDER BY oldest_due_date,l.id LIMIT ? OFFSET ?""", (TENANT_ID, today, limit, offset),
-backend/rental.py:2821:                          (TENANT_ID, key)).fetchone()
-backend/rental.py:2834:               ) LIMIT 1""", (TENANT_ID, payment["id"]),
-backend/rental.py:2856:                             (TENANT_ID, code)).fetchone()
-backend/rental.py:2878:        args = [TENANT_ID]
-backend/rental.py:3001:               ORDER BY id""", (TENANT_ID, source, row_id),
-backend/rental.py:3090:                (TENANT_ID, row_id),
-backend/rental.py:3097:                     AND s.status='FINALIZED' LIMIT 1""", (TENANT_ID, row_id),
-backend/rental.py:3166:                   ORDER BY d.id DESC LIMIT ? OFFSET ?""", (TENANT_ID, lease_id, lease_id, limit, offset),
-backend/rental.py:3306:            (TENANT_ID,) * 9,
-backend/rental.py:3332:            (TENANT_ID,),
-backend/rental.py:3338:               GROUP BY s.management_contract_id""", (TENANT_ID,),
-backend/rental.py:3349:               GROUP BY s.management_contract_id""", (TENANT_ID,),
-backend/rental.py:3360:                ) GROUP BY e.management_contract_id,f.account_code,e.entry_type""", (TENANT_ID,),
-backend/rental.py:3385:            (TENANT_ID, row_id),
-backend/rental.py:3395:            (TENANT_ID, row["management_contract_id"], _month_shift(row["settlement_month"], 1)),
-backend/rental.py:3417:                (TENANT_ID, row["id"]),
-backend/rental.py:3464:                (TENANT_ID, month, month_end(month)),
-backend/rental.py:3475:               GROUP BY entry_type""", (TENANT_ID, month),
-backend/rental.py:3486:            (TENANT_ID, start, end),
-backend/rental.py:3494:               ORDER BY id""", (TENANT_ID, month, month_end(month)),
-backend/rental.py:3554:                   AND status IN ('DRAFT','SUBMITTED','APPROVED') LIMIT 1""", (TENANT_ID, day),
-backend/rental.py:3572:            (TENANT_ID, contract_id),
-backend/rental.py:3581:        args = (TENANT_ID, contract_id, escrow["id"])
-backend/rental.py:3606:            (TENANT_ID, contract_id, cutoff),
-backend/rental.py:3636:               GROUP BY l.source_type,l.source_id""", (TENANT_ID, contract_id, month),
-backend/rental.py:3682:               ORDER BY w.cost_confirmed_at,w.id""", (TENANT_ID, contract_id),
-backend/rental.py:3760:        filters, args = ["s.tenant_id=?"], [TENANT_ID]
-backend/rental.py:3813:                       (json.dumps(snapshot, ensure_ascii=False), TENANT_ID, row_id))
-backend/rental.py:3844:                               (TENANT_ID, prior_id)).fetchone()
-backend/rental.py:3859:                     AND s.status<>'CANCELLED'""", (TENANT_ID, prior_id),
-backend/rental.py:4133:            (month, TENANT_ID) if month is not None else (TENANT_ID,),
-backend/rental.py:4163:        args = [TENANT_ID]
-backend/rental.py:4196:                (*([service_month] * 7), TENANT_ID, month_end(service_month), *contract_args, limit, offset),
-backend/rental.py:4241:            (TENANT_ID, complaint_id),
-backend/rental.py:4465:            (TENANT_ID, *args, limit, offset),
-backend/rental.py:4508:                        (TENANT_ID, row_id),
-backend/rental.py:839:        (TENANT_ID, row["id"]),
-backend/rental.py:851:        (TENANT_ID, row["id"], 1, json.dumps(snapshot, ensure_ascii=False), effective_from,
-backend/rental.py:866:        (TENANT_ID, TENANT_ID),
-backend/rental.py:869:        "SELECT id FROM branches WHERE tenant_id=? AND branch_code='MAIN'", (TENANT_ID,),
-backend/rental.py:873:                   (main_branch["id"], TENANT_ID))
-backend/rental.py:876:            (main_branch["id"], TENANT_ID))
-backend/rental.py:880:        "SELECT id FROM parties WHERE tenant_id=? AND party_code='SELF-COMPANY'", (TENANT_ID,),
-backend/rental.py:882:        company = db.execute("SELECT * FROM company_settings WHERE tenant_id=?", (TENANT_ID,)).fetchone()
-backend/rental.py:888:            (TENANT_ID, display_name),
-backend/rental.py:891:        "SELECT id FROM parties WHERE tenant_id=? AND party_code='SELF-COMPANY'", (TENANT_ID,),
-backend/rental.py:897:            (self_party["id"], TENANT_ID),
-backend/rental.py:900:    for lease in db.execute("SELECT * FROM leases WHERE tenant_id=?", (TENANT_ID,)).fetchall():
-backend/rental.py:911:                (TENANT_ID, lease["id"], party_id, role, valid_from),
-backend/rental.py:919:                (TENANT_ID, lease["id"], party_id, role, primary, valid_from),
-backend/rental.py:922:        "SELECT * FROM management_contracts WHERE tenant_id=?", (TENANT_ID,),
-backend/rental.py:925:    for lease in db.execute("SELECT * FROM leases WHERE tenant_id=?", (TENANT_ID,)).fetchall():
-backend/rental.py:942:        (TENANT_ID, unit_id, end, start),
-backend/rental.py:968:        "SELECT share_mode FROM units WHERE tenant_id=? AND id=?", (TENANT_ID, unit_id),
-backend/rental.py:993:        (TENANT_ID, contract_id),
+backend/rental.py:2017:                f"SELECT * FROM {table} WHERE tenant_id=? AND id=?{suffix}", (TENANT_ID, row_id),
+backend/rental.py:2045:                          (TENANT_ID, *([party_id] * len(columns)))).fetchone():
+backend/rental.py:2049:        values = dict(values, tenant_id=TENANT_ID, created_by=actor.user_id, updated_by=actor.user_id)
+backend/rental.py:2062:            (*values.values(), actor.user_id, TENANT_ID, row["id"], row["version"]),
+backend/rental.py:2092:            (TENANT_ID, contract_id),
+backend/rental.py:2116:                    (TENANT_ID, unit_id, contract.get("id", 0)),
+backend/rental.py:2168:                (TENANT_ID, unit_id, today, today, today, today),
+backend/rental.py:2183:               FROM charge_types WHERE tenant_id=? AND status='ACTIVE' ORDER BY id""", (TENANT_ID,),
+backend/rental.py:2199:                existing = db.execute("SELECT charge_code FROM charge_types WHERE tenant_id=?", (TENANT_ID,)).fetchall()
+backend/rental.py:2220:            (TENANT_ID, lease["unit_id"], lease.get("id", 0)),
+backend/rental.py:2235:            (TENANT_ID, unit_id),
+backend/rental.py:2238:            "SELECT status FROM applications WHERE tenant_id=? AND unit_id=?", (TENANT_ID, unit_id),
+backend/rental.py:2261:                   WHERE tenant_id=? AND building_id=? GROUP BY occupancy_status""", (TENANT_ID, row_id),
+backend/rental.py:2275:                (TENANT_ID, row_id, today, today, today, today),
+backend/rental.py:2287:                (TENANT_ID, row_id, today, today, today, today),
+backend/rental.py:2292:                (TENANT_ID, row_id),
+backend/rental.py:2299:                (TENANT_ID, row_id),
+backend/rental.py:2368:                       (f"P-{row_id}", TENANT_ID, row_id))
+backend/rental.py:2419:                              (TENANT_ID, row_id)).fetchone():
+backend/rental.py:2509:                (TENANT_ID, row["unit_id"], row["id"]),
+backend/rental.py:2579:        if db.execute("SELECT id FROM leases WHERE tenant_id=? AND application_id=?", (TENANT_ID, row_id)).fetchone():
+backend/rental.py:2599:        args = [TENANT_ID]
+backend/rental.py:2661:                   WHERE tenant_id=? AND status='ACTIVE' ORDER BY id LIMIT ? OFFSET ?""", (TENANT_ID, limit, offset),
+backend/rental.py:2762:            (TENANT_ID, unit_id, end, start, end, start),
+backend/rental.py:2788:            (TENANT_ID, lease_id),
+backend/rental.py:2867:                (TENANT_ID, last_day, last_day, month),
+backend/rental.py:2874:                   AND charge_code IN ('RENT','COMMON_FEE') ORDER BY id""", (TENANT_ID,),
+backend/rental.py:2880:                    (TENANT_ID, month),
+backend/rental.py:2961:                FROM payment_allocations WHERE tenant_id=? AND {key}=?""", (TENANT_ID, row_id),
+backend/rental.py:2966:        args = [TENANT_ID]
+backend/rental.py:2986:        args = [TENANT_ID]
+backend/rental.py:3050:                    ORDER BY oldest_due_date,l.id LIMIT ? OFFSET ?""", (TENANT_ID, today, limit, offset),
+backend/rental.py:3089:                          (TENANT_ID, key)).fetchone()
+backend/rental.py:3102:               ) LIMIT 1""", (TENANT_ID, payment["id"]),
+backend/rental.py:3124:                             (TENANT_ID, code)).fetchone()
+backend/rental.py:3146:        args = [TENANT_ID]
+backend/rental.py:3269:               ORDER BY id""", (TENANT_ID, source, row_id),
+backend/rental.py:3358:                (TENANT_ID, row_id),
+backend/rental.py:3365:                     AND s.status='FINALIZED' LIMIT 1""", (TENANT_ID, row_id),
+backend/rental.py:3434:                   ORDER BY d.id DESC LIMIT ? OFFSET ?""", (TENANT_ID, lease_id, lease_id, limit, offset),
+backend/rental.py:3574:            (TENANT_ID,) * 9,
+backend/rental.py:3600:            (TENANT_ID,),
+backend/rental.py:3606:               GROUP BY s.management_contract_id""", (TENANT_ID,),
+backend/rental.py:3617:               GROUP BY s.management_contract_id""", (TENANT_ID,),
+backend/rental.py:3628:                ) GROUP BY e.management_contract_id,f.account_code,e.entry_type""", (TENANT_ID,),
+backend/rental.py:3653:            (TENANT_ID, row_id),
+backend/rental.py:3663:            (TENANT_ID, row["management_contract_id"], _month_shift(row["settlement_month"], 1)),
+backend/rental.py:3685:                (TENANT_ID, row["id"]),
+backend/rental.py:3732:                (TENANT_ID, month, month_end(month)),
+backend/rental.py:3743:               GROUP BY entry_type""", (TENANT_ID, month),
+backend/rental.py:3754:            (TENANT_ID, start, end),
+backend/rental.py:3762:               ORDER BY id""", (TENANT_ID, month, month_end(month)),
+backend/rental.py:3822:                   AND status IN ('DRAFT','SUBMITTED','APPROVED') LIMIT 1""", (TENANT_ID, day),
+backend/rental.py:3840:            (TENANT_ID, contract_id),
+backend/rental.py:3849:        args = (TENANT_ID, contract_id, escrow["id"])
+backend/rental.py:3874:            (TENANT_ID, contract_id, cutoff),
+backend/rental.py:3904:               GROUP BY l.source_type,l.source_id""", (TENANT_ID, contract_id, month),
+backend/rental.py:3950:               ORDER BY w.cost_confirmed_at,w.id""", (TENANT_ID, contract_id),
+backend/rental.py:4028:        filters, args = ["s.tenant_id=?"], [TENANT_ID]
+backend/rental.py:4081:                       (json.dumps(snapshot, ensure_ascii=False), TENANT_ID, row_id))
+backend/rental.py:4112:                               (TENANT_ID, prior_id)).fetchone()
+backend/rental.py:4127:                     AND s.status<>'CANCELLED'""", (TENANT_ID, prior_id),
+backend/rental.py:4401:            (month, TENANT_ID) if month is not None else (TENANT_ID,),
+backend/rental.py:4431:        args = [TENANT_ID]
+backend/rental.py:4464:                (*([service_month] * 7), TENANT_ID, month_end(service_month), *contract_args, limit, offset),
+backend/rental.py:4509:            (TENANT_ID, complaint_id),
+backend/rental.py:4733:            (TENANT_ID, *args, limit, offset),
+backend/rental.py:4776:                        (TENANT_ID, row_id),
+backend/rental.py:976:            (TENANT_ID,),
