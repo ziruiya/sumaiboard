@@ -35,6 +35,7 @@ from backend.deployment_context import (
 )
 from backend.pdf_export import PDF_TEMPLATE_VERSION, build_pdf_isolated
 from backend import rental
+from backend import domain_g102
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,7 +53,7 @@ DB_CONFIG = {
 REFERRAL_STORAGE_DIR = Path(os.getenv(
     "REFERRAL_STORAGE_DIR", "/app/private_storage/referral-documents"
 ))
-APP_VERSION = os.getenv("APP_VERSION", "3.1.0").strip() or "3.1.0"
+APP_VERSION = os.getenv("APP_VERSION", "3.2.0").strip() or "3.2.0"
 MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
@@ -8269,6 +8270,32 @@ def ops_status_detail(request: Request):
 
 
 rental.register_rental_routes(app, connect, require_actor, audit)
+domain_g102.register_g102_routes(app, connect, require_actor, audit)
+
+
+@app.get("/api/rental/g102/fund-accounts/{account_id}/reveal")
+def fund_account_reveal(account_id: int, request: Request,
+                        actor: CurrentActor = Depends(require_actor)):
+    # Spec 5.2: full bank-account numbers are only revealed with step-up
+    # authentication, to executive / hq_finance, audited, never cached.
+    if _normalized_role(actor.account_role) not in ("executive", "hq_finance"):
+        raise HTTPException(403, "権限がありません")
+    with connect() as db:
+        session = _session_row(db, request)
+        if not _step_up_valid(session):
+            raise HTTPException(403, "口座番号の表示にはステップアップ認証が必要です")
+        row = db.execute(
+            "SELECT bank_code, branch_code, bank_account_type, bank_account_number, "
+            "bank_account_holder FROM fund_accounts WHERE tenant_id=? AND id=?",
+            (deployment_tenant_id(), account_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "口座が見つかりません")
+        audit(db, actor.user_id, "g102.fund_accounts.revealed", "fund_accounts",
+              account_id, "口座番号の完全表示")
+    response = JSONResponse(dict(row))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 DIST = ROOT / "frontend" / "dist"
 if DIST.exists():

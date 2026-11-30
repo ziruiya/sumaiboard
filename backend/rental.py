@@ -183,6 +183,299 @@ TABLE_DEFINITIONS = {
     "owner_accounts": """
         user_id INT NOT NULL UNIQUE, party_id BIGINT NOT NULL, UNIQUE (tenant_id, party_id)
     """,
+    # ---- G1-02 frozen domain model (spec sumaiboard-g1-02 V1.0). Order matters:
+    # a table may only reference tables declared earlier (FK creation order), and
+    # reset deletes rows in reverse declaration order (children before parents).
+    "branches": """
+        branch_code VARCHAR(40) NOT NULL, branch_name VARCHAR(120) NOT NULL,
+        address VARCHAR(500), phone VARCHAR(50), status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, branch_code)
+    """,
+    "migration_batches": """
+        batch_code VARCHAR(60) NOT NULL, migration_kind VARCHAR(24) NOT NULL,
+        source_description VARCHAR(255) NOT NULL, cutoff_date DATE NOT NULL,
+        first_open_month DATE NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        validated_by INT, posted_by INT, reconciled_by INT, reversed_by INT,
+        reversal_approval_ref VARCHAR(120), control_totals JSON NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, batch_code)
+    """,
+    "migration_batch_items": """
+        batch_id BIGINT NOT NULL, source_system VARCHAR(60) NOT NULL,
+        source_namespace VARCHAR(120) NOT NULL, source_record_key VARCHAR(160) NOT NULL,
+        source_identity_key VARCHAR(400) NOT NULL, object_category VARCHAR(40) NOT NULL,
+        source_payload_hash CHAR(64) NOT NULL, target_entity_type VARCHAR(40),
+        target_entity_id BIGINT, source_amount BIGINT NOT NULL, posted_amount BIGINT,
+        result VARCHAR(16) NOT NULL DEFAULT 'PENDING', failure_reason TEXT,
+        item_role VARCHAR(16) NOT NULL DEFAULT 'ROOT', root_item_id BIGINT,
+        correction_seq INT, correction_item_id BIGINT, follow_up_due DATE,
+        follow_up_status VARCHAR(24),
+        root_identity_key VARCHAR(400) GENERATED ALWAYS AS
+            (CASE WHEN item_role = 'ROOT' THEN source_identity_key END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, root_identity_key),
+        UNIQUE (tenant_id, root_item_id, correction_seq)
+    """,
+    "stored_files": """
+        storage_key VARCHAR(200) NOT NULL, original_name VARCHAR(255) NOT NULL,
+        mime_type VARCHAR(120) NOT NULL, size_bytes BIGINT NOT NULL, sha256 CHAR(64) NOT NULL,
+        uploaded_by INT NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, storage_key)
+    """,
+    "file_links": """
+        file_id BIGINT NOT NULL, entity_type VARCHAR(32) NOT NULL, entity_id BIGINT NOT NULL,
+        link_role VARCHAR(24) NOT NULL, visibility_class VARCHAR(16) NOT NULL DEFAULT 'INTERNAL',
+        linked_by INT NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, file_id, entity_type, entity_id, link_role)
+    """,
+    "management_contract_amendments": """
+        contract_id BIGINT NOT NULL, amendment_seq INT NOT NULL,
+        change_type VARCHAR(32) NOT NULL, approval_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        effective_date DATE NOT NULL, before_snapshot JSON NOT NULL, after_snapshot JSON NOT NULL,
+        reason TEXT NOT NULL, confirmed_by INT,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, contract_id, amendment_seq)
+    """,
+    "lease_amendments": """
+        contract_id BIGINT NOT NULL, amendment_seq INT NOT NULL,
+        change_type VARCHAR(32) NOT NULL, approval_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        effective_date DATE NOT NULL, before_snapshot JSON NOT NULL, after_snapshot JSON NOT NULL,
+        reason TEXT NOT NULL, confirmed_by INT,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, contract_id, amendment_seq)
+    """,
+    "contract_terms_versions": """
+        contract_id BIGINT NOT NULL, terms_version INT NOT NULL, terms_snapshot JSON NOT NULL,
+        effective_from DATE NOT NULL, effective_to DATE, source_amendment_id BIGINT,
+        supersedes_version_id BIGINT, version_status VARCHAR(16) NOT NULL DEFAULT 'EFFECTIVE',
+        source VARCHAR(24) NOT NULL DEFAULT 'USER',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, contract_id, terms_version)
+    """,
+    "lease_terms_versions": """
+        contract_id BIGINT NOT NULL, terms_version INT NOT NULL, terms_snapshot JSON NOT NULL,
+        effective_from DATE NOT NULL, effective_to DATE, source_amendment_id BIGINT,
+        supersedes_version_id BIGINT, version_status VARCHAR(16) NOT NULL DEFAULT 'EFFECTIVE',
+        source VARCHAR(24) NOT NULL DEFAULT 'USER',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, contract_id, terms_version)
+    """,
+    "lease_parties": """
+        lease_id BIGINT NOT NULL, party_id BIGINT NOT NULL, party_role VARCHAR(24) NOT NULL,
+        is_primary BOOLEAN NOT NULL DEFAULT FALSE, valid_from DATE NOT NULL, valid_to DATE,
+        notes TEXT, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, lease_id, party_id, party_role, valid_from)
+    """,
+    "ownership_shares": """
+        unit_id BIGINT NOT NULL, party_id BIGINT NOT NULL,
+        share_numerator INT NOT NULL, share_denominator INT NOT NULL,
+        valid_from DATE NOT NULL, valid_to DATE, acquisition_reason VARCHAR(32) NOT NULL,
+        notes TEXT, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, unit_id, valid_from)
+    """,
+    "management_fee_accruals": """
+        management_contract_id BIGINT NOT NULL, period_month DATE NOT NULL,
+        posted_month DATE NOT NULL, fee_item VARCHAR(40) NOT NULL DEFAULT 'MANAGEMENT_FEE',
+        accrual_kind VARCHAR(16) NOT NULL, original_accrual_id BIGINT,
+        basis_type VARCHAR(24) NOT NULL, basis_amount BIGINT NOT NULL, basis_detail JSON NOT NULL,
+        contract_terms_version INT NOT NULL, fee_plan_id BIGINT NOT NULL,
+        fee_plan_version INT NOT NULL, rate_snapshot DECIMAL(9,6) NOT NULL,
+        tax_rate_snapshot DECIMAL(9,6) NOT NULL, tax_inclusive_snapshot BOOLEAN NOT NULL,
+        included_charge_types_snapshot JSON NOT NULL, rounding_snapshot VARCHAR(24) NOT NULL,
+        minimum_fee_snapshot BIGINT NOT NULL, accrued_amount BIGINT NOT NULL,
+        tax_amount BIGINT NOT NULL, idempotency_key VARCHAR(120) NOT NULL, approved_by INT,
+        status VARCHAR(24) NOT NULL DEFAULT 'ACCRUED', notes TEXT, migration_batch_id BIGINT,
+        root_key VARCHAR(80) GENERATED ALWAYS AS
+            (CASE WHEN accrual_kind = 'ORIGINAL'
+             THEN CONCAT(management_contract_id, ':', LEFT(period_month, 7), ':', fee_item)
+             END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key), UNIQUE (tenant_id, root_key),
+        INDEX (tenant_id, management_contract_id, period_month)
+    """,
+    "management_fee_deductions": """
+        root_accrual_id BIGINT NOT NULL, settlement_id BIGINT NOT NULL,
+        settlement_line_id BIGINT NOT NULL, amount BIGINT NOT NULL, reversal_of_id BIGINT,
+        idempotency_key VARCHAR(120) NOT NULL,
+        effective_status VARCHAR(16) NOT NULL DEFAULT 'CANDIDATE',
+        effective_key VARCHAR(80) GENERATED ALWAYS AS
+            (CASE WHEN effective_status = 'EFFECTIVE' AND amount > 0
+             THEN CONCAT(settlement_line_id, ':', root_accrual_id) END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key), UNIQUE (tenant_id, effective_key)
+    """,
+    "management_fee_dispositions": """
+        root_accrual_id BIGINT NOT NULL, disposition_type VARCHAR(24) NOT NULL,
+        amount BIGINT NOT NULL, accounting_month DATE NOT NULL, evidence_ref VARCHAR(255),
+        submitted_by INT NOT NULL, approved_by INT, reason TEXT NOT NULL, reversal_of_id BIGINT,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "management_fee_credits": """
+        root_accrual_id BIGINT NOT NULL, amount BIGINT NOT NULL,
+        occurred_accounting_month DATE NOT NULL, origin_settlement_id BIGINT,
+        origin_deduction_id BIGINT, origin_disposition_id BIGINT,
+        status VARCHAR(20) NOT NULL DEFAULT 'OPEN', settled_amount BIGINT NOT NULL DEFAULT 0,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "management_fee_credit_movements": """
+        credit_id BIGINT NOT NULL, movement_type VARCHAR(16) NOT NULL, amount BIGINT NOT NULL,
+        source_kind VARCHAR(24) NOT NULL, source_id BIGINT NOT NULL, reversal_of_id BIGINT,
+        accounting_month DATE NOT NULL, idempotency_key VARCHAR(120) NOT NULL,
+        approval_ref VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "expense_items": """
+        work_order_id BIGINT, source_type VARCHAR(32) NOT NULL, source_reference VARCHAR(120),
+        management_contract_id BIGINT NOT NULL, unit_id BIGINT, description VARCHAR(255) NOT NULL,
+        amount BIGINT NOT NULL, tax_amount BIGINT NOT NULL, incurred_month DATE, incurred_date DATE,
+        confirmed_at DATETIME(6), confirmed_by INT, branch_terms_version_id BIGINT,
+        status VARCHAR(24) NOT NULL DEFAULT 'CONFIRMED', cancellation_reason TEXT,
+        migration_batch_id BIGINT, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, management_contract_id, status)
+    """,
+    "expense_liabilities": """
+        expense_item_id BIGINT NOT NULL, cost_bearer_type VARCHAR(24) NOT NULL,
+        cost_bearer_party_id BIGINT, amount BIGINT NOT NULL, tax_amount BIGINT NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, expense_item_id)
+    """,
+    "expense_payments": """
+        expense_item_id BIGINT NOT NULL, liability_id BIGINT, paid_date DATE NOT NULL,
+        paid_amount BIGINT NOT NULL, payer_fund_source VARCHAR(24) NOT NULL,
+        fund_account_id BIGINT, payee_party_id BIGINT NOT NULL, fund_ledger_entry_id BIGINT,
+        entry_kind VARCHAR(24) NOT NULL DEFAULT 'ACTUAL', payment_group_id VARCHAR(80),
+        historical_paid_amount BIGINT, opening_receivable_amount BIGINT, refund_kind VARCHAR(24),
+        reversal_of_id BIGINT, withdrawal_refund_id BIGINT, t_quota_amount BIGINT,
+        t_consumed_amount BIGINT, accounting_month DATE, idempotency_key VARCHAR(120) NOT NULL,
+        migration_batch_id BIGINT, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "liability_fulfillments": """
+        liability_id BIGINT NOT NULL, fulfillment_type VARCHAR(28) NOT NULL,
+        amount BIGINT NOT NULL, matched_amount BIGINT, pending_amount BIGINT,
+        source_kind VARCHAR(28) NOT NULL, source_id BIGINT NOT NULL, reversal_of_id BIGINT,
+        accounting_month DATE, idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "expense_reservations": """
+        liability_id BIGINT NOT NULL, settlement_id BIGINT, settlement_line_id BIGINT,
+        migration_item_id BIGINT, reserved_amount BIGINT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, settlement_line_id), UNIQUE (tenant_id, migration_item_id),
+        INDEX (tenant_id, liability_id)
+    """,
+    "expense_reservation_movements": """
+        reservation_id BIGINT NOT NULL, movement_type VARCHAR(16) NOT NULL,
+        amount BIGINT NOT NULL, payment_id BIGINT, release_basis_kind VARCHAR(32),
+        release_basis_id BIGINT, reversal_of_id BIGINT, accounting_month DATE NOT NULL,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "advance_refund_obligations": """
+        liability_id BIGINT NOT NULL, origin_payment_id BIGINT NOT NULL, amount BIGINT NOT NULL,
+        occurred_accounting_month DATE NOT NULL, settled_amount BIGINT NOT NULL DEFAULT 0,
+        status VARCHAR(20) NOT NULL DEFAULT 'OPEN', idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "deposit_applications": """
+        deposit_id BIGINT NOT NULL, application_path VARCHAR(16) NOT NULL,
+        applied_to_kind VARCHAR(24) NOT NULL, applied_to_id BIGINT NOT NULL,
+        amount BIGINT NOT NULL, allocation_id BIGINT, fund_conversion_entry_id BIGINT,
+        external_evidence_ref VARCHAR(255), settlement_ref BIGINT, branch_terms_version_id BIGINT,
+        accounting_month DATE, reversal_of_id BIGINT, idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "guarantee_contracts": """
+        lease_id BIGINT NOT NULL, guarantor_party_id BIGINT NOT NULL, contract_number VARCHAR(60),
+        coverage_scope JSON NOT NULL, coverage_limit_amount BIGINT,
+        guarantee_fee_charge_type_id BIGINT, start_date DATE NOT NULL, end_date DATE,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, lease_id, status)
+    """,
+    "subrogation_claims": """
+        guarantee_contract_id BIGINT NOT NULL, claim_month DATE NOT NULL,
+        claimed_at DATETIME(6) NOT NULL, status VARCHAR(20) NOT NULL DEFAULT 'CLAIMED',
+        resolved_at DATETIME(6), created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, guarantee_contract_id, claim_month)
+    """,
+    "subrogation_claim_lines": """
+        claim_id BIGINT NOT NULL, charge_id BIGINT NOT NULL, claimed_amount BIGINT NOT NULL,
+        rejected_amount BIGINT NOT NULL DEFAULT 0, cancelled_amount BIGINT NOT NULL DEFAULT 0,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, claim_id)
+    """,
+    "subrogation_allocations": """
+        claim_line_id BIGINT NOT NULL, allocation_id BIGINT NOT NULL,
+        allocated_amount BIGINT NOT NULL, accounting_month DATE NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, claim_line_id), INDEX (tenant_id, allocation_id)
+    """,
+    "subrogation_claim_line_results": """
+        claim_line_id BIGINT NOT NULL, result_type VARCHAR(16) NOT NULL, amount BIGINT NOT NULL,
+        evidence_ref VARCHAR(255) NOT NULL, reversal_of_id BIGINT, accounting_month DATE NOT NULL,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key)
+    """,
+    "remittance_destinations": """
+        payee_party_id BIGINT NOT NULL, destination_version INT NOT NULL,
+        bank_code VARCHAR(4), branch_code VARCHAR(3), bank_account_type VARCHAR(16),
+        bank_account_number VARCHAR(7), bank_account_holder VARCHAR(200), external_ref VARCHAR(120),
+        status VARCHAR(20) NOT NULL DEFAULT 'PENDING_CONFIRMATION', confirmed_by INT,
+        evidence_file_id BIGINT, effective_from DATE NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, payee_party_id, destination_version)
+    """,
+    "remittance_obligations": """
+        settlement_id BIGINT NOT NULL, payee_destination_id BIGINT NOT NULL,
+        destination_snapshot JSON NOT NULL, amount BIGINT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'OPEN', debit_evidence_status VARCHAR(24),
+        migration_batch_id BIGINT, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, settlement_id), INDEX (tenant_id, status)
+    """,
+    "remittance_batches": """
+        file_hash CHAR(64) NOT NULL, total_amount BIGINT NOT NULL, row_count INT NOT NULL,
+        generated_at DATETIME(6) NOT NULL, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, file_hash)
+    """,
+    "bank_evidences": """
+        evidence_type VARCHAR(24) NOT NULL, external_reference VARCHAR(120),
+        bank_account_ref VARCHAR(120), amount BIGINT, evidence_date DATE, file_id BIGINT,
+        notes TEXT, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, evidence_type)
+    """,
+    "remittance_attempts": """
+        obligation_id BIGINT NOT NULL, attempt_seq INT NOT NULL, batch_id BIGINT,
+        submitted_at DATETIME(6), result VARCHAR(16), evidence_id BIGINT, bank_debit_date DATE,
+        accounting_month DATE, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, obligation_id, attempt_seq)
+    """,
+    "contract_month_dispositions": """
+        management_contract_id BIGINT NOT NULL, period_month DATE NOT NULL, revision INT NOT NULL,
+        result VARCHAR(16) NOT NULL, reason TEXT, evidence_snapshot JSON NOT NULL,
+        registered_by INT, confirmed_by INT, settlement_id BIGINT,
+        status VARCHAR(16) NOT NULL DEFAULT 'REGISTERED',
+        current_key VARCHAR(80) GENERATED ALWAYS AS
+            (CASE WHEN status = 'CONFIRMED'
+             THEN CONCAT(management_contract_id, ':', LEFT(period_month, 7)) END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, management_contract_id, period_month, revision),
+        UNIQUE (tenant_id, current_key)
+    """,
 }
 
 RELATIONSHIPS = {
@@ -228,6 +521,105 @@ RELATIONSHIPS = {
     },
     "inspections": {"building_id": "buildings", "unit_id": "units", "work_order_id": "work_orders", "inspected_by": "users"},
     "owner_accounts": {"user_id": "users", "party_id": "parties"},
+    # G1-02 frozen model relationships (FK generation only; polymorphic source
+    # references intentionally absent).
+    "migration_batch_items": {
+        "batch_id": "migration_batches", "root_item_id": "migration_batch_items",
+        "correction_item_id": "migration_batch_items",
+    },
+    "stored_files": {"uploaded_by": "users"},
+    "file_links": {"file_id": "stored_files", "linked_by": "users"},
+    "management_contract_amendments": {"contract_id": "management_contracts", "confirmed_by": "users"},
+    "lease_amendments": {"contract_id": "leases", "confirmed_by": "users"},
+    "contract_terms_versions": {
+        "contract_id": "management_contracts", "source_amendment_id": "management_contract_amendments",
+        "supersedes_version_id": "contract_terms_versions",
+    },
+    "lease_terms_versions": {
+        "contract_id": "leases", "source_amendment_id": "lease_amendments",
+        "supersedes_version_id": "lease_terms_versions",
+    },
+    "lease_parties": {"lease_id": "leases", "party_id": "parties"},
+    "ownership_shares": {"unit_id": "units", "party_id": "parties"},
+    "management_fee_accruals": {
+        "management_contract_id": "management_contracts",
+        "original_accrual_id": "management_fee_accruals", "fee_plan_id": "fee_plans",
+        "approved_by": "users",
+    },
+    "management_fee_deductions": {
+        "root_accrual_id": "management_fee_accruals", "settlement_id": "owner_settlements",
+        "settlement_line_id": "settlement_lines", "reversal_of_id": "management_fee_deductions",
+    },
+    "management_fee_dispositions": {
+        "root_accrual_id": "management_fee_accruals", "submitted_by": "users",
+        "approved_by": "users", "reversal_of_id": "management_fee_dispositions",
+    },
+    "management_fee_credits": {
+        "root_accrual_id": "management_fee_accruals", "origin_settlement_id": "owner_settlements",
+        "origin_deduction_id": "management_fee_deductions",
+        "origin_disposition_id": "management_fee_dispositions",
+    },
+    "management_fee_credit_movements": {
+        "credit_id": "management_fee_credits", "reversal_of_id": "management_fee_credit_movements",
+    },
+    "expense_items": {
+        "work_order_id": "work_orders", "management_contract_id": "management_contracts",
+        "unit_id": "units", "branch_terms_version_id": "contract_terms_versions",
+        "confirmed_by": "users",
+    },
+    "expense_liabilities": {"expense_item_id": "expense_items", "cost_bearer_party_id": "parties"},
+    "expense_payments": {
+        "expense_item_id": "expense_items", "liability_id": "expense_liabilities",
+        "payee_party_id": "parties", "fund_account_id": "fund_accounts",
+        "fund_ledger_entry_id": "fund_ledger_entries", "reversal_of_id": "expense_payments",
+        "withdrawal_refund_id": "expense_payments",
+    },
+    "liability_fulfillments": {
+        "liability_id": "expense_liabilities", "reversal_of_id": "liability_fulfillments",
+    },
+    "expense_reservations": {
+        "liability_id": "expense_liabilities", "settlement_id": "owner_settlements",
+        "settlement_line_id": "settlement_lines", "migration_item_id": "migration_batch_items",
+    },
+    "expense_reservation_movements": {
+        "reservation_id": "expense_reservations", "payment_id": "expense_payments",
+        "reversal_of_id": "expense_reservation_movements",
+    },
+    "advance_refund_obligations": {
+        "liability_id": "expense_liabilities", "origin_payment_id": "expense_payments",
+    },
+    "deposit_applications": {
+        "deposit_id": "deposits", "branch_terms_version_id": "contract_terms_versions",
+        "fund_conversion_entry_id": "fund_ledger_entries", "reversal_of_id": "deposit_applications",
+    },
+    "guarantee_contracts": {
+        "lease_id": "leases", "guarantor_party_id": "parties",
+        "guarantee_fee_charge_type_id": "charge_types",
+    },
+    "subrogation_claims": {"guarantee_contract_id": "guarantee_contracts"},
+    "subrogation_claim_lines": {"claim_id": "subrogation_claims", "charge_id": "rent_charges"},
+    "subrogation_allocations": {
+        "claim_line_id": "subrogation_claim_lines", "allocation_id": "payment_allocations",
+    },
+    "subrogation_claim_line_results": {
+        "claim_line_id": "subrogation_claim_lines",
+        "reversal_of_id": "subrogation_claim_line_results",
+    },
+    "remittance_destinations": {
+        "payee_party_id": "parties", "confirmed_by": "users", "evidence_file_id": "stored_files",
+    },
+    "remittance_obligations": {
+        "settlement_id": "owner_settlements", "payee_destination_id": "remittance_destinations",
+    },
+    "bank_evidences": {"file_id": "stored_files"},
+    "remittance_attempts": {
+        "obligation_id": "remittance_obligations", "batch_id": "remittance_batches",
+        "evidence_id": "bank_evidences",
+    },
+    "contract_month_dispositions": {
+        "management_contract_id": "management_contracts", "settlement_id": "owner_settlements",
+        "registered_by": "users", "confirmed_by": "users",
+    },
 }
 
 
@@ -283,6 +675,332 @@ def widen_rental_columns(db):
             db.execute(f"ALTER TABLE `{table}` " + ", ".join(changes))
 
 
+def _g102_column_exists(db, table, column):
+    return db.execute(
+        """SELECT 1 FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?""",
+        (table, column),
+    ).fetchone() is not None
+
+
+def _g102_index_exists(db, table, index):
+    return db.execute(
+        """SELECT 1 FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=?""",
+        (table, index),
+    ).fetchone() is not None
+
+
+def _g102_add_column(db, table, column, definition):
+    if not _g102_column_exists(db, table, column):
+        db.execute(f"ALTER TABLE `{table}` ADD COLUMN {definition}")
+
+
+def add_g102_columns(db):
+    """G1-02 migration v3: additive columns, generated keys and uniques on
+    pre-existing tables (spec 15.1/15.2). Idempotent and re-entrant: every
+    change is guarded by information_schema so an interrupted run can resume.
+    No column is dropped, renamed or redefined (spec 15.4)."""
+    for column, definition in (
+        ("representative_name", "representative_name VARCHAR(120) NULL"),
+        ("invoice_registrant_number", "invoice_registrant_number VARCHAR(20) NULL"),
+        ("remittance_account_holder", "remittance_account_holder VARCHAR(200) NULL"),
+    ):
+        _g102_add_column(db, "parties", column, definition)
+    _g102_add_column(db, "management_contracts", "terms_version",
+                     "terms_version INT NOT NULL DEFAULT 1")
+    _g102_add_column(db, "management_contracts", "branch_id", "branch_id BIGINT NULL")
+    _g102_add_column(db, "leases", "terms_version", "terms_version INT NOT NULL DEFAULT 1")
+    _g102_add_column(db, "buildings", "branch_id", "branch_id BIGINT NULL")
+    _g102_add_column(db, "units", "share_mode",
+                     "share_mode VARCHAR(16) NOT NULL DEFAULT 'LEGACY_SINGLE'")
+    for column, definition in (
+        ("capabilities", "capabilities JSON NOT NULL DEFAULT (JSON_ARRAY())"),
+        ("is_default_collect", "is_default_collect TINYINT NOT NULL DEFAULT 0"),
+        ("is_default_payout", "is_default_payout TINYINT NOT NULL DEFAULT 0"),
+        ("bank_code", "bank_code VARCHAR(4) NULL"),
+        ("branch_code", "branch_code VARCHAR(3) NULL"),
+        ("bank_account_type", "bank_account_type VARCHAR(16) NULL"),
+        ("bank_account_number", "bank_account_number VARCHAR(7) NULL"),
+        ("bank_account_holder", "bank_account_holder VARCHAR(200) NULL"),
+    ):
+        _g102_add_column(db, "fund_accounts", column, definition)
+    # Spec 5.2 / M-46: default uniqueness is tenant x account_type x purpose,
+    # implemented as a generated key that stays NULL for non-default rows.
+    for key_column, flag, purpose in (
+        ("default_collect_key", "is_default_collect", "COLLECT"),
+        ("default_payout_key", "is_default_payout", "PAYOUT"),
+    ):
+        _g102_add_column(
+            db, "fund_accounts", key_column,
+            f"{key_column} VARCHAR(48) GENERATED ALWAYS AS "
+            f"(CASE WHEN {flag} = 1 THEN CONCAT(account_type, ':{purpose}') END) STORED")
+        if not _g102_index_exists(db, "fund_accounts", f"uq_fa_{purpose.lower()}"):
+            db.execute(
+                f"ALTER TABLE fund_accounts ADD UNIQUE KEY uq_fa_{purpose.lower()} "
+                f"(tenant_id, {key_column})")
+    _g102_add_column(db, "deposits", "custodian_party_id", "custodian_party_id BIGINT NULL")
+    _g102_add_column(db, "deposits", "applied_amount", "applied_amount BIGINT NOT NULL DEFAULT 0")
+    _g102_add_column(db, "deposits", "migration_batch_id", "migration_batch_id BIGINT NULL")
+    _g102_add_column(db, "payments", "source_type",
+                     "source_type VARCHAR(16) NOT NULL DEFAULT 'NORMAL'")
+    _g102_add_column(db, "payments", "migration_batch_id", "migration_batch_id BIGINT NULL")
+    _g102_add_column(db, "fund_ledger_entries", "migration_batch_id",
+                     "migration_batch_id BIGINT NULL")
+    _g102_add_column(db, "rent_charges", "migration_batch_id", "migration_batch_id BIGINT NULL")
+    for column, definition in (
+        ("settlement_kind", "settlement_kind VARCHAR(16) NOT NULL DEFAULT 'REGULAR'"),
+        ("branch_id_snapshot", "branch_id_snapshot BIGINT NULL"),
+        ("branch_terms_version_id", "branch_terms_version_id BIGINT NULL"),
+        ("migration_batch_id", "migration_batch_id BIGINT NULL"),
+    ):
+        _g102_add_column(db, "owner_settlements", column, definition)
+    # Spec 9.3 / M-46: one effective periodic settlement per contract x month.
+    # Scan first: a duplicate in legacy data must stop the migration loudly,
+    # never be silently repaired (plan BP-05 / spec 15.2).
+    duplicates = db.execute(
+        """SELECT management_contract_id, settlement_month, COUNT(*) AS n
+           FROM owner_settlements
+           WHERE settlement_kind IN ('REGULAR','FINAL')
+             AND status IN ('SUBMITTED','APPROVED','FINALIZED')
+           GROUP BY management_contract_id, settlement_month HAVING COUNT(*) > 1"""
+    ).fetchall()
+    if duplicates:
+        raise RuntimeError(
+            "G1-02 migration blocked: duplicate effective periodic settlements "
+            f"for (contract, month): {[(row['management_contract_id'], str(row['settlement_month'])) for row in duplicates]}"
+        )
+    _g102_add_column(
+        db, "owner_settlements", "active_month_key",
+        "active_month_key VARCHAR(80) GENERATED ALWAYS AS "
+        "(CASE WHEN settlement_kind IN ('REGULAR','FINAL') "
+        "AND status IN ('SUBMITTED','APPROVED','FINALIZED') "
+        "THEN CONCAT(management_contract_id, ':', LEFT(settlement_month, 7)) END) STORED")
+    if not _g102_index_exists(db, "owner_settlements", "uq_os_active_month"):
+        db.execute(
+            "ALTER TABLE owner_settlements ADD UNIQUE KEY uq_os_active_month "
+            "(tenant_id, active_month_key)")
+
+
+def _g102_config_set(db, key, value):
+    db.execute(
+        """INSERT INTO system_configs (config_key,value_json,updated_at) VALUES (?,?,UTC_TIMESTAMP())
+           ON DUPLICATE KEY UPDATE config_key=VALUES(config_key)""",
+        (key, json.dumps(value)),
+    )
+
+
+def _g102_terms_snapshot_contract(db, contract):
+    return {
+        "contract_code": contract["contract_code"],
+        "owner_party_id": contract["owner_party_id"],
+        "principal_party_id": contract["principal_party_id"],
+        "payee_party_id": contract["payee_party_id"],
+        "start_date": contract["start_date"].isoformat() if contract["start_date"] else None,
+        "end_date": contract["end_date"].isoformat() if contract["end_date"] else None,
+        "fee_plan_id": contract["fee_plan_id"],
+        "fee_plan_version": contract["fee_plan_version"],
+        "fee_plan_snapshot": json.loads(contract["fee_plan_snapshot"])
+        if isinstance(contract["fee_plan_snapshot"], str) else contract["fee_plan_snapshot"],
+        "charge_rule_snapshot": json.loads(contract["charge_rule_snapshot"])
+        if isinstance(contract["charge_rule_snapshot"], str) else contract["charge_rule_snapshot"],
+        "settlement_cutoff_day": contract["settlement_cutoff_day"],
+        "remittance_day": contract["remittance_day"],
+        "deposit_custodian": contract["deposit_custodian"],
+        "branch_id": contract.get("branch_id"),
+    }
+
+
+def _g102_terms_snapshot_lease(lease):
+    return {
+        "lease_code": lease["lease_code"],
+        "unit_id": lease["unit_id"],
+        "tenant_party_id": lease["tenant_party_id"],
+        "guarantor_party_id": lease["guarantor_party_id"],
+        "contract_type": lease["contract_type"],
+        "start_date": lease["start_date"].isoformat() if lease["start_date"] else None,
+        "scheduled_end_date": lease["scheduled_end_date"].isoformat()
+        if lease["scheduled_end_date"] else None,
+        "rent_amount": lease["rent_amount"],
+        "common_fee_amount": lease["common_fee_amount"],
+        "deposit_amount": lease["deposit_amount"],
+        "key_money_amount": lease["key_money_amount"],
+        "payment_due_day": lease["payment_due_day"],
+        "proration_rule": lease["proration_rule"],
+    }
+
+
+def g102_ensure_terms_v1(db, kind, row, *, actor_id=None, source="USER"):
+    """Generate the V1 terms version for a contract/lease if missing (spec 3.2).
+    kind is 'management' or 'lease'. Idempotent; returns the version row id."""
+    table = "contract_terms_versions" if kind == "management" else "lease_terms_versions"
+    existing = db.execute(
+        f"SELECT id FROM {table} WHERE tenant_id=? AND contract_id=? AND terms_version=1",
+        (TENANT_ID, row["id"]),
+    ).fetchone()
+    if existing:
+        return existing["id"]
+    snapshot = (_g102_terms_snapshot_contract(db, row) if kind == "management"
+                else _g102_terms_snapshot_lease(row))
+    effective_from = row["start_date"]
+    cursor = db.execute(
+        f"""INSERT INTO {table}
+            (tenant_id, contract_id, terms_version, terms_snapshot, effective_from,
+             source, created_by, updated_by, created_actor_type)
+            VALUES (?,?,?,?,?,?,?,?,?)""",
+        (TENANT_ID, row["id"], 1, json.dumps(snapshot, ensure_ascii=False), effective_from,
+         source, actor_id, actor_id, "MIGRATION" if source == "MIGRATION" else "USER"),
+    )
+    return cursor.lastrowid
+
+
+def backfill_g102(db):
+    """G1-02 migration v4 + seed-time backfill (idempotent, spec 15.1):
+    MAIN branch, branch_id backfill, lease_parties from lease mirrors, V1 terms
+    versions for existing contracts/leases, deposit custodian party, and the
+    G1-02 config registrations (share gate + cutover points, spec 4.3/15.3)."""
+    db.execute(
+        """INSERT INTO branches (tenant_id, branch_code, branch_name, status, created_actor_type)
+           SELECT ?, 'MAIN', '本店', 'ACTIVE', 'MIGRATION' FROM DUAL
+           WHERE NOT EXISTS (SELECT 1 FROM branches WHERE tenant_id=? AND branch_code='MAIN')""",
+        (TENANT_ID, TENANT_ID),
+    )
+    main_branch = db.execute(
+        "SELECT id FROM branches WHERE tenant_id=? AND branch_code='MAIN'", (TENANT_ID,),
+    ).fetchone()
+    if main_branch:
+        db.execute("UPDATE buildings SET branch_id=? WHERE tenant_id=? AND branch_id IS NULL",
+                   (main_branch["id"], TENANT_ID))
+        db.execute(
+            "UPDATE management_contracts SET branch_id=? WHERE tenant_id=? AND branch_id IS NULL",
+            (main_branch["id"], TENANT_ID))
+    # Company self party for deposit custody (spec 8.1): registered once from
+    # company_settings, idempotent on the party_code unique key.
+    if not db.execute(
+        "SELECT id FROM parties WHERE tenant_id=? AND party_code='SELF-COMPANY'", (TENANT_ID,),
+    ).fetchone():
+        company = db.execute("SELECT * FROM company_settings WHERE tenant_id=?", (TENANT_ID,)).fetchone()
+        display_name = (company or {}).get("company_name") or "自社"
+        db.execute(
+            """INSERT INTO parties (tenant_id, party_code, party_type, display_name, status)
+               VALUES (?, 'SELF-COMPANY', 'company', ?, 'ACTIVE')""",
+            (TENANT_ID, display_name),
+        )
+    self_party = db.execute(
+        "SELECT id FROM parties WHERE tenant_id=? AND party_code='SELF-COMPANY'", (TENANT_ID,),
+    ).fetchone()
+    if self_party:
+        db.execute(
+            """UPDATE deposits SET custodian_party_id=? WHERE tenant_id=?
+               AND custodian_type IN ('COMPANY','MANAGER') AND custodian_party_id IS NULL""",
+            (self_party["id"], TENANT_ID),
+        )
+    # lease_parties from the two lease mirror columns (spec 2.4, M-25).
+    for lease in db.execute("SELECT * FROM leases WHERE tenant_id=?", (TENANT_ID,)).fetchall():
+        valid_from = lease["actual_move_in_date"] or lease["start_date"]
+        for party_id, role, primary in (
+            (lease["tenant_party_id"], "LESSEE", 1),
+            (lease["guarantor_party_id"], "GUARANTOR", 1),
+        ):
+            if party_id is None:
+                continue
+            if db.execute(
+                """SELECT 1 FROM lease_parties WHERE tenant_id=? AND lease_id=? AND party_id=?
+                   AND party_role=? AND valid_from=?""",
+                (TENANT_ID, lease["id"], party_id, role, valid_from),
+            ).fetchone():
+                continue
+            db.execute(
+                """INSERT INTO lease_parties
+                   (tenant_id, lease_id, party_id, party_role, is_primary, valid_from,
+                    created_actor_type)
+                   VALUES (?,?,?,?,?,?,'MIGRATION')""",
+                (TENANT_ID, lease["id"], party_id, role, primary, valid_from),
+            )
+    for contract in db.execute(
+        "SELECT * FROM management_contracts WHERE tenant_id=?", (TENANT_ID,),
+    ).fetchall():
+        g102_ensure_terms_v1(db, "management", contract, source="MIGRATION")
+    for lease in db.execute("SELECT * FROM leases WHERE tenant_id=?", (TENANT_ID,)).fetchall():
+        g102_ensure_terms_v1(db, "lease", lease, source="MIGRATION")
+    # Config registrations: share settlement gate stays OFF for all of G1
+    # (spec 4.3); cutover points are registered but unset (plan 1.3).
+    _g102_config_set(db, "share_settlement_enabled", False)
+    for domain in ("management_fee", "expenses", "remittance"):
+        _g102_config_set(db, f"cutover:{domain}", None)
+
+
+def g102_share_segments(db, unit_id, start, end):
+    """Split [start, end) by ownership_shares boundaries for one unit and
+    return [(seg_start, seg_end, {party_id: Fraction})] (spec 4.2)."""
+    from fractions import Fraction
+
+    rows = db.execute(
+        """SELECT * FROM ownership_shares WHERE tenant_id=? AND unit_id=?
+           AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?) ORDER BY valid_from, id""",
+        (TENANT_ID, unit_id, end, start),
+    ).fetchall()
+    if not rows:
+        return []
+    points = {start, end}
+    for row in rows:
+        points.add(max(row["valid_from"], start))
+        points.add(min(row["valid_to"], end) if row["valid_to"] else end)
+    ordered = sorted(points)
+    segments = []
+    for seg_start, seg_end in zip(ordered, ordered[1:]):
+        holders = {}
+        for row in rows:
+            if row["valid_from"] <= seg_start and (row["valid_to"] is None or row["valid_to"] > seg_start):
+                share = Fraction(row["share_numerator"], row["share_denominator"])
+                holders[row["party_id"]] = holders.get(row["party_id"], Fraction(0)) + share
+        segments.append((seg_start, seg_end, holders))
+    return segments
+
+
+def g102_share_gate_violation(db, unit_id, start, end):
+    """Spec 4.3 hard gate (share_settlement_enabled=false for all of G1):
+    returns a violation message when the unit has a shared period inside
+    [start, end), or when an EXPLICIT unit lacks share coverage there
+    (spec 4.2: never fall back to a 100% representative). None when clear."""
+    unit = db.execute(
+        "SELECT share_mode FROM units WHERE tenant_id=? AND id=?", (TENANT_ID, unit_id),
+    ).fetchone()
+    if unit is None:
+        return "部屋が見つかりません"
+    if unit["share_mode"] == "LEGACY_SINGLE":
+        return None
+    segments = g102_share_segments(db, unit_id, start, end)
+    covered_until = start
+    for seg_start, seg_end, holders in segments:
+        if seg_start > covered_until:
+            return "共有持分の有効期間に空白があります（代表者100%への自動フォールバックは禁止されています）"
+        covered_until = max(covered_until, seg_end)
+        if len(holders) > 1:
+            return "共有期間が存在するため処理できません（持分分账エンジン未启用：share_settlement_enabled=false）"
+    if covered_until < end:
+        return "共有持分の有効期間に空白があります（代表者100%への自動フォールバックは禁止されています）"
+    return None
+
+
+def g102_assert_share_gate(db, contract_id, start, end):
+    """Raise HTTPException(422) when any unit assigned to the contract has a
+    share-gate violation in [start, end) (spec 4.3 entry points)."""
+    rows = db.execute(
+        """SELECT unit_id, valid_from, valid_to FROM management_contract_units
+           WHERE tenant_id=? AND management_contract_id=?""",
+        (TENANT_ID, contract_id),
+    ).fetchall()
+    for row in rows:
+        seg_start = max(start, row["valid_from"])
+        seg_end = min(end, row["valid_to"]) if row["valid_to"] else end
+        if seg_start >= seg_end:
+            continue
+        violation = g102_share_gate_violation(db, row["unit_id"], seg_start, seg_end)
+        if violation:
+            raise HTTPException(422, f"部屋 {row['unit_id']}: {violation}")
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -291,7 +1009,8 @@ def ensure_rental_schema(db):
         ) ENGINE=InnoDB"""
     )
     applied = {row["version"] for row in db.execute("SELECT version FROM rental_schema_migrations")}
-    for version, migrate in ((1, None), (2, widen_rental_columns)):
+    for version, migrate in ((1, None), (2, widen_rental_columns),
+                             (3, add_g102_columns), (4, backfill_g102)):
         if version in applied:
             continue
         if migrate:
@@ -575,6 +1294,8 @@ def seed_rental(db):
            ON DUPLICATE KEY UPDATE value_json=VALUES(value_json),updated_at=VALUES(updated_at)""",
         (SEED_COMPLETED_KEY, "1"),
     )
+    # G1-02 backfill for freshly seeded data (idempotent; spec 15.1).
+    backfill_g102(db)
 
 
 def rental_summary(db, today):
@@ -1542,6 +2263,10 @@ def register_rental_routes(app, connect, require_actor, audit):
                 if not any(assignment_has_period(item) for item in rows):
                     invalid("有効化には部屋の割当が必要です")
                 check_assignments(db, row, rows)
+                # Spec 4.3 gate: no activation over a shared period while
+                # share_settlement_enabled=false (all of G1).
+                g102_assert_share_gate(
+                    db, row_id, row["start_date"], row["end_date"] or date(9999, 12, 31))
                 require_active_parties(db, table, row)
                 values.update(plan_snapshots(db, row["fee_plan_id"], row["start_date"]))
                 for unit_id in sorted({item["unit_id"] for item in rows if assignment_has_period(item)}):
@@ -1564,6 +2289,14 @@ def register_rental_routes(app, connect, require_actor, audit):
         if table == "leases":
             lease_transition(db, row, action, values, today)
         update(db, actor, table, row, dict(values, status=target))
+        if table == "management_contracts" and action == "activate":
+            # Spec 3.2: V1 terms version is generated at activation.
+            g102_ensure_terms_v1(db, "management", get(db, table, row_id),
+                                 actor_id=actor.user_id)
+        if table == "leases" and action == "sign":
+            # Spec 3.2: V1 terms version is generated at signing.
+            g102_ensure_terms_v1(db, "lease", get(db, table, row_id),
+                                 actor_id=actor.user_id)
         if table == "management_contracts" and action in {"activate", "end"}:
             refresh_management(db, actor, affected, today)
         if table in {"applications", "leases"}:
@@ -3060,6 +3793,8 @@ def register_rental_routes(app, connect, require_actor, audit):
             contract = decode(get(db, "management_contracts", contract_id, lock=True))
             if contract["status"] not in {"ACTIVE", "ENDED"} or contract["start_date"] > month_end(month):
                 invalid("精算月に適用できる管理契約を指定してください")
+            # Spec 4.3 gate: no settlement generation over a shared period.
+            g102_assert_share_gate(db, contract_id, month, _month_shift(month, 1))
             peers = settlement_peers(db, contract_id)
             if any(peer["settlement_month"] == month for peer in peers):
                 conflict("同じ管理契約・月の精算が既にあります")
@@ -3360,6 +4095,10 @@ def register_rental_routes(app, connect, require_actor, audit):
             elif action == "reject":
                 values.update(submitted_by=None, approved_by=None, approved_at=None)
             elif action == "finalize":
+                # Spec 4.3 gate re-checked at finalize time.
+                g102_assert_share_gate(db, row["management_contract_id"],
+                                       row["settlement_month"],
+                                       _month_shift(row["settlement_month"], 1))
                 values["calculation_snapshot"] = finalize_settlement(db, actor, row, contract, operation_date)
             update(db, actor, "owner_settlements", row, values)
             audit(db, actor.user_id, f"rental.settlements.{action}", "owner_settlements", row_id,
