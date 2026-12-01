@@ -3851,6 +3851,14 @@ def rebuild_demo_data(db, tables, referral_storage_keys, session_token=None, aud
         audit(db, audit_user_id, "DEMO_DATA_RESET", "seed", None, f"batch={SEED_BATCH}")
     for table in TABLES:
         db.execute(f"DROP TABLE IF EXISTS `{table}`")
+    # Reset must drop the migration tracker too: rental_schema_migrations is
+    # not in TABLES, so it survived reset with v1-v5 recorded; on the fresh
+    # base DDL ensure_rental_schema then skipped v3 (add_g102_columns) while
+    # the v5 startup gate (verify_and_extend_g102) unconditionally reads
+    # bank_code -> 1054 and the app entered reset_failed. Dropping the
+    # tracker makes rebuild identical to first boot: migrations re-run
+    # from scratch on the fresh base DDL.
+    db.execute("DROP TABLE IF EXISTS `rental_schema_migrations`")
     for storage_key in referral_storage_keys:
         if Path(storage_key).name == storage_key:
             (REFERRAL_STORAGE_DIR / storage_key).unlink(missing_ok=True)
