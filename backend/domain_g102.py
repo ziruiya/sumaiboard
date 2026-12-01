@@ -420,32 +420,31 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                     _cp.replace(day=1) if isinstance(_cp, date)
                     else date(int(str(_cp)[:4]), int(str(_cp)[5:7]), 1))
             if _settled_months or _closed_months:
-                # The guard protects the holder basis a FINALIZED
-                # settlement / CLOSED month already consumed. A
-                # registration that leaves the effective holder set of
-                # EVERY affected month exactly as it is (e.g. first
-                # registration of the current representative as sole
-                # holder on a LEGACY_SINGLE unit) rewrites nothing and
-                # stays legal; any change of holders over an affected
-                # month is refused.
-                _new_set = {pid: frac for pid, frac in normalized}
-                _noop = True
-                for _month in _settled_months + _closed_months:
-                    _cur = {}
-                    for _r in existing:
-                        if _r["valid_from"] <= _month and (
-                                _r["valid_to"] is None
-                                or _r["valid_to"] > _month):
-                            _cur[_r["party_id"]] = _cur.get(
-                                _r["party_id"], Fraction(0)) + Fraction(
-                                    _r["share_numerator"],
-                                    _r["share_denominator"])
-                    if not _cur:
-                        _cur = {unit["owner_party_id"]: Fraction(1)}
-                    if _cur != _new_set:
-                        _noop = False
-                        break
-                if not _noop:
+                # M-06-R1-R1-R1-R1-R1 (GPT round 6): the POLICY (a truly
+                # unchanged registration over a protected period is
+                # legal) is accepted, but the previous month-start
+                # sampling equivalence check was not: it sampled only
+                # each affected month's first day (missing mid-month
+                # replacements) and, even when it passed, still fell
+                # through to the DELETE/UPDATE/INSERT paths below,
+                # rewriting rows that consumed facts may already have
+                # read. Conservative whitelist instead: the ONLY shape
+                # provably equivalent over the WHOLE affected period is
+                # a LEGACY_SINGLE unit's FIRST explicit registration --
+                # no pre-existing share rows at all -- naming the
+                # current mirror holder (owner_party_id) alone at 100%.
+                # There is no old row a consumed fact could have read,
+                # so nothing it consumed is rewritten. Every other
+                # replace_shares touching a FINALIZED/CLOSED period
+                # (any rewrite of existing rows, EXPLICIT mode, holder
+                # or ratio changes) is refused.
+                _whitelist = (
+                    not existing
+                    and unit["share_mode"] == "LEGACY_SINGLE"
+                    and len(normalized) == 1
+                    and normalized[0][0] == unit["owner_party_id"]
+                    and normalized[0][1] == Fraction(1))
+                if not _whitelist:
                     invalid("確定済み精算または締め済み期間を含む持分は置換できません（更正手続きが必要です）")
             for row in existing:
                 row_end = row["valid_to"] or date(9999, 12, 31)
@@ -1196,6 +1195,10 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             audit(db, actor.user_id, "g102.fund_accounts.transfer", "fund_accounts",
                   source["id"], f"{group_id}: {amount} -> {target['id']}")
             # M-16: a new fund fact can change disposition evidence.
+            # M-16-R1-R1-R1-R1-R1: fact-side trigger for the contract
+            # this transfer's ledger entries belong to (primary); the
+            # batch sweep remains as a supplementary pass.
+            revalidate_skipped_for_fact_contracts(db, actor, [contract_id])
             revalidate_all_confirmed_skipped(db, actor)
             return {"transaction_group_id": group_id, "entry_ids": entry_ids,
                     "amount": amount}
@@ -2193,6 +2196,23 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 # M-16: landed migration facts can change disposition
                 # evidence -- stale SKIPPED dispositions auto-invalidate
                 # inside this same transaction.
+                # M-16-R1-R1-R1-R1-R1: the PRIMARY trigger is fact-side:
+                # the contracts of the accruals this posting just landed.
+                _fact_contracts = set()
+                for _item in items:
+                    if _item["id"] not in verified:
+                        continue
+                    if _item["object_category"] != "ACCRUAL":
+                        continue
+                    _acc = db.execute(
+                        """SELECT management_contract_id AS cid
+                           FROM management_fee_accruals
+                           WHERE tenant_id=? AND id=?""",
+                        (TENANT_ID, _item["target_entity_id"])).fetchone()
+                    if _acc is not None:
+                        _fact_contracts.add(_acc["cid"])
+                revalidate_skipped_for_fact_contracts(
+                    db, actor, sorted(_fact_contracts))
                 revalidate_all_confirmed_skipped(db, actor)
             elif action == "reconcile":
                 if role != "executive":
@@ -3101,6 +3121,12 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
         payload = dict(payload)
 
         def operation(db):
+            # M-16-R1-R1-R1-R1-R1: the pre-lock probe is used ONLY to
+            # locate the contract id whose row lock serializes this
+            # confirmation against fact writes. No decision data is
+            # taken from it: the disposition row is re-read FOR UPDATE
+            # below (after the contract lock) and the evidence is
+            # recomputed from latest reads inside the critical section.
             probe = get(db, "contract_month_dispositions", row_id)
             contract = get(db, "management_contracts",
                            probe["management_contract_id"], lock=True)
@@ -3171,10 +3197,35 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 invalidated.append(row["id"])
         return invalidated
 
+    def revalidate_skipped_for_fact_contracts(db, actor, contract_ids):
+        """M-16-R1-R1-R1-R1-R1 (GPT round 6): the FACT-WRITING side
+        determines the locking set. A fact write knows exactly which
+        contracts its facts belong to; for each of those contracts the
+        SKIPPED revalidation runs inside the SAME transaction /
+        serialization boundary (revalidate_confirmed_skipped takes the
+        common contract row lock and re-reads the CONFIRMED set
+        FOR UPDATE there, so every decision read is a latest read taken
+        after the lock). A confirmation that committed first is
+        invalidated by the fact write itself; a confirmation that comes
+        afterwards re-verifies its evidence under the same lock. The
+        batch entry revalidate_all_confirmed_skipped below -- which
+        screens candidates from already-CONFIRMED dispositions -- is
+        retained ONLY as a supplementary sweep and is never the sole
+        trigger path: a contract missed by that screen cannot be
+        missed here, because the fact itself names the contract."""
+        invalidated = []
+        for cid in contract_ids:
+            if cid is not None:
+                invalidated += revalidate_confirmed_skipped(db, cid, actor)
+        return invalidated
+
     def revalidate_all_confirmed_skipped(db, actor):
-        """M-16-R1-R1-R1: automatic SKIPPED invalidation. Called from the
-        existing fact-writing entries of this batch (migration posting,
-        manual transfer) so a CONFIRMED SKIPPED whose evidence no longer
+        """M-16-R1-R1-R1: automatic SKIPPED invalidation (batch sweep,
+        supplementary since M-16-R1-R1-R1-R1-R1: the primary trigger is
+        revalidate_skipped_for_fact_contracts, driven by the contracts
+        the fact write itself affects). Called from the existing
+        fact-writing entries of this batch (migration posting, manual
+        transfer) so a CONFIRMED SKIPPED whose evidence no longer
         holds is invalidated by the fact write itself -- never left
         consumable until an operator happens to call revalidate."""
         contract_ids = db.execute(

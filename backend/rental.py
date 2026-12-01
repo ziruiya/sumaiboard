@@ -3205,7 +3205,12 @@ def register_rental_routes(app, connect, require_actor, audit):
             audit(db, actor.user_id, "rental.deposits.expected", "deposits", deposit_id, f"約定額 {amount} 円")
 
     def g102_invalidate_skipped_month(db, actor, contract_id, period):
-        """M-16-R1-R1-R1 (rental-side wiring): a settlement / charge fact
+        """M-16-R1-R1-R1 / M-16-R1-R1-R1-R1-R1 (rental-side wiring):
+        this per-(contract, month) entry IS the fact-side trigger for
+        rental facts (charges / settlements / payments): the writing
+        transaction itself names the affected contract, so no
+        CONFIRMED-disposition pre-screening decides the locking set.
+        A settlement / charge fact
         written for (contract, month) makes that month's evidence
         non-empty by construction, so a CONFIRMED SKIPPED for the same
         contract+month is auto-invalidated inside the writing
@@ -3325,15 +3330,19 @@ def register_rental_routes(app, connect, require_actor, audit):
                 if not lease_versions:
                     invalid("有効な賃貸条項バージョンが存在しないため請求を生成できません"
                             "（契約ミラー値へのフォールバックは禁止されています）")
-                # M-01-R1-R1-R1-R1: an INTERSECTING version is not enough --
-                # the same full-coverage guard as calculate_settlement is
-                # applied to the lease service period [first, last], where
-                # a version's effective_to is an INCLUSIVE last day here.
+                # M-01-R1-R1-R1-R1-R1: an INTERSECTING version is not
+                # enough -- the same full-coverage guard as
+                # calculate_settlement is applied to the lease service
+                # period [first, last]. A terms version is a HALF-OPEN
+                # interval [effective_from, effective_to): its exclusive
+                # end is effective_to ITSELF (the last covered day is
+                # effective_to - 1). Only the service period's end is
+                # inclusive, so its exclusive end is last + 1 day.
                 _cursor = first
                 for _version in lease_versions:
                     if _version["effective_from"] > _cursor:
                         break
-                    _vend = (_version["effective_to"] + timedelta(days=1)
+                    _vend = (_version["effective_to"]
                              if _version["effective_to"] is not None
                              else last + timedelta(days=1))
                     if _vend > _cursor:
@@ -3414,6 +3423,9 @@ def register_rental_routes(app, connect, require_actor, audit):
                 invalid("管理契約に使用可能な費目ルールがありません")
             row_id = insert(db, actor, "rent_charges", charge)
             audit(db, actor.user_id, "rental.charges.created", "rent_charges", row_id, f"{values['amount']} 円")
+            # M-16-R1-R1-R1-R1-R1: fact-side SKIPPED trigger (as in
+            # charges/generate): this charge is a fact for the contract.
+            g102_invalidate_skipped_month(db, actor, contract["id"], month)
             return charge_detail(db, row_id)
 
         return write(operation)
@@ -3662,6 +3674,13 @@ def register_rental_routes(app, connect, require_actor, audit):
                          {"management_contract_id": contract_id}), entry_type="RECEIPT", direction="IN",
                          amount=values["amount"], posting=posting, source_type="payment", source_id=row_id, group=code)
             audit(db, actor.user_id, "rental.payments.created", "payments", row_id, f"{values['amount']} 円")
+            # M-16-R1-R1-R1-R1-R1: fact-side SKIPPED trigger: an
+            # UNALLOCATED payment is disposition evidence for its
+            # contract, so the receipt itself revalidates that
+            # contract's month inside this transaction.
+            if contract_id is not None:
+                g102_invalidate_skipped_month(db, actor, contract_id,
+                                              posting.replace(day=1))
             return payment_detail(db, row_id)
 
         return idempotent_write(operation, "payments", parameters)
