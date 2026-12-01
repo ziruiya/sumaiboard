@@ -53,14 +53,31 @@ def sql(statement, db="sb_g102up"):
     return out.stdout.strip()
 
 
-def wait_health(seconds=150):
+def wait_health(seconds=150, want_ok=True):
+    """M-24-R1-R1-R1 hardening: a NEGATIVE expectation is only proven by
+    sustained non-service (3 consecutive non-200 probes spanning at
+    least 6 seconds) -- never by the first failed probe."""
     deadline = time.time() + seconds
+    down_since = None
+    down_probes = 0
     while time.time() < deadline:
         out = run(f"curl -s -o /dev/null -w '%{{http_code}}' "
                   f"http://127.0.0.1:{PORT}/api/health")
-        if out.stdout.strip() == "200":
-            return True
-        time.sleep(4)
+        ok = out.stdout.strip() == "200"
+        if want_ok:
+            if ok:
+                return True
+        else:
+            if ok:
+                down_since = None
+                down_probes = 0
+            else:
+                if down_since is None:
+                    down_since = time.time()
+                down_probes += 1
+                if down_probes >= 3 and time.time() - down_since >= 6:
+                    return True
+        time.sleep(2)
     return False
 
 
@@ -115,21 +132,66 @@ def facts():
 
 
 # --- M-39 environment hard gate (before ANY destructive operation) ------------
+# M-39-R1-R1-R1: EXACT whitelist, item by item -- project name, services,
+# containers, ports, DB environment variables, EVERY volume and bind
+# mount. Any unknown volume, bind mount or production path raises an
+# explicit exception BEFORE `down -v` is ever reached (no assert: this
+# must also fire under `python -O`).
+_EXPECTED_VOLUMES = {
+    "sumaiboard-g102up_g102up-attach", "sumaiboard-g102up_g102up-backup",
+    "sumaiboard-g102up_g102up-docs", "sumaiboard-g102up_g102up-mysql",
+}
+_EXPECTED_MOUNTS = {
+    "app": {("g102up-docs", "/app/private_storage/referral-documents"),
+            ("g102up-attach", "/app/attachments"),
+            ("g102up-backup", "/app/backups")},
+    "mysql": {("g102up-mysql", "/var/lib/mysql")},
+}
+_PROD_PATH_MARKERS = ("/opt/sumaiboard", "mallboard", "suzutrader",
+                      "/root/build/sb-g101", "sb_g102test", "g102test")
+
+
+def _gate_fail(message):
+    raise RuntimeError(f"environment gate REFUSED: {message}")
+
+
 for _yml in (BASE_YML, CAND_YML):
     _cfg = json.loads(run(
         f"docker compose -f {_yml} config --format json").stdout)
+    if _cfg.get("name") != "sumaiboard-g102up":
+        _gate_fail(f"project name {_cfg.get('name')!r} != 'sumaiboard-g102up'")
     _services = _cfg.get("services", {})
+    if set(_services) != {"app", "mysql"}:
+        _gate_fail(f"services {sorted(_services)} != ['app', 'mysql']")
     _containers = {svc.get("container_name") for svc in _services.values()}
+    if _containers != {"g102up-app", "g102up-mysql"}:
+        _gate_fail(f"containers {_containers}")
     _volumes = {v.get("name") for v in _cfg.get("volumes", {}).values()}
-    assert (_cfg.get("name") or "").endswith("g102up"), f"environment gate: project {_cfg.get('name')}"
-    assert _containers == {"g102up-app", "g102up-mysql"}, \
-        f"environment gate: containers {_containers}"
-    assert "sb_g102up" in json.dumps(_cfg), \
-        "environment gate: database sb_g102up not in parsed config"
-    assert any(v and "g102up" in v for v in _volumes), \
-        f"environment gate: volumes {_volumes}"
-print("environment gate OK: parsed identity = project g102up, containers "
-      "g102up-app/g102up-mysql, database sb_g102up, g102up volume")
+    if _volumes != _EXPECTED_VOLUMES:
+        _gate_fail(f"top-level volumes {_volumes} != {_EXPECTED_VOLUMES}")
+    for _svc_name, _svc in _services.items():
+        _env = _svc.get("environment") or {}
+        if _svc_name == "app":
+            if _env.get("DB_NAME") != "sb_g102up" or _env.get("DB_USER") != "sb_g102up":
+                _gate_fail(f"app DB env {_env}")
+        if _svc_name == "mysql":
+            if _env.get("MYSQL_DATABASE") != "sb_g102up" or _env.get("MYSQL_USER") != "sb_g102up":
+                _gate_fail(f"mysql DB env {_env}")
+        for _port in _svc.get("ports") or []:
+            if str(_port.get("published")) not in ("18298", "13307"):
+                _gate_fail(f"unexpected published port {_port}")
+        _mounts = set()
+        for _vol in _svc.get("volumes") or []:
+            if _vol.get("type") != "volume":
+                _gate_fail(f"bind mount is not whitelisted: {_vol}")
+            _mounts.add((_vol.get("source"), _vol.get("target")))
+            for _marker in _PROD_PATH_MARKERS:
+                if _marker in str(_vol.get("source")) or _marker in str(_vol.get("target")):
+                    _gate_fail(f"production/test path in mount: {_vol}")
+        if _mounts != _EXPECTED_MOUNTS[_svc_name]:
+            _gate_fail(f"{_svc_name} mounts {_mounts} != {_EXPECTED_MOUNTS[_svc_name]}")
+print("environment gate OK: exact whitelist matched for both compose "
+      "files (project/services/containers/ports/DB env/all volumes)")
 
 # --- phase 1: baseline seed ---------------------------------------------------
 compose(BASE_YML, "down", "-v")
@@ -156,7 +218,7 @@ sql("""INSERT INTO owner_settlements (tenant_id, settlement_code,
 compose(CAND_YML, "up", "-d", "--build")
 time.sleep(20)
 check("P2 candidate refuses duplicate effective settlements",
-      not wait_health(30))
+      wait_health(30, want_ok=False))
 logs = app_logs()
 check("P2 refusal message names the duplicate settlements",
       "duplicate effective" in logs, logs[-400:])
@@ -214,7 +276,7 @@ compose(CAND_YML, "up", "-d", "--force-recreate", "app")
 time.sleep(15)
 logs = app_logs()
 check("P3 v5 re-run refuses wrong-type residual column",
-      not wait_health(30) and "bank_account_holder" in logs, logs[-300:])
+      wait_health(30, want_ok=False) and "bank_account_holder" in logs, logs[-300:])
 compose(CAND_YML, "stop", "app")
 sql("ALTER TABLE fund_accounts MODIFY bank_account_holder VARCHAR(200)")
 compose(CAND_YML, "up", "-d", "--force-recreate", "app")
@@ -254,7 +316,7 @@ compose(CAND_YML, "up", "-d", "--force-recreate", "app")
 time.sleep(15)
 logs = app_logs()
 check("P6 v4 re-run refuses wrong-subject SELF-COMPANY party (M-21)",
-      not wait_health(30) and "SELF-COMPANY" in logs, logs[-300:])
+      wait_health(30, want_ok=False) and "SELF-COMPANY" in logs, logs[-300:])
 compose(CAND_YML, "stop", "app")
 sql("UPDATE parties SET party_type='company' WHERE party_code='SELF-COMPANY'")
 compose(CAND_YML, "up", "-d", "--force-recreate", "app")

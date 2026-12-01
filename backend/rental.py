@@ -1615,9 +1615,14 @@ def g102_assert_share_gate(db, contract_id, start, end):
     db.execute(
         "SELECT id FROM management_contracts WHERE tenant_id=? AND id=? FOR UPDATE",
         (TENANT_ID, contract_id)).fetchone()
+    # M-06-R1-R1-R1: the unit set itself is read with a LOCKING read --
+    # a plain SELECT could serve the pre-lock snapshot in REPEATABLE
+    # READ, so the judged set might differ from the locked set. The
+    # assignment rows are locked here; the per-unit row locks and the
+    # FOR UPDATE re-read below then judge exactly the locked set.
     unit_ids = db.execute(
         """SELECT DISTINCT unit_id FROM management_contract_units
-           WHERE tenant_id=? AND management_contract_id=?""",
+           WHERE tenant_id=? AND management_contract_id=? FOR UPDATE""",
         (TENANT_ID, contract_id),
     ).fetchall()
     for unit_id in sorted({row["unit_id"] for row in unit_ids}):
@@ -1659,6 +1664,14 @@ def ensure_rental_schema(db):
         if migrate:
             migrate(db)
         db.execute("INSERT INTO rental_schema_migrations VALUES (?, UTC_TIMESTAMP())", (version,))
+    # M-24-R1-R1-R1: the v5 schema verification is a STARTUP GATE, not a
+    # one-off migration step. It is idempotent by design ("reconciles on
+    # every run"), so run it on every startup: a CHECK demoted to NOT
+    # ENFORCED or a tampered generated-column expression after migration
+    # must refuse startup, not silently serve. (Previously the gate only
+    # ran inside the migrations table, so a post-migration tamper was
+    # never detected and the refusal test could pass spuriously.)
+    verify_and_extend_g102(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):
@@ -3191,6 +3204,27 @@ def register_rental_routes(app, connect, require_actor, audit):
             ))
             audit(db, actor.user_id, "rental.deposits.expected", "deposits", deposit_id, f"約定額 {amount} 円")
 
+    def g102_invalidate_skipped_month(db, actor, contract_id, period):
+        """M-16-R1-R1-R1 (rental-side wiring): a settlement / charge fact
+        written for (contract, month) makes that month's evidence
+        non-empty by construction, so a CONFIRMED SKIPPED for the same
+        contract+month is auto-invalidated inside the writing
+        transaction -- no operator revalidate call is needed."""
+        rows = db.execute(
+            """SELECT id FROM contract_month_dispositions WHERE tenant_id=?
+               AND management_contract_id=? AND period_month=?
+               AND status='CONFIRMED' AND result='SKIPPED'""",
+            (TENANT_ID, contract_id, period)).fetchall()
+        for row in rows:
+            db.execute(
+                """UPDATE contract_month_dispositions SET status='INVALIDATED',
+                   updated_by=?, updated_at=UTC_TIMESTAMP(6), version=version+1
+                   WHERE tenant_id=? AND id=?""",
+                (actor.user_id, TENANT_ID, row["id"]))
+            audit(db, actor.user_id, "g102.dispositions.revalidate",
+                  "contract_month_dispositions", row["id"],
+                  "INVALIDATED: facts appeared after confirmation")
+
     def charge_values(lease, contract, charge_type, month, amount, source, first=None, last=None, due=None):
         code = charge_type["charge_code"]
         rule = contract["charge_rule_snapshot"].get(code)
@@ -3255,6 +3289,7 @@ def register_rental_routes(app, connect, require_actor, audit):
                 ).fetchall()
             }
             generated = []
+            generated_contracts = set()
             reasons = dict.fromkeys(
                 ("ALREADY_EXISTS", "NO_MANAGEMENT_CONTRACT", "NO_CHARGE_RULE",
                  "MANAGEMENT_CHANGED_MIDMONTH", "PARTIAL_MANAGEMENT_COVERAGE"), 0,
@@ -3267,6 +3302,33 @@ def register_rental_routes(app, connect, require_actor, audit):
                 first, last = lease_service_period(lease, month, last_day)
                 if first > last:
                     continue
+                # M-01-R1-R1-R1: lease billing consumes the terms version
+                # in effect on the ACTUAL service dates. No valid
+                # version -> hard rejection of the whole run (zero
+                # writes); a mid-period version switch is explicitly
+                # blocked rather than silently billed on the mirror.
+                lease_versions = db.execute(
+                    """SELECT * FROM lease_terms_versions WHERE tenant_id=?
+                       AND contract_id=? AND version_status<>'SUPERSEDED'
+                       AND effective_from<=? AND (effective_to IS NULL OR effective_to>?)
+                       ORDER BY effective_from, terms_version""",
+                    (TENANT_ID, lease["id"], last, first)).fetchall()
+                if not lease_versions:
+                    invalid("有効な賃貸条項バージョンが存在しないため請求を生成できません"
+                            "（契約ミラー値へのフォールバックは禁止されています）")
+                if len(lease_versions) > 1:
+                    invalid("請求期間中に賃貸条項バージョンが切り替わるため、単一バージョン"
+                            "計算では請求を生成できません（明示的ブロック：区間別計算は G1-03）")
+                lease_snapshot = lease_versions[0]["terms_snapshot"]
+                lease_snapshot = (json.loads(lease_snapshot)
+                                  if isinstance(lease_snapshot, (str, bytes))
+                                  else lease_snapshot)
+                if isinstance(lease_snapshot, dict):
+                    lease = dict(lease)
+                    for _key in ("rent_amount", "common_fee_amount",
+                                 "payment_due_day", "proration_rule"):
+                        if lease_snapshot.get(_key) is not None:
+                            lease[_key] = lease_snapshot[_key]
                 pending = [row for row in types if (lease["id"], row["id"]) not in duplicates]
                 reasons["ALREADY_EXISTS"] += len(types) - len(pending)
                 if not pending:
@@ -3288,6 +3350,9 @@ def register_rental_routes(app, connect, require_actor, audit):
                         reasons["NO_CHARGE_RULE"] += 1
                     else:
                         generated.append(insert(db, actor, "rent_charges", values))
+                        generated_contracts.add(values["management_contract_id"])
+            for _cid in sorted(generated_contracts):
+                g102_invalidate_skipped_month(db, actor, _cid, month)
             result = {"service_month": month, "generated_count": len(generated),
                       "skipped_count": sum(reasons.values()), "skip_reasons": reasons,
                       "leases_without_management_contract": excluded_leases}
@@ -4266,12 +4331,34 @@ def register_rental_routes(app, connect, require_actor, audit):
 
     def calculate_settlement(db, contract, month):
         contract_id = contract["id"]
-        terms_row = db.execute(
+        # M-01-R1-R1-R1: terms are resolved by ACTUAL business date over
+        # the whole settlement month. There is NO fallback to the
+        # contract mirror when no valid version exists -- that is a hard
+        # rejection. A month spanned by more than one version is
+        # explicitly blocked (this F01-line calculation is single
+        # version; segmented management-fee calculation is not silently
+        # approximated with one version).
+        next_month = _month_shift(month, 1)
+        covering = db.execute(
             """SELECT * FROM contract_terms_versions WHERE tenant_id=?
                 AND contract_id=? AND version_status<>'SUPERSEDED'
-                AND effective_from<=? AND (effective_to IS NULL OR effective_to>?)
-                ORDER BY effective_from DESC, terms_version DESC LIMIT 1""",
-            (TENANT_ID, contract_id, month, month)).fetchone()
+                AND effective_from<? AND (effective_to IS NULL OR effective_to>?)
+                ORDER BY effective_from, terms_version""",
+            (TENANT_ID, contract_id, next_month, month)).fetchall()
+        cursor = month
+        for version in covering:
+            if version["effective_from"] > cursor:
+                break
+            end = version["effective_to"] or next_month
+            if end > cursor:
+                cursor = end
+        if cursor < next_month:
+            invalid("有効な条項バージョンが存在しないため精算を生成できません"
+                    "（契約ミラー値へのフォールバックは禁止されています）")
+        if len(covering) > 1:
+            invalid("精算月中に条項バージョンが切り替わるため、単一バージョン"
+                    "計算では精算できません（明示的ブロック：区間別計算は G1-03）")
+        terms_row = covering[0]
         if terms_row is not None:
             snap = terms_row["terms_snapshot"]
             snap = json.loads(snap) if isinstance(snap, (str, bytes)) else snap
@@ -4474,6 +4561,8 @@ def register_rental_routes(app, connect, require_actor, audit):
             for line in lines:
                 insert_settlement_line(db, actor, row_id, line)
             audit(db, actor.user_id, "rental.settlements.generate", "owner_settlements", row_id, month.isoformat())
+            # M-16: the new settlement is itself disposition evidence.
+            g102_invalidate_skipped_month(db, actor, contract_id, month)
             return settlement_detail(db, get(db, "owner_settlements", row_id))
 
         return write(operation)

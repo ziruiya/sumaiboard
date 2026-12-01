@@ -175,15 +175,16 @@
   settlement_lines の ADJUSTMENT 事実（ADVANCE_REFUND_OBLIGATION）と
   ADVANCE_REFUND_OBLIGATION_CORRECTION の OUT 分録（義務の減額事実）を
   読む。義務金額の直接 UPDATE を証跡にすることは禁止。
-- 参照関係マトリクス（M-23-R1-R1）: 参照は3類に分けて管理する。
-  (1) DB 外部キー: RELATIONSHIPS から生成される複合 FK（tenant_id, 列）
-  →（tenant_id, id）。新規35表の参照列は原則この類。
-  (2) アプリケーション守衛: 削除・解除の可否を実在事実から導出する参照
-  （file_links の対象、destination の payee ペア、amendment の対象行等、
-  FK では表現できない状態依存の参照）。
-  (3) 暫定書込不可: lease_parties の書込経路（G1-05）等、テーブルは
-  あるが本パッケージでは書込経路を持たない参照。証跡 04 に全表の
-  分類表を置く。
+- 参照関係マトリクス（M-23-R1-R1-R1、返工 R5 で機械生成化）: 全参照列の
+  逐表・逐列マトリクスは `docs/g1-02-reference-matrix.md` に置く。
+  `scripts/generate_reference_matrix.py` が information_schema の
+  KEY_COLUMN_USAGE から DB 外部キー列を全量列挙し（生成時の実測:
+  DB_FK 320 行 = information_schema 参照列数 320 と一致）、
+  RELATIONSHIPS 登録との突合せで欠落を検出する。多態参照
+  （source_id / target_entity_id / entity_id）は APP_GUARD として
+  守衛コードを根拠に列挙し、本パッケージで書込を禁止した参照は
+  WRITE_PROHIBITED として列挙する（合計 330 行）。再生成可能であり、
+  行数不一致は生成スクリプトが異常終了して検出する。
 - CHECK の実効性と生成列の全量照合（M-24-R1-R1）: 起動時検証は
   CHECK_CONSTRAINTS の ENFORCED='YES' まで確認し、NOT ENFORCED は
   起動拒否する。新規表の生成列は G102_GENERATED_COLUMN_SPECS で
@@ -192,3 +193,85 @@
   のみで表現し、management_fee_deductions の状態に REVERSED は存在
   しない（DB CHECK で排除）。accrual の REVERSAL は負額必須、
   credit movement は種別ごとの符号を DB CHECK で強制する。
+
+## 7. 返工 R5 の機構選択（GPT 第4ラウンド残余 13 件への対応、方案2）
+
+- 資金性質変換の入口閉鎖（M-10-R1-R1-R1）: manual_transfer は
+  source/target の account_type が異なる振替（cross_type）を、
+  fact_resolution・登記監査書込・台帳書込のいずれよりも前に 422 で
+  明示拒否する（文言「資金性質変換は本バッチでは無効です
+  （G1-03 で再設計）」）。hq_finance の登記步・executive の確認步は
+  双方とも到達不能。既存の変換事実は読み取り専用で保持し改変しない。
+  fact_resolution / conversion_usage / check_cumulative のコードは
+  G1-03 承接のため残置するが、本 API からは到達不能（不可達の登記）。
+  同性質振替は継続利用可能であり、冪等リプレイの指紋に OUT 行の
+  reason と提出 reason の逐字一致を追加した。同性質振替の残高判定は
+  帰属行を FOR UPDATE で読むロック読みとし、並行する2件の振替が
+  同一帰属残高を二重に消費しないことを保証する。
+- 移行更正（CORRECTION）の計上入口閉鎖（M-14-R1-R1-R1）:
+  migration の post 遷移は、PENDING 明細に item_role='CORRECTION' が
+  含まれる場合、何も書く前に 422 で明示拒否する（期初更正の計上は
+  G1-03 へ繰延）。明細は未計上のまま残り、部分書込は生じない。
+  既存の POSTED 更正は変更しない。verified_posted_amount の
+  CORRECTION 検証コードは残置するが、計上入口からは到達不能であり
+  （不可達の登記）、照合（reconcile）時の既存 POSTED 行の再検証にのみ
+  残る。ROOT 明細の計上は影響を受けない。
+- 有効純額の是正（M-18-R1-R1-R1）:
+  (1) 単件支払の実効額 payment_effective は、その支払を指す冲销行
+  （reversal_of_id = 当該支払 id）の金額を差し引いて算出し、W_t の
+  転入 room 等の単件消費はこの実効額を用いる。チェーン合計は従来
+  通り冲销行自身を一度だけ負額として数える（二重控除なし）。
+  (2) obligation_settled_fact の ADJUSTMENT は、所属 settlement が
+  FINALIZED の場合にのみ算入する（as_of / 非 as_of 両分岐）。
+  (3) net_split の比例推算を廃止した。冲销行が当該 key の分割金額を
+  持たない場合、その量は帰属不能であり、expense_quantities は
+  Split_anomaly を立て quantities_status='NOT_CONSUMABLE_ANOMALY' を
+  返す。disposition 証跡は anomaly な liability の数値を消費せず
+  expense_quantities_anomaly として明示する。再計算エンドポイントの
+  応答にも同状態が現れる。
+  (4) 資金分録型の義務減額を廃止した。obligation_reduction_fact は
+  fund_ledger_entries（ADVANCE_REFUND_OBLIGATION_CORRECTION）を
+  減額事実の来源としない（常時 0）。仕様 7.4 の合法な清償事実は
+  settlement ADJUSTMENT 行と実際の返還資金分録であり
+  （obligation_settled_fact が担う）、義務そのものの L_target への
+  減額には現スキーマに非資金の事実担体が無いため、L_target 自動
+  調整の消費は G1-03 へ繰延する（繰延の登記）。再計算結果では
+  L_reduction_status='DEFERRED_G1_03' と明示し、資金分録による
+  減額を静默に読み替えることはしない。
+- SKIPPED の自動失効（M-16-R1-R1-R1）: revalidate_confirmed_skipped の
+  守衛を本パッケージ既存の事実書込入口へ接続した。移行 post・手動
+  振替（domain 側）は revalidate_all_confirmed_skipped を同一
+  トランザクション内で呼び、精算生成・請求生成（rental 側）は
+  対象の契約×月について g102_invalidate_skipped_month を呼ぶ。
+  事実が増えた CONFIRMED SKIPPED は人手の revalidate 呼び出しなしに
+  INVALIDATED となり、有効資格として消費されない。公開 revalidate
+  エンドポイントは資格ロール（hq_finance / manager / executive）に
+  限定し、監査は実行者の実 ID で記録する。
+- 条項消費のハード拒否（M-01-R1-R1-R1）: calculate_settlement は
+  精算月の全日を覆う有効バージョンが無い場合に契約ミラーへ
+  フォールバックせず 422 で拒否する。月に複数のバージョンが跨る
+  場合は単一バージョン計算で静默に計算せず、理由を明示して
+  ブロックする（区間別管理費計算は G1-03）。賃貸請求生成
+  （charges/generate）も実サービス日で lease 条項バージョンを解決し、
+  同じく欠落は全体拒否・跨ぎは明示ブロックとする。
+- 送金先の効力日検証（M-03-R1-R1-R1）: validate_change_fields は
+  登記時・確定時の双方で、amendment の effective_date 時点で送金先
+  バージョンが既に効力を持つこと（effective_from <= effective_date）
+  を検証する。変更の基準スナップショットは登記時も effective_date
+  時点で有効な条項バージョンから取る。
+- ロック読みの統一（M-06 / M-32-R1-R1-R1）: share ゲートは unit 集合
+  自体を FOR UPDATE で読み、判定集合 = ロック集合とする。
+  replace_shares の持分行・確定精算/締め月判定もロック読みに統一。
+  link_target_is_confirmed は lock=True 時、ロックした settlement /
+  disposition 行自身の状態から判定し、後続の通常 COUNT を使わない。
+  unlink のロック順序は「対象行 → リンク行」に統一した（計上側の
+  「バッチ行 → 明細行」と同順）。移行バッチについては VALIDATED が
+  封印点であり、検証はその時点で紐づく証跡集合に対して行われた
+  以上、証跡リンクは VALIDATED 以降凍結する（解除は DRAFT の間のみ）。
+  これにより post と unlink の競合結果は一意に定まる（計上が勝ち、
+  解除は 422）。
+- G1-03 へ繰延する機構の一覧（本節の総括）: ①資金性質変換の正規
+  エンジン（M-10）、②期初更正の計上（M-14）、③L_target 自動調整の
+  消費（M-18 (4)）、④区間別（跨バージョン）管理費・賃料計算
+  （M-01）。いずれも本パッケージでは入口を閉鎖するか明示状態で
+  返し、静默な近似計算は行わない。

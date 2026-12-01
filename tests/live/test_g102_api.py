@@ -309,8 +309,8 @@ status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", 
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
     "business_ref": f"SETTLEMENT:{fact_id}", "idempotency_key": "tf-11d"})
-check("T11d-reg cross-type registered by hq_finance, no entries yet (M-10-R1-R1)",
-      status == 201 and body.get("status") == "PENDING_CONFIRMATION",
+check("T11d-reg cross-type registration refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in str(body),
       str(body)[:200])
 n_pending = sql("SELECT COUNT(*) FROM fund_ledger_entries WHERE "
                 "source_type='business_fact:SETTLEMENT' "
@@ -321,25 +321,19 @@ status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
     "business_ref": f"SETTLEMENT:{fact_id}", "idempotency_key": "tf-11d"})
-check("T11d cross-type confirmed by executive 201", status == 201
-      and len(body["entry_ids"]) == 2, str(body)[:200])
-group_id = body.get("transaction_group_id") if status == 201 else ""
-if status == 201:
-    rows = sql(f"""SELECT COUNT(*),
-                   GROUP_CONCAT(DISTINCT direction ORDER BY direction), SUM(amount),
-                   GROUP_CONCAT(DISTINCT source_type)
-                   FROM fund_ledger_entries WHERE id IN
-                   ({body['entry_ids'][0]},{body['entry_ids'][1]})""")
-    check("T11e paired entries carry business fact",
-          rows == "2\tIN,OUT\t10000\tbusiness_fact:SETTLEMENT", rows)
+check("T11d cross-type confirmation also refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in str(body),
+      str(body)[:200])
+n_conv = sql("SELECT COUNT(*) FROM fund_ledger_entries WHERE source_type LIKE 'business_fact:%'")
+check("T11e no conversion pair was written by either role",
+      n_conv == "0", n_conv)
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 5000,
     "posting_date": "2026-11-30", "reason": "テスト振替",
     "business_ref": f"SETTLEMENT:{fact_id}", "idempotency_key": "tf-11d"})
-count = sql(f"SELECT COUNT(*) FROM fund_ledger_entries WHERE transaction_group_id='{group_id}'")
-check("T11f idempotent replay creates no second pair", status == 201
-      and body.get("idempotent_replay") is True and count == "2",
-      f"{status} count={count}")
+count = sql("SELECT COUNT(*) FROM fund_ledger_entries WHERE source_type LIKE 'business_fact:%'")
+check("T11f cross-type replay also refused; still no pair (M-10-R1-R1-R1)",
+      status == 422 and count == "0", f"{status} count={count}")
 for code in ("SA-1", "SA-2"):
     exec1.call("POST", "/api/rental/g102/fund-accounts", {
         "account_code": code, "account_name": code,

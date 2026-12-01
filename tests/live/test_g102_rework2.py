@@ -287,23 +287,27 @@ status, body = transfer2({
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 3000,
     "posting_date": "2026-11-30", "reason": "r2",
     "business_ref": f"SETTLEMENT:{r2_fact}", "idempotency_key": "r2-tf-1"})
-check("R2B04 fact-bound transfer within fact amount 201 (M-10)",
-      status == 201, f"{status} {body}")
+check("R2B04 cross-type transfer refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 2000,
     "posting_date": "2026-11-30", "reason": "r2",
     "business_ref": f"SETTLEMENT:{r2_fact}", "idempotency_key": "r2-tf-1"})
-check("R2B05 same key different amount is 409 conflict (M-10)",
-      status == 409, f"{status} {body}")
+check("R2B05 same key different amount also refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 1,
     "posting_date": "2026-11-30", "reason": "r2",
     "business_ref": f"SETTLEMENT:{r2_fact}", "idempotency_key": "r2-tf-2"})
-check("R2B06 cumulative conversion beyond fact amount 422 (M-10)",
-      status == 422 and "有効金額" in detail(body), f"{status} {body}")
+check("R2B06 cumulative conversion attempt refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 n_entries = sql("SELECT COUNT(*) FROM fund_ledger_entries WHERE source_type='business_fact:SETTLEMENT' "
                 f"AND source_id={r2_fact}")
-check("R2B07 exactly one converted pair exists (M-10)", n_entries == "2", n_entries)
+check("R2B07 no converted pair exists (entry closed, M-10-R1-R1-R1)",
+      n_entries == "0", n_entries)
 
 # M-10: zero-amount FINALIZED fact authorizes nothing.
 sql("""INSERT INTO owner_settlements (tenant_id, settlement_code,
@@ -527,8 +531,8 @@ if status == 201:
                  {"action": "validate"})
     status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
                               {"action": "post"})
-    check("R2C13 correction WITHOUT domain reversal fact does NOT post (M-14-R1-R1)",
-          status == 422, f"{status} {body}")
+    check("R2C13 correction does NOT post in this batch (M-14-R1-R1-R1 closure)",
+          status == 422 and "G1-03" in detail(body), f"{status} {body}")
     # Now create the real domain correction fact and land the correction
     # item on it.
     sql(f"""INSERT INTO management_fee_accruals (tenant_id, management_contract_id,
@@ -551,16 +555,19 @@ if status == 201:
              WHERE id={cit['id']}""")
     status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
                               {"action": "post"})
-    check("R2C13b correction posts ONLY with the domain reversal fact (M-14-R1-R1)",
-          status == 200 and body.get("status") == "POSTED", f"{status} {body}")
+    check("R2C13b correction STILL does not post even with the domain reversal fact (M-14-R1-R1-R1 closure)",
+          status == 422 and "G1-03" in detail(body), f"{status} {body}")
+    cit_state = sql(f"SELECT result FROM migration_batch_items WHERE id={cit['id']}")
+    check("R2C13c correction item stays PENDING, no partial posting",
+          cit_state == "PENDING", cit_state)
     status, body = exec2.call("POST", f"/api/rental/g102/migration-batches/{abatch_id}/transition",
                               {"action": "reverse", "reversal_approval_ref": "AP-R2",
                                "correction_facts": {str(ait["id"]): cit["id"]}})
-    check("R2C14 reverse with real correction fact 200 REVERSED (M-14)",
-          status == 200 and body.get("status") == "REVERSED", f"{status} {body}")
+    check("R2C14 reverse cannot proceed while the correction is unposted (M-14-R1-R1-R1)",
+          status == 422, f"{status} {body}")
     state = sql(f"SELECT result FROM migration_batch_items WHERE id={ait['id']}")
-    check("R2C15 original item REVERSED with correction link",
-          state == "REVERSED", state)
+    check("R2C15 original item stays POSTED (its correction is deferred to G1-03)",
+          state == "POSTED", state)
 
 # ===========================================================================
 # R2-F: files / links (M-27, M-31, M-32, M-33)
@@ -850,13 +857,13 @@ q = recalc_liability(L)
 check("R2D09 22.2d start: P=9000 R=12000 L=3000 D=0 (M-18)",
       q["P_principal"] == 9000 and q["R_recovered_advance"] == 12000
       and q["L_advance_open"] == 3000 and q["D_advance"] == 0, str(q))
-# Supplementary payment 2000; the registration side applies the
-# L_target rule (spec 7.4 (1)): the obligation is first reduced to
-# L_target = max(0, R - P - T) = 1000, the remainder forms D via P.
+# Supplementary payment 2000. Round-5 (M-18-R1-R1-R1, option 2): a fund
+# entry is NOT a legal obligation-reduction fact -- the L_target
+# adjustment consumption is deferred to G1-03, so the OUT entry below
+# (the old R2D10 fixture) must change NOTHING: L stays 3000, the
+# supplementary payment forms D via P, and the recalc marks the
+# reduction component DEFERRED_G1_03 instead of consuming the entry.
 pay2 = add_payment(L, I, 2000, "r2-d4-pay2")
-# The reduction is a LEGAL correction fact (M-18-R1-R1): a posted fund
-# entry ADVANCE_REFUND_OBLIGATION_CORRECTION / OUT 2000 against the
-# obligation -- never a direct UPDATE of the obligation amount.
 d4_obl = int(sql("SELECT id FROM advance_refund_obligations WHERE idempotency_key='r2-d4-obl'"))
 sql(f"""INSERT INTO fund_ledger_entries (tenant_id, entry_code,
         transaction_group_id, fund_account_id, fund_category, entry_type,
@@ -867,9 +874,10 @@ sql(f"""INSERT INTO fund_ledger_entries (tenant_id, entry_code,
                 '2026-11-22', '2026-11-01', 'ADVANCE_REFUND_OBLIGATION_CORRECTION',
                 {d4_obl}, 4, 4)""")
 q = recalc_liability(L)
-check("R2D10 22.2d after supplementary payment: L=1000 D=0 (M-18)",
-      q["L_advance_open"] == 1000 and q["D_advance"] == 0
-      and q["P_principal"] == 11000, str(q))
+check("R2D10 22.2d after supplementary payment: fund-entry reduction NOT consumed, L=3000 D=2000, DEFERRED (M-18-R1-R1-R1)",
+      q["L_advance_open"] == 3000 and q["D_advance"] == 2000
+      and q["P_principal"] == 11000
+      and q["L_reduction_status"] == "DEFERRED_G1_03", str(q))
 
 # --- section 21.2c (iv): PAYMENT_WITHDRAWAL lifecycle -----------------------
 L = make_liability("d5", 12000)

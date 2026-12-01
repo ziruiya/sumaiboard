@@ -49,6 +49,24 @@ def sql_fail(statement):
     return out.returncode != 0
 
 
+def sql_error(statement):
+    """M-34-R1-R1-R1: the MySQL error TEXT, so a rejection can be bound to
+    the named CHECK constraint that must have caused it."""
+    out = subprocess.run(
+        ["docker", "exec", "g102test-mysql", "mysql", "-usb_g102",
+         "-pg102test-password", "sb_g102", "-N", "-e", statement],
+        capture_output=True, text=True)
+    return out.returncode, out.stderr
+
+
+def sql_ok(statement):
+    out = subprocess.run(
+        ["docker", "exec", "g102test-mysql", "mysql", "-usb_g102",
+         "-pg102test-password", "sb_g102", "-N", "-e", statement],
+        capture_output=True, text=True)
+    return out.returncode == 0
+
+
 def guard_environment():
     import os
     deployment_id = os.environ.get("DEPLOYMENT_ID", "")
@@ -171,15 +189,27 @@ check("R3-24c generated-column spec table + ENFORCED gate exist in code (M-24)",
 # ===========================================================================
 # M-34: dual-reversal-mode guards are DB-enforced
 # ===========================================================================
-check("R3-34a deductions REVERSED status rejected by DB CHECK (M-34-R1-R1)",
-      sql_fail("""INSERT INTO management_fee_deductions (tenant_id,
+_rc, _err = sql_error("""INSERT INTO management_fee_deductions (tenant_id,
                     root_accrual_id, settlement_id, settlement_line_id,
                     amount, idempotency_key, effective_status)
                   SELECT tenant_id, root_accrual_id, settlement_id,
                     settlement_line_id, amount, 'r3-rev-status', 'REVERSED'
+                  FROM management_fee_deductions LIMIT 1""")
+check("R3-34a deductions REVERSED status rejected BY ck_g102_mfd_status (M-34-R1-R1-R1)",
+      _rc != 0 and "ck_g102_mfd_status" in _err, _err[:200])
+check("R3-34a2 legal EFFECTIVE deduction insert succeeds (control)",
+      sql_ok("""INSERT INTO management_fee_deductions (tenant_id,
+                    root_accrual_id, settlement_id, settlement_line_id,
+                    amount, idempotency_key, effective_status)
+                  SELECT tenant_id,
+                    (SELECT a.id FROM management_fee_accruals a
+                      WHERE a.accrual_kind='ORIGINAL'
+                        AND a.id <> root_accrual_id ORDER BY a.id LIMIT 1),
+                    settlement_id, settlement_line_id, amount,
+                    'r3-legal-ded', 'EFFECTIVE'
                   FROM management_fee_deductions LIMIT 1"""))
-check("R3-34b accrual REVERSAL with positive amount rejected (M-34-R1-R1)",
-      sql_fail("""INSERT INTO management_fee_accruals (tenant_id,
+sql("DELETE FROM management_fee_deductions WHERE idempotency_key='r3-legal-ded'")
+_rc, _err = sql_error("""INSERT INTO management_fee_accruals (tenant_id,
                     management_contract_id, fee_plan_id, fee_plan_version,
                     contract_terms_version, accrual_kind, period_month,
                     posted_month, basis_type, basis_amount, basis_detail,
@@ -195,14 +225,49 @@ check("R3-34b accrual REVERSAL with positive amount rejected (M-34-R1-R1)",
                     rounding_snapshot, included_charge_types_snapshot, 100,
                     tax_amount, 'r3-rev-pos', 4, 4
                   FROM management_fee_accruals WHERE accrual_kind='ORIGINAL'
+                  LIMIT 1""")
+check("R3-34b accrual REVERSAL with positive amount rejected BY ck_g102_mfa_reversal_sign (M-34-R1-R1-R1)",
+      _rc != 0 and "ck_g102_mfa_reversal_sign" in _err, _err[:200])
+check("R3-34b2 legal REVERSAL with negative amount succeeds (control)",
+      sql_ok("""INSERT INTO management_fee_accruals (tenant_id,
+                    management_contract_id, fee_plan_id, fee_plan_version,
+                    contract_terms_version, accrual_kind, original_accrual_id,
+                    period_month, posted_month, basis_type, basis_amount,
+                    basis_detail, rate_snapshot, tax_rate_snapshot,
+                    tax_inclusive_snapshot, minimum_fee_snapshot,
+                    rounding_snapshot, included_charge_types_snapshot,
+                    accrued_amount, tax_amount, idempotency_key,
+                    created_by, updated_by)
+                  SELECT tenant_id, management_contract_id, fee_plan_id,
+                    fee_plan_version, contract_terms_version, 'REVERSAL', id,
+                    period_month, posted_month, basis_type, basis_amount,
+                    basis_detail, rate_snapshot, tax_rate_snapshot,
+                    tax_inclusive_snapshot, minimum_fee_snapshot,
+                    rounding_snapshot, included_charge_types_snapshot, -100,
+                    tax_amount, 'r3-legal-rev', 4, 4
+                  FROM management_fee_accruals WHERE accrual_kind='ORIGINAL'
                   LIMIT 1"""))
-check("R3-34c credit movement OFFSET with negative amount rejected (M-34)",
-      sql_fail("""INSERT INTO management_fee_credit_movements (tenant_id,
-                    credit_id, movement_type, amount, source_kind,
-                    accounting_month, idempotency_key, created_by, updated_by)
+sql("DELETE FROM management_fee_accruals WHERE idempotency_key='r3-legal-rev'")
+_rc, _err = sql_error("""INSERT INTO management_fee_credit_movements (tenant_id,
+                    credit_id, movement_type, amount, source_kind, source_id,
+                    accounting_month, idempotency_key, approval_ref,
+                    created_actor_type, created_by, updated_by)
                   SELECT tenant_id, credit_id, 'OFFSET', -5, source_kind,
-                    accounting_month, 'r3-cm-neg', 4, 4
+                    source_id, accounting_month, 'r3-cm-neg', approval_ref,
+                    created_actor_type, 4, 4
+                  FROM management_fee_credit_movements LIMIT 1""")
+check("R3-34c credit movement OFFSET with negative amount rejected BY ck_g102_mfcm_sign (M-34-R1-R1-R1)",
+      _rc != 0 and "ck_g102_mfcm_sign" in _err, _err[:200])
+check("R3-34c2 legal OFFSET with positive amount succeeds (control)",
+      sql_ok("""INSERT INTO management_fee_credit_movements (tenant_id,
+                    credit_id, movement_type, amount, source_kind, source_id,
+                    accounting_month, idempotency_key, approval_ref,
+                    created_actor_type, created_by, updated_by)
+                  SELECT tenant_id, credit_id, 'OFFSET', 5, source_kind,
+                    source_id, accounting_month, 'r3-cm-pos', approval_ref,
+                    created_actor_type, 4, 4
                   FROM management_fee_credit_movements LIMIT 1"""))
+sql("DELETE FROM management_fee_credit_movements WHERE idempotency_key='r3-cm-pos'")
 
 # ===========================================================================
 # M-23: reference integrity -- DB foreign keys really exist for the core
@@ -550,8 +615,9 @@ status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", 
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 100,
     "posting_date": "2027-03-15", "reason": "r3-m10-accrual",
     "business_ref": "ACCRUAL:1", "idempotency_key": "r3-m10-acc"})
-check("R3-10a ACCRUAL fact refused as conversion source (M-10-R1-R1)",
-      status == 422 and "ACCRUAL" in detail(body), f"{status} {body}")
+check("R3-10a cross-type attempt refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 
 sql("""INSERT INTO owner_settlements (tenant_id, settlement_code,
        management_contract_id, settlement_month, cutoff_date,
@@ -598,26 +664,36 @@ status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 100,
     "posting_date": "2027-03-15", "reason": "r3-m10-noreg",
     "business_ref": f"SETTLEMENT:{fact1}", "idempotency_key": "r3-m10-noreg"})
-check("R3-10b executive confirmation without prior registration 403 (M-10-R1-R1)",
-      status == 403, f"{status} {body}")
+check("R3-10b executive cross-type attempt also refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 status, body = transfer2({
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 3000,
     "posting_date": "2027-03-15", "reason": "r3-m10",
     "business_ref": f"SETTLEMENT:{fact1}", "idempotency_key": "r3-m10-s1"})
-check("R3-10c SETTLEMENT conversion 3000 of 4000 under dual control 201",
-      status == 201 and len(body.get("entry_ids", [])) == 2, f"{status} {body}")
+check("R3-10c SETTLEMENT conversion refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
+_n_conv = sql(f"""SELECT COUNT(*) FROM fund_ledger_entries
+                 WHERE source_type LIKE 'business_fact:%'""")
+_n_reg = sql("""SELECT COUNT(*) FROM audit_events
+                WHERE action='g102.fund_accounts.transfer_register'""")
+check("R3-10c2 refusal wrote no ledger pair and no registration audit",
+      _n_conv == "0" and _n_reg == "0", f"entries={_n_conv} audits={_n_reg}")
 status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", {
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 1500,
     "posting_date": "2027-03-15", "reason": "r3-m10-over",
     "business_ref": f"DEDUCTION:{ded10}", "idempotency_key": "r3-m10-d1"})
-check("R3-10d same fee via DEDUCTION beyond the unified remainder 422 (M-10-R1-R1)",
-      status == 422, f"{status} {body}")
+check("R3-10d DEDUCTION conversion refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 status, body = transfer2({
     "from_account_id": escrow_id, "to_account_id": company_id, "amount": 1000,
     "posting_date": "2027-03-15", "reason": "r3-m10-rest",
     "business_ref": f"DEDUCTION:{ded10}", "idempotency_key": "r3-m10-d2"})
-check("R3-10e DEDUCTION conversion of the exact remainder 201",
-      status == 201, f"{status} {body}")
+check("R3-10e DEDUCTION conversion of the exact remainder also refused (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 # Payload binding: register 700 under a key, confirm attempt with 701.
 sql("""INSERT INTO owner_settlements (tenant_id, settlement_code,
        management_contract_id, settlement_month, cutoff_date,
@@ -641,48 +717,70 @@ bind_payload = {
     "business_ref": f"SETTLEMENT:{fact2}", "idempotency_key": "r3-bind-1"}
 status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers",
                             bind_payload)
-check("R3-10f registration accepted", status == 201
-      and body.get("status") == "PENDING_CONFIRMATION", f"{status} {body}")
+check("R3-10f registration refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers",
                           dict(bind_payload, amount=701))
-check("R3-10g confirmation with a DIFFERENT amount under the same key 409 (M-10-R1-R1)",
-      status == 409, f"{status} {body}")
+check("R3-10g different amount under the same key refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers",
                           dict(bind_payload, fund_category="OWNER_FUNDS"))
-check("R3-10h confirmation with a different fund_category 409 (M-10-R1-R1)",
-      status == 409, f"{status} {body}")
+check("R3-10h different fund_category refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
 status, body = exec1.call("POST", "/api/rental/g102/fund-accounts/transfers",
                           bind_payload)
-check("R3-10i identical confirmation succeeds after the conflicts",
-      status == 201, f"{status} {body}")
-# Concurrency: two conversions of 1500 race on fact2's remaining 1300.
+check("R3-10i identical payload also refused at the closed entry (M-10-R1-R1-R1)",
+      status == 422 and "資金性質変換は本バッチでは無効" in detail(body),
+      f"{status} {body}")
+# Concurrency (round-5 replacement for the old R3-10j, per M-10
+# disposition): the conversion race is closed with the entry, so the
+# REAL race is now on SAME-TYPE transfers: one attribution balance of
+# 1300, two concurrent transfers of 800 -- at most one may succeed and
+# the balance may never go negative.
+for _code in ("R5-RACE-A", "R5-RACE-B"):
+    exec1.call("POST", "/api/rental/g102/fund-accounts", {
+        "account_code": _code, "account_name": _code,
+        "account_type": "OWNER_FUNDS", "is_simulated": True,
+        "capabilities": ["CAN_INTERNAL", "CAN_COLLECT"]})
+race_a = int(sql("SELECT id FROM fund_accounts WHERE account_code='R5-RACE-A'"))
+race_b = int(sql("SELECT id FROM fund_accounts WHERE account_code='R5-RACE-B'"))
+sql(f"""INSERT INTO fund_ledger_entries (tenant_id, entry_code,
+          transaction_group_id, fund_account_id, management_contract_id,
+          fund_category, entry_type, direction, amount, posting_date,
+          accounting_month, source_type, source_id, created_by, updated_by)
+        VALUES (1, 'R5-SEED-RACE', 'R5-RACE', {race_a}, 2, 'UNALLOCATED',
+                'OPENING', 'IN', 1300, '2027-03-01', '2027-03-01',
+                'fixture', 1, 4, 4)""")
 results = {}
 cbarrier = threading.Barrier(2)
 
 
 def race_convert(idx):
     fin = demo(3)
-    exe = guest()
     cbarrier.wait()
     payload = {
-        "from_account_id": escrow_id, "to_account_id": company_id,
-        "amount": 1500, "posting_date": "2027-03-15", "reason": f"r3-cc-{idx}",
-        "business_ref": f"SETTLEMENT:{fact2}", "idempotency_key": f"r3-cc-{idx}"}
+        "from_account_id": race_a, "to_account_id": race_b,
+        "amount": 800, "posting_date": "2027-03-15",
+        "reason": f"r5-cc-{idx}", "management_contract_id": 2,
+        "idempotency_key": f"r5-cc-{idx}"}
     s, b = fin.call("POST", "/api/rental/g102/fund-accounts/transfers", payload)
-    if s == 201 and b.get("status") == "PENDING_CONFIRMATION":
-        s, b = exe.call("POST", "/api/rental/g102/fund-accounts/transfers", payload)
     results[idx] = s
 
 
 ct1 = threading.Thread(target=race_convert, args=(1,))
 ct2 = threading.Thread(target=race_convert, args=(2,))
 ct1.start(); ct2.start(); ct1.join(); ct2.join()
-converted2 = sql(f"""SELECT COALESCE(SUM(amount),0) FROM fund_ledger_entries
-                     WHERE source_type='business_fact:SETTLEMENT'
-                       AND source_id={fact2} AND direction='OUT'""")
-check("R3-10j concurrent conversions never exceed the fact (M-10-R1-R1)",
-      converted2 == "700" and sorted(results.values()) != [201, 201],
-      f"converted={converted2} results={results}")
+race_balance = sql(f"""SELECT COALESCE(SUM(CASE direction WHEN 'IN' THEN amount
+                        ELSE -amount END),0) FROM fund_ledger_entries
+                       WHERE fund_account_id={race_a}
+                         AND management_contract_id=2
+                         AND fund_category='UNALLOCATED'""")
+check("R3-10j same-type race: exactly one of two 800 transfers against 1300 succeeds, balance 500 never negative (M-10-R1-R1-R1)",
+      sorted(results.values()) == [201, 422] and race_balance == "500",
+      f"results={results} balance={race_balance}")
 
 # ===========================================================================
 # M-13: two migration ROOTs claiming the SAME landed fact -- only one
@@ -850,6 +948,7 @@ sql(f"""INSERT INTO management_fee_dispositions (tenant_id, root_accrual_id,
                 'r3 origin', 'r3-m17-disp', 4, 4)""")
 disp17 = int(sql("SELECT id FROM management_fee_dispositions WHERE idempotency_key='r3-m17-disp'"))
 movement_ids = []
+credit_ids = []
 for idx, amt in ((1, 300), (2, 250)):
     sql(f"""INSERT INTO management_fee_credits (tenant_id, root_accrual_id,
               amount, occurred_accounting_month, origin_disposition_id,
@@ -863,6 +962,7 @@ for idx, amt in ((1, 300), (2, 250)):
             VALUES (1, {credit_id}, 'OFFSET', {amt}, 'FUND_ENTRY', {src3},
                     '2027-02-01', 'r3-m17-mv-{idx}', 'R3-APP', 4, 4)""")
     movement_ids.append(int(sql(f"SELECT id FROM management_fee_credit_movements WHERE idempotency_key='r3-m17-mv-{idx}'")))
+    credit_ids.append(credit_id)
 
 
 def anomalies_for(source_id):
@@ -879,7 +979,7 @@ sql(f"""INSERT INTO management_fee_credit_movements (tenant_id, credit_id,
           movement_type, amount, source_kind, source_id, reversal_of_id,
           accounting_month, idempotency_key, approval_ref, created_by,
           updated_by)
-        VALUES (1, {credit_id}, 'REVERSAL', -200, 'MOVEMENT', {movement_ids[0]},
+        VALUES (1, {credit_ids[0]}, 'REVERSAL', -200, 'MOVEMENT', {movement_ids[0]},
                {movement_ids[0]}, '2027-02-01', 'r3-m17-rev', 'R3-APP', 4, 4)""")
 anoms = anomalies_for(src3)
 check("R3-17b legal reversal of 200 releases the source: anomaly clears (M-17-R1-R1)",
@@ -951,8 +1051,11 @@ add_fulfillment3(L, "ADVANCE_RECOVERY", 4000, "r3-p2-t1",
 add_fulfillment3(L, "ADVANCE_RECOVERY", 4000, "r3-p2-t2",
                  source_kind="ALLOCATION", source_id=a2, payment_id=pay)
 q = recalc3(L)
-check("R3-18b one 4000 payment carries at most 4000 of transfers: Wt=4000 (M-18-R1-R1)",
-      q["Wt_pending"] == 4000, str(q))
+check("R3-18b one 4000 payment carries at most 4000 of transfers: Wt=4000, anomaly flagged, R and payment side consistent (M-18-R1-R1-R1)",
+      q["Wt_pending"] == 4000 and q["Wt_anomaly"] is True
+      and q["R_recovered_advance"] == 4000
+      and q["P_principal"] == 4000
+      and q["quantities_status"] == "NOT_CONSUMABLE_ANOMALY", str(q))
 
 # ===========================================================================
 # M-27: link authorization is per object type; BUILDING visibility for an
@@ -1075,11 +1178,11 @@ check("R3-30f successor version resolves from its effective date (M-30)",
 # M-33: type validation sweep on open entry points
 # ===========================================================================
 status, body = finance.call("POST", "/api/rental/g102/fund-accounts/transfers", {
-    "from_account_id": escrow_id, "to_account_id": escrow_id, "amount": 100,
+    "from_account_id": escrow_id, "to_account_id": company_id, "amount": 100,
     "posting_date": "2027-03-15", "reason": 123,
     "management_contract_id": 2, "idempotency_key": "r3-m33-a"})
-check("R3-33a non-string reason rejected 422 (M-33-R1-R1)",
-      status == 422, f"{status} {body}")
+check("R3-33a non-string reason rejected BY THE REASON TYPE GUARD (distinct accounts, M-38-R1-R1-R1)",
+      status == 422 and "reason" in detail(body), f"{status} {body}")
 status, batch33 = finance.call("POST", "/api/rental/g102/migration-batches", {
     "batch_code": "MB-R3-T", "migration_kind": "INITIAL_ONBOARDING",
     "source_description": "r3 types", "cutoff_date": "2026-11-30",
@@ -1110,9 +1213,13 @@ check("R3-33b string control_totals.amount rejected at reconcile 422 (M-33-R1-R1
 # row byte-identical.
 # ===========================================================================
 def contract_signature():
-    return sql(f"""SELECT CONCAT(status, ':', terms_version, ':', payee_party_id,
-                  settlement_cutoff_day, ':', remittance_day, ':', version)
-                  FROM management_contracts WHERE id={CID}""")
+    return sql(f"""SELECT CONCAT(c.status, ':', c.terms_version, ':', c.payee_party_id,
+                  c.settlement_cutoff_day, ':', c.remittance_day, ':', c.version,
+                  ':amd=', (SELECT COUNT(*) FROM management_contract_amendments
+                            WHERE contract_id=c.id),
+                  ':tv=', (SELECT COALESCE(MAX(terms_version),0)
+                           FROM contract_terms_versions WHERE contract_id=c.id))
+                  FROM management_contracts c WHERE c.id={CID}""")
 
 
 sig_before = contract_signature()
@@ -1120,7 +1227,7 @@ status, body = manager.call("POST", f"/api/rental/g102/management-contracts/{CID
     "change_type": "SCHEDULE_TERMS", "changes": {"remittance_day": 9},
     "reason": "r3-m38", "effective_date": "2026-11-20"})
 sig_after = contract_signature()
-check("R3-38a rejected amendment (FINALIZED month) has zero content side effects (M-38-R1-R1)",
+check("R3-38a rejected amendment (FINALIZED month) has zero side effects on contract + amendments + terms versions (M-38-R1-R1-R1)",
       status == 422 and sig_before == sig_after,
       f"{status} {sig_before} -> {sig_after}")
 
@@ -1138,26 +1245,79 @@ sql(f"ALTER TABLE management_fee_deductions ADD CONSTRAINT ck_g102_mfd_status "
 subprocess.run(["docker", "restart", "g102test-app"], capture_output=True)
 
 
+def health_code():
+    return subprocess.run(
+        ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+         "http://127.0.0.1:18299/api/health"],
+        capture_output=True, text=True).stdout.strip()
+
+
+def app_logs():
+    out = subprocess.run(["docker", "logs", "g102test-app"],
+                         capture_output=True, text=True)
+    return out.stdout + out.stderr
+
+
 def wait_health(want_ok, seconds=90):
+    """M-24-R1-R1-R1: a refusal is proven by (a) the explicit startup
+    refusal in the container log naming the demoted CHECK, (b) the
+    container being exited/restarting, and (c) health NEVER answering
+    200 across a sustained window -- a single failed probe proves
+    nothing (that was the old false-positive)."""
     deadline = time.time() + seconds
+    if want_ok:
+        while time.time() < deadline:
+            if health_code() == "200":
+                return True
+            time.sleep(3)
+        return False
+    down_since = None
     while time.time() < deadline:
-        out = subprocess.run(
-            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-             "http://127.0.0.1:18299/api/health"],
+        code = health_code()
+        if code == "200":
+            down_since = None
+        elif down_since is None:
+            down_since = time.time()
+        state = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Status}}", "g102test-app"],
             capture_output=True, text=True).stdout.strip()
-        if (out == "200") == want_ok:
+        if (down_since is not None and time.time() - down_since >= 6
+                and state in ("exited", "restarting")
+                and "NOT ENFORCED" in app_logs()):
             return True
-        time.sleep(3)
+        time.sleep(2)
     return False
 
 
-check("R3-24d candidate refuses to start with a NOT ENFORCED check (M-24-R1-R1)",
-      wait_health(False, 60))
+check("R3-24d candidate refuses to start with a NOT ENFORCED check: refusal log + exited container + sustained non-service (M-24-R1-R1-R1)",
+      wait_health(False, 90))
 sql("ALTER TABLE management_fee_deductions DROP CHECK ck_g102_mfd_status")
 sql(f"ALTER TABLE management_fee_deductions ADD CONSTRAINT ck_g102_mfd_status "
     f"CHECK (effective_status IN ('CANDIDATE','EFFECTIVE')) ENFORCED")
 subprocess.run(["docker", "restart", "g102test-app"], capture_output=True)
 check("R3-24e candidate healthy again after restoring ENFORCED",
+      wait_health(True, 120))
+# Generated-column expression tamper: an actual startup refusal naming
+# the generation expression (not a source-string existence check).
+sql("""ALTER TABLE migration_batch_items MODIFY root_identity_key
+       VARCHAR(400) GENERATED ALWAYS AS
+       (CASE WHEN item_role='ROOT' THEN CONCAT(source_identity_key, ':X') END)
+       STORED""")
+subprocess.run(["docker", "restart", "g102test-app"], capture_output=True)
+_gen_deadline = time.time() + 90
+_gen_refused = False
+while time.time() < _gen_deadline:
+    if "generation expression" in app_logs() and health_code() != "200":
+        _gen_refused = True
+        break
+    time.sleep(2)
+check("R3-24f tampered generated-column expression refuses startup, naming the expression (M-24-R1-R1-R1)",
+      _gen_refused)
+sql("""ALTER TABLE migration_batch_items MODIFY root_identity_key
+       VARCHAR(400) GENERATED ALWAYS AS
+       (CASE WHEN item_role='ROOT' THEN source_identity_key END) STORED""")
+subprocess.run(["docker", "restart", "g102test-app"], capture_output=True)
+check("R3-24g candidate healthy again after restoring the generated expression",
       wait_health(True, 120))
 
 print(f"FAILURES: {len(FAILURES)}")

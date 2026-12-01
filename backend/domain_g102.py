@@ -376,10 +376,13 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 normalized.append((party_id, frac))
             if total != 1:
                 invalid("持分の合計はちょうど1でなければなりません")
+            # M-06-R1-R1-R1: the unit row is already locked (get lock=True
+            # above); the share rows that drive every decision below are
+            # read FOR UPDATE too, so the judged set is the locked set.
             existing = db.execute(
                 """SELECT * FROM ownership_shares WHERE tenant_id=? AND unit_id=?
                    AND valid_from < COALESCE(?, DATE '9999-12-31')
-                   AND (valid_to IS NULL OR valid_to > ?)""",
+                   AND (valid_to IS NULL OR valid_to > ?) FOR UPDATE""",
                 (TENANT_ID, unit_id, valid_to, valid_from),
             ).fetchall()
             # M-07-R1: partial overlaps are NOT rejected up front -- the
@@ -434,21 +437,23 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                                WHERE tenant_id=? AND id=?""",
                             (valid_to, actor.user_id, TENANT_ID, row["id"]))
                     continue
-                settled = db.execute(
-                    """SELECT COUNT(*) AS n FROM owner_settlements s
+                settled = len(db.execute(
+                    """SELECT s.id FROM owner_settlements s
                        JOIN management_contract_units cu
                          ON cu.tenant_id=s.tenant_id AND cu.management_contract_id=s.management_contract_id
                        WHERE s.tenant_id=? AND cu.unit_id=? AND s.status='FINALIZED'
                          AND s.settlement_month >= ?
-                         AND s.settlement_month < COALESCE(?, DATE '9999-12-31')""",
+                         AND s.settlement_month < COALESCE(?, DATE '9999-12-31')
+                       FOR UPDATE""",
                     (TENANT_ID, unit_id, row["valid_from"].replace(day=1),
                      row["valid_to"]),
-                ).fetchone()["n"]
-                closed = db.execute(
-                    """SELECT COUNT(*) AS n FROM month_closes WHERE status='CLOSED'
-                       AND period >= ? AND period < COALESCE(?, DATE '9999-12-31')""",
+                ).fetchall())
+                closed = len(db.execute(
+                    """SELECT period FROM month_closes WHERE status='CLOSED'
+                       AND period >= ? AND period < COALESCE(?, DATE '9999-12-31')
+                       FOR UPDATE""",
                     (row["valid_from"].replace(day=1), row["valid_to"]),
-                ).fetchone()["n"]
+                ).fetchall())
                 if settled or closed:
                     invalid("確定済み精算または締め済み期間を含む持分は置換できません（更正手続きが必要です）")
                 if row["valid_from"] < valid_from and row_end > valid_from:
@@ -861,6 +866,17 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             group_id = "TR-" + hashlib.sha256(
                 values["idempotency_key"].encode()).hexdigest()[:32]
             cross_type = source["account_type"] != target["account_type"]
+            if cross_type:
+                # M-10-R1-R1-R1 (option 2): the cross-nature conversion
+                # entry is CLOSED in this batch. The rejection happens
+                # before fact resolution, before any registration audit
+                # write and before any ledger write, for every role --
+                # hq_finance registration and executive confirmation are
+                # both unreachable. Existing stored conversion facts stay
+                # read-only and untouched. The conversion machinery below
+                # (fact_resolution / conversion_usage / check_cumulative)
+                # is retained for G1-03 but is unreachable from this API.
+                invalid("資金性質変換は本バッチでは無効です（G1-03 で再設計）")
             ref = values.get("business_ref")
             ref_match = re.fullmatch(
                 r"(SETTLEMENT|DEDUCTION|ACCRUAL):([0-9]+)",
@@ -1020,7 +1036,8 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                     and stored_in["fund_account_id"] == target["id"]
                     and stored_out["posting_date"] == posting_date
                     and stored_out["management_contract_id"] == contract_id
-                    and stored_out["fund_category"] == category_out)
+                    and stored_out["fund_category"] == category_out
+                    and stored_out["reason"] == values["reason"])
                 if same_payload and cross_type:
                     same_payload = (
                         ref_match is not None
@@ -1086,13 +1103,20 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             category = category_out
             # Funds qualification: the source must actually hold the amount
             # in the same contract/category attribution (M-10).
-            balance = db.execute(
-                """SELECT COALESCE(SUM(CASE direction WHEN 'IN' THEN amount
-                       ELSE -amount END),0) AS balance FROM fund_ledger_entries
+            # Locking read (M-10-R1-R1-R1): the attribution rows are read
+            # FOR UPDATE inside this transaction, so two concurrent
+            # same-type transfers against one attribution serialize on
+            # the row locks and the second sees the first's committed
+            # pair -- the balance can never be spent twice or go negative.
+            balance_rows = db.execute(
+                """SELECT direction, amount FROM fund_ledger_entries
                    WHERE tenant_id=? AND fund_account_id=?
-                     AND management_contract_id <=> ? AND fund_category=?""",
+                     AND management_contract_id <=> ? AND fund_category=?
+                   FOR UPDATE""",
                 (TENANT_ID, source["id"], contract_id, category),
-            ).fetchone()["balance"]
+            ).fetchall()
+            balance = sum(int(r["amount"]) if r["direction"] == "IN"
+                          else -int(r["amount"]) for r in balance_rows)
             if int(balance) < amount:
                 invalid("振替元の資金（契約・区分帰属）が不足しています")
             month = posting_date.replace(day=1)
@@ -1118,6 +1142,8 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 entry_ids.append(entry_id)
             audit(db, actor.user_id, "g102.fund_accounts.transfer", "fund_accounts",
                   source["id"], f"{group_id}: {amount} -> {target['id']}")
+            # M-16: a new fund fact can change disposition evidence.
+            revalidate_all_confirmed_skipped(db, actor)
             return {"transaction_group_id": group_id, "entry_ids": entry_ids,
                     "amount": amount}
 
@@ -1130,7 +1156,8 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
         return (rental._g102_terms_snapshot_contract(db, row)
                 if kind == "management" else rental._g102_terms_snapshot_lease(row))
 
-    def validate_change_fields(db, kind, row, change_type, changes):
+    def validate_change_fields(db, kind, row, change_type, changes,
+                               effective_date=None):
         """Whitelist + reference/range validation for one amendment's delta.
         Runs at registration and again, inside the lock, at confirmation
         (M-03/M-04). Returns the normalized delta to apply to a snapshot."""
@@ -1177,6 +1204,13 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             dest = get(db, "remittance_destinations", dest_id)
             if dest["status"] != "ACTIVE":
                 invalid("確定済み（ACTIVE）の送金先バージョンのみ指定できます")
+            if effective_date is not None \
+                    and dest["effective_from"] > effective_date:
+                # M-03-R1-R1-R1: ACTIVE is not enough -- the destination
+                # version must already be IN EFFECT on the amendment's
+                # effective_date.
+                invalid("送金先バージョンは変更の効力発生日時点で有効でなければなりません"
+                        f"（送金先の効力発生日 {dest['effective_from']} > 変更効力発生日 {effective_date}）")
             if dest["payee_party_id"] != new_payee:
                 invalid("送金先バージョンは新しい payee のものを指定してください")
         delta = {}
@@ -1223,6 +1257,10 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 destination = get(db, "remittance_destinations", value)
                 if destination["status"] != "ACTIVE":
                     invalid("確定済み（ACTIVE）の送金先バージョンのみ指定できます")
+                if effective_date is not None \
+                        and destination["effective_from"] > effective_date:
+                    invalid("送金先バージョンは変更の効力発生日時点で有効でなければなりません"
+                            f"（送金先の効力発生日 {destination['effective_from']} > 変更効力発生日 {effective_date}）")
                 if kind == "management" and "payee_party_id" not in changes \
                         and destination["payee_party_id"] != row["payee_party_id"]:
                     invalid("送金先は契約の送金先関係者のものを指定してください")
@@ -1369,8 +1407,18 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 invalid("締め済み月の効力発生日は指定できません")
             finalized_month_gate(db, kind, row["id"], effective_date)
             delta = validate_change_fields(
-                db, kind, row, values["change_type"], values["changes"])
-            snapshot = snapshot_of(db, kind, row)
+                db, kind, row, values["change_type"], values["changes"],
+                effective_date=effective_date)
+            # M-03-R1-R1-R1: the change baseline is the terms version in
+            # effect on the amendment's effective_date, not the current
+            # contract mirror, when such a version exists.
+            version_table = ("contract_terms_versions" if kind == "management"
+                             else "lease_terms_versions")
+            baseline = resolve_terms_version(db, version_table, row["id"],
+                                             effective_date)
+            snapshot = (_load_json(baseline["terms_snapshot"])
+                        if baseline is not None
+                        else snapshot_of(db, kind, row))
             after = dict(snapshot) | delta
             validate_terms_snapshot(kind, after)
             seq = db.execute(
@@ -1476,7 +1524,8 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 after = _load_json(sibling["after_snapshot"])
                 delta = {k: v for k, v in after.items() if before.get(k) != v}
                 delta = validate_change_fields(
-                    db, kind, row, sibling["change_type"], delta)
+                    db, kind, row, sibling["change_type"], delta,
+                    effective_date=effective_date)
                 for key, value in delta.items():
                     # Per-sibling baseline (M-02-R1): the field must not
                     # have moved away from THIS sibling's registered
@@ -2033,6 +2082,16 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                     (TENANT_ID, batch_id)).fetchall()
                 if not items:
                     invalid("計上する明細がありません")
+                # M-14-R1-R1-R1 (option 2): CORRECTION items may NOT be
+                # posted in this batch -- the claim entry is closed at
+                # the posting入口 itself, explicitly, before any item is
+                # written (no partial posting). The items stay PENDING;
+                # already-POSTED corrections are untouched and the
+                # CORRECTION branch of verified_posted_amount remains
+                # only for reconcile-time re-verification of those.
+                if any(item["item_role"] == "CORRECTION" for item in items):
+                    invalid("移行明細の更正（CORRECTION）計上は本バッチでは"
+                            "無効です（期初更正の計上は G1-03 へ繰延）")
                 # M-13-R1: every posting is verified against the landed
                 # fact. Unverifiable items are marked FAILED -- and that
                 # FAILED record must survive, so the failure path commits
@@ -2068,6 +2127,10 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                                 "posted_amount": verified[item["id"]]})
                 update(db, actor, "migration_batches", batch,
                        {"status": "POSTED", "posted_by": actor.user_id})
+                # M-16: landed migration facts can change disposition
+                # evidence -- stale SKIPPED dispositions auto-invalidate
+                # inside this same transaction.
+                revalidate_all_confirmed_skipped(db, actor)
             elif action == "reconcile":
                 if role != "executive":
                     raise HTTPException(403, "照合は executive が行います")
@@ -2240,15 +2303,26 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
         if table is None or not table_exists(db, table):
             return False
         row = get(db, table, entity_id, lock=lock)
+        locked_settlements = None
+        locked_dispositions = None
         if lock and entity_type in ("MANAGEMENT_CONTRACT", "UNIT", "BUILDING"):
+            # M-32-R1-R1-R1: the judgement is computed FROM the locked
+            # rows themselves (statuses read under FOR UPDATE), never
+            # from a later ordinary COUNT that could see a stale
+            # snapshot in REPEATABLE READ.
             if entity_type == "MANAGEMENT_CONTRACT":
-                db.execute(
-                    """SELECT id FROM owner_settlements WHERE tenant_id=?
+                locked_settlements = db.execute(
+                    """SELECT id, status FROM owner_settlements WHERE tenant_id=?
                        AND management_contract_id=? ORDER BY id FOR UPDATE""",
                     (TENANT_ID, entity_id)).fetchall()
+                locked_dispositions = db.execute(
+                    """SELECT id, status FROM contract_month_dispositions
+                       WHERE tenant_id=? AND management_contract_id=?
+                       ORDER BY id FOR UPDATE""",
+                    (TENANT_ID, entity_id)).fetchall()
             elif entity_type == "UNIT":
-                db.execute(
-                    """SELECT s.id FROM owner_settlements s
+                locked_settlements = db.execute(
+                    """SELECT s.id, s.status FROM owner_settlements s
                        JOIN management_contract_units cu
                          ON cu.tenant_id=s.tenant_id
                         AND cu.management_contract_id=s.management_contract_id
@@ -2256,8 +2330,8 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                        ORDER BY s.id FOR UPDATE""",
                     (TENANT_ID, entity_id)).fetchall()
             else:
-                db.execute(
-                    """SELECT s.id FROM owner_settlements s
+                locked_settlements = db.execute(
+                    """SELECT s.id, s.status FROM owner_settlements s
                        JOIN management_contract_units cu
                          ON cu.tenant_id=s.tenant_id
                         AND cu.management_contract_id=s.management_contract_id
@@ -2266,8 +2340,26 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                        ORDER BY s.id FOR UPDATE""",
                     (TENANT_ID, entity_id)).fetchall()
         if entity_type == "MIGRATION_BATCH":
-            return row["status"] in ("POSTED", "RECONCILED", "REVERSED")
+            # M-32-R1-R1-R1 (round 5): VALIDATED seals the batch -- the
+            # validation was performed against the evidence set linked at
+            # that moment, so its file links are frozen from VALIDATED
+            # onward, not only once POSTED makes it a confirmed fact.
+            # Without the seal, a post/unlink race had TWO valid serial
+            # outcomes and an unlink could detach the very evidence a
+            # concurrent posting was being validated on; with the seal
+            # the race outcome is unique: posting wins, unlink is 422.
+            # The row above is read FOR UPDATE when lock=True, and the
+            # posting path locks this same batch row first, so the two
+            # operations serialize on it (compatible lock order).
+            return row["status"] in ("VALIDATED", "POSTED",
+                                     "RECONCILED", "REVERSED")
         if entity_type == "MANAGEMENT_CONTRACT":
+            if locked_settlements is not None:
+                settled = any(r["status"] == "FINALIZED"
+                              for r in locked_settlements)
+                confirmed_disp = any(r["status"] == "CONFIRMED"
+                                     for r in locked_dispositions)
+                return bool(settled or confirmed_disp)
             settled = db.execute(
                 """SELECT COUNT(*) AS n FROM owner_settlements WHERE tenant_id=?
                    AND management_contract_id=? AND status='FINALIZED'""",
@@ -2287,6 +2379,9 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             return row["status"] in ("SIGNED", "OCCUPIED",
                                      "TERMINATION_PENDING", "ENDED")
         if entity_type == "UNIT":
+            if locked_settlements is not None:
+                return any(r["status"] == "FINALIZED"
+                           for r in locked_settlements)
             settled = db.execute(
                 """SELECT COUNT(*) AS n FROM owner_settlements s
                    JOIN management_contract_units cu
@@ -2296,6 +2391,9 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 (TENANT_ID, entity_id)).fetchone()["n"]
             return bool(settled)
         if entity_type == "BUILDING":
+            if locked_settlements is not None:
+                return any(r["status"] == "FINALIZED"
+                           for r in locked_settlements)
             settled = db.execute(
                 """SELECT COUNT(*) AS n FROM owner_settlements s
                    JOIN management_contract_units cu
@@ -2372,11 +2470,18 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
     @router.delete("/file-links/{link_id}")
     def unlink_file(link_id: int, actor=Depends(require_actor)):
         def operation(db):
-            row = get(db, "file_links", link_id, lock=True)
+            # M-32-R1-R1-R1 (round 5): lock order is TARGET ROW FIRST,
+            # link row second -- the same order the confirming paths
+            # use (migration posting locks the batch row, then its
+            # item rows). The previous order (link row, then target)
+            # let unlink seize the link before the target judgement
+            # was serialized against a concurrent confirmation.
+            row = get(db, "file_links", link_id)
             require_link_edit_role(actor, row["entity_type"])
             if link_target_is_confirmed(db, row["entity_type"],
                                          row["entity_id"], lock=True):
                 invalid("確定事実に紐づくリンクは解除できません")
+            row = get(db, "file_links", link_id, lock=True)
             db.execute("DELETE FROM file_links WHERE tenant_id=? AND id=?",
                        (TENANT_ID, link_id))
             audit(db, actor.user_id, "g102.files.unlink", "file_links", link_id,
@@ -2486,6 +2591,9 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                   AND source_id=?{bound}""",
             tuple(params)).fetchone()
         settled = int(row["s"])
+        # M-18-R1-R1-R1: an ADJUSTMENT line settles the obligation ONLY
+        # when its settlement is FINALIZED -- a draft settlement must
+        # never reduce the obligation early (both as_of branches).
         if as_of:
             lines = db.execute(
                 """SELECT COALESCE(SUM(l.amount),0) AS s FROM settlement_lines l
@@ -2493,33 +2601,33 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                      AND s.id=l.settlement_id
                    WHERE l.tenant_id=? AND l.line_type='ADJUSTMENT'
                      AND l.source_type='ADVANCE_REFUND_OBLIGATION'
-                     AND l.source_id=? AND s.settlement_month<=?""",
+                     AND l.source_id=? AND s.settlement_month<=?
+                     AND s.status='FINALIZED'""",
                 (TENANT_ID, obligation["id"], as_of)).fetchone()
         else:
             lines = db.execute(
-                """SELECT COALESCE(SUM(amount),0) AS s FROM settlement_lines
-                   WHERE tenant_id=? AND line_type='ADJUSTMENT'
-                     AND source_type='ADVANCE_REFUND_OBLIGATION'
-                     AND source_id=?""",
+                """SELECT COALESCE(SUM(l.amount),0) AS s FROM settlement_lines l
+                   JOIN owner_settlements s ON s.tenant_id=l.tenant_id
+                     AND s.id=l.settlement_id
+                   WHERE l.tenant_id=? AND l.line_type='ADJUSTMENT'
+                     AND l.source_type='ADVANCE_REFUND_OBLIGATION'
+                     AND l.source_id=? AND s.status='FINALIZED'""",
                 (TENANT_ID, obligation["id"])).fetchone()
         return settled + int(lines["s"])
 
     def obligation_reduction_fact(db, obligation, as_of=None):
-        """Signed correction facts reducing the obligation itself
-        (spec 7.4 (1) L_target adjustment): fund entries with source
-        ADVANCE_REFUND_OBLIGATION_CORRECTION carry the reduction amount
-        as a positive OUT amount; the obligation's amount column is
-        immutable and is never UPDATEd to simulate this."""
-        bound = " AND accounting_month<=?" if as_of else ""
-        params = [TENANT_ID, obligation["id"]]
-        if as_of:
-            params.append(as_of)
-        row = db.execute(
-            f"""SELECT COALESCE(SUM(amount),0) AS s FROM fund_ledger_entries
-                WHERE tenant_id=? AND source_type='ADVANCE_REFUND_OBLIGATION_CORRECTION'
-                  AND source_id=?{bound}""",
-            tuple(params)).fetchone()
-        return int(row["s"])
+        """M-18-R1-R1-R1 (option 2): fund_ledger_entries are NOT a legal
+        source of obligation reductions. Spec 7.4 (1) settles an
+        obligation through settlement ADJUSTMENT lines and actual
+        repayment fund entries (obligation_settled_fact); the reduction
+        of the obligation ITSELF towards L_target has no non-fund fact
+        carrier in the current schema, so the fund-entry source is
+        WITHDRAWN (zero) and L_target auto-adjustment consumption is
+        DEFERRED to G1-03 (registered in docs/g1-02-constraints.md).
+        An OUT fund entry can therefore no longer伪装 a non-cash
+        obligation adjustment. The obligation amount column stays
+        immutable."""
+        return 0
 
     def expense_quantities(db, liability, as_of=None):  # noqa: F811
         """Spec 7.4 quantities for one liability, recomputed from facts.
@@ -2554,6 +2662,25 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 base = int(row["paid_amount"])
             return -base if row["reversal_of_id"] is not None else base
 
+        # M-18-R1-R1-R1: the SINGLE-payment effective amount -- what one
+        # payment row can still carry (e.g. as W_t transfer room) -- is
+        # its own amount minus the reversal rows that point AT it
+        # (reversal_of_id = this payment). Chain totals keep using
+        # payment_net, where each reversal row already counts exactly
+        # once as a negative, so nothing is deducted twice.
+        reversal_amount_by_original = {}
+        for r in payments:
+            if r["reversal_of_id"] is not None:
+                reversal_amount_by_original[r["reversal_of_id"]] = \
+                    reversal_amount_by_original.get(r["reversal_of_id"], 0) \
+                    + abs(payment_net(r))
+
+        def payment_effective(row):
+            if row["reversal_of_id"] is not None:
+                return payment_net(row)
+            return payment_net(row) - reversal_amount_by_original.get(
+                row["id"], 0)
+
         fulfilled = sum(payment_net(r) for r in payments)
         principal = sum(
             payment_net(r) for r in payments
@@ -2580,15 +2707,22 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             return int(f["amount"]) + sum(
                 int(r["amount"]) for r in reversal_by_original.get(f["id"], ()))
 
+        split_anomaly = False
+
         def net_split(f, key):
+            # M-18-R1-R1-R1: NO proportional derivation. When a reversal
+            # row does not carry this key's split amount, the quantity
+            # is NOT attributable: flag an explicit anomaly and leave
+            # the base untouched -- consumers must treat the whole
+            # result as not consumable (see the anomaly keys below).
+            nonlocal split_anomaly
             base = int(f[key] or 0)
-            total = int(f["amount"])
             out = Fraction(base)
             for r in reversal_by_original.get(f["id"], ()):
                 if r[key] is not None:
                     out += Fraction(int(r[key]))
-                elif total:
-                    out += Fraction(base * int(r["amount"]), total)
+                else:
+                    split_anomaly = True
             return out
 
         live = [f for f in fulfillments if f["fulfillment_type"] != "REVERSAL"]
@@ -2623,7 +2757,7 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                     wt_anomaly = True  # transfer without a payment carrier
                     continue
                 want = net_amount(f)
-                room = payment_net(pay) - payment_transfer_used.get(pay["id"], 0)
+                room = payment_effective(pay) - payment_transfer_used.get(pay["id"], 0)
                 take = max(0, min(want, room))
                 if take < want:
                     wt_anomaly = True
@@ -2689,7 +2823,15 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             "N_remaining": n_value, "Wt_pending": wt, "T_balance": t_balance,
             "N_new": max(0, n_new_raw), "N_new_raw": n_new_raw,
             "N_new_anomaly": n_new_raw < 0,
+            "Split_anomaly": split_anomaly,
             "Wt_anomaly": wt_anomaly, "T_anomaly": t_anomaly,
+            # M-18-R1-R1-R1: explicit consumability + the deferred
+            # L_target reduction component (M-18 (4)).
+            "quantities_status": (
+                "NOT_CONSUMABLE_ANOMALY"
+                if (n_new_raw < 0 or wt_anomaly or t_anomaly or split_anomaly)
+                else "OK"),
+            "L_reduction_status": "DEFERRED_G1_03",
             "P_principal": principal, "R_recovered_advance": recovered,
             "L_advance_open": advance_open,
             "D_advance": principal - recovered + advance_open + t_balance,
@@ -2782,8 +2924,15 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
         expense_unfulfilled = 0
         advance_d = 0
         refund_open = 0
+        quantities_anomaly = 0
         for liability in liabilities:
             quantities = expense_quantities(db, liability, as_of=period)
+            if quantities["quantities_status"] != "OK":
+                # An anomalous liability's truncated numbers (N_new and
+                # friends) are NOT consumable evidence: flag explicitly
+                # instead of presenting them as usable amounts.
+                quantities_anomaly = 1
+                continue
             expense_unfulfilled += max(0, quantities["U_unfulfilled"])
             advance_d += max(0, quantities["D_advance"])
             refund_open += quantities["L_advance_open"]
@@ -2808,6 +2957,7 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             "open_obligations_count": int(obligations["n"]),
             "unallocated_payments_count": int(unallocated["n"]),
             "unallocated_payments_amount": int(unallocated["amount"]),
+            "expense_quantities_anomaly": quantities_anomaly,
             "expense_unfulfilled_amount": expense_unfulfilled,
             "advance_D_amount": advance_d,
             "refund_obligations_open_amount": refund_open,
@@ -2917,8 +3067,28 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 invalidated.append(row["id"])
         return invalidated
 
+    def revalidate_all_confirmed_skipped(db, actor):
+        """M-16-R1-R1-R1: automatic SKIPPED invalidation. Called from the
+        existing fact-writing entries of this batch (migration posting,
+        manual transfer) so a CONFIRMED SKIPPED whose evidence no longer
+        holds is invalidated by the fact write itself -- never left
+        consumable until an operator happens to call revalidate."""
+        contract_ids = db.execute(
+            """SELECT DISTINCT management_contract_id AS cid
+               FROM contract_month_dispositions WHERE tenant_id=?
+                 AND status='CONFIRMED' AND result='SKIPPED'""",
+            (TENANT_ID,)).fetchall()
+        invalidated = []
+        for row in contract_ids:
+            invalidated += revalidate_confirmed_skipped(
+                db, row["cid"], actor)
+        return invalidated
+
     @router.post("/contract-month-dispositions/revalidate")
-    def revalidate_dispositions(payload: dict, actor=Depends(require_actor)):
+    def revalidate_dispositions(
+            payload: dict,
+            actor=Depends(require_roles("hq_finance", "manager",
+                                        "executive"))):
         contract_id = payload.get("management_contract_id") \
             if isinstance(payload, dict) else None
         if not _is_int(contract_id):
