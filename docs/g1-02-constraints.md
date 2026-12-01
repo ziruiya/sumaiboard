@@ -350,3 +350,33 @@
   driver_opts / external の拒否（名前が白リスト通りでも local
   driver の bind で別ディレクトリへ転送する構成は拒否）が
   含まれる。拒否は引き続き明示的な RuntimeError（assert 不使用）。
+- 失効範囲＝証拠範囲（M-16-R1-R1-R1-R1-R1-R1、GPT 第7ラウンド裁決、
+  本パッケージ最終口径）: 失効トリガーの範囲は disposition_evidence()
+  の読み取り範囲以上でなければならない。証拠クエリの範囲は次の通り:
+  rent_charges（service_month＝対象月）、owner_settlements
+  （settlement_month＝対象月）、management_fee_accruals の origin /
+  posted / pending corrections（period_month / posted_month＝対象月）
+  は月次範囲。一方、未分配入金 payments（status='UNALLOCATED'）、
+  expense_reservations（ACTIVE、経費項目経由）、remittance_obligations
+  （OPEN 系、精算経由）、expense_liabilities（CONFIRMED、経費項目
+  経由）は契約全域（月フィルタなし）であり、accrual roots は
+  period_month <= 対象月の累積である。したがって:
+  (1) 入金: create_payment の UNALLOCATED 入金は契約全域の証拠で
+  あるため、失効は入金月のみでなく当該契約の全月の CONFIRMED
+  SKIPPED に及ぶ（rental 側 g102_invalidate_skipped_contract、
+  共通契約ロック＋FOR UPDATE 最新読みは月次版と同一）。
+  (2) 請求: create_charge / charges/generate の証拠クエリは月次
+  （service_month＝対象月）であるため、月次失効が正しく、本項では
+  変更しない（精算 settlements/generate も同様に月次）。
+  (3) 移行 post: 事実側の契約解決は ACCRUAL 限定をやめ、目標タイプ
+  ごとに実テーブルから解決する。証拠が読む post 可能な全タイプ
+  （PAYMENT / CHARGE / SETTLEMENT / ACCRUAL / EXPENSE_ITEM /
+  FUND_ENTRY は management_contract_id 列、OBLIGATION は精算経由）
+  に接線する。DEPOSIT は証拠が直接読まないが、汎用解決に含めて
+  防御的に接線する（復核は証拠再計算ベースのため過剰起動は無害）。
+  CONTRACT（自身）/ LEASE（unit の契約割当経由）は金額列が無く
+  post の検証対象になり得ないため防御的解決のみ。証拠が一切
+  読まない事実（fund_ledger_entries 自体）は、それ単独では証拠を
+  変えない（手動振替は従来通り契約復核＋補助 sweep を併走させる）。
+  (4) accrual / 経費 / 予約 / 送金義務には API 書き込み入口が存在
+  せず、到達経路は移行 post のみである（上記 (3) で被覆）。

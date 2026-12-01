@@ -2197,20 +2197,60 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 # evidence -- stale SKIPPED dispositions auto-invalidate
                 # inside this same transaction.
                 # M-16-R1-R1-R1-R1-R1: the PRIMARY trigger is fact-side:
-                # the contracts of the accruals this posting just landed.
+                # the contracts of the facts this posting just landed.
+                # M-16-R1-R1-R1-R1-R1-R1 (GPT round 7): resolution is by
+                # the item's ACTUAL target type, not ACCRUAL only --
+                # every postable target type whose table
+                # disposition_evidence() reads (payments, rent_charges,
+                # owner_settlements, management_fee_accruals,
+                # expense_items, fund_ledger_entries via its contract
+                # attribution, deposits, remittance_obligations via
+                # their settlement) names its contract the same way.
+                # CONTRACT names itself; LEASE resolves through the
+                # contract-unit assignments of its unit. Types with no
+                # amount column (CONTRACT / LEASE) can never be in
+                # `verified`, so those branches are defensive only.
                 _fact_contracts = set()
                 for _item in items:
                     if _item["id"] not in verified:
                         continue
-                    if _item["object_category"] != "ACCRUAL":
+                    _ttype = _item["target_entity_type"]
+                    _tid = _item["target_entity_id"]
+                    if _ttype is None or _tid is None:
                         continue
-                    _acc = db.execute(
-                        """SELECT management_contract_id AS cid
-                           FROM management_fee_accruals
-                           WHERE tenant_id=? AND id=?""",
-                        (TENANT_ID, _item["target_entity_id"])).fetchone()
-                    if _acc is not None:
-                        _fact_contracts.add(_acc["cid"])
+                    _crow = None
+                    if _ttype == "CONTRACT":
+                        _crow = {"cid": _tid}
+                    elif _ttype == "OBLIGATION":
+                        _crow = db.execute(
+                            """SELECT s.management_contract_id AS cid
+                               FROM remittance_obligations o
+                               JOIN owner_settlements s
+                                 ON s.tenant_id=o.tenant_id
+                                AND s.id=o.settlement_id
+                               WHERE o.tenant_id=? AND o.id=?""",
+                            (TENANT_ID, _tid)).fetchone()
+                    elif _ttype == "LEASE":
+                        _lease = db.execute(
+                            """SELECT unit_id FROM leases
+                               WHERE tenant_id=? AND id=?""",
+                            (TENANT_ID, _tid)).fetchone()
+                        if _lease is not None:
+                            for _cu in db.execute(
+                                    """SELECT DISTINCT management_contract_id
+                                         AS cid FROM management_contract_units
+                                       WHERE tenant_id=? AND unit_id=?""",
+                                    (TENANT_ID, _lease["unit_id"])).fetchall():
+                                _fact_contracts.add(_cu["cid"])
+                        continue
+                    elif _ttype in TARGET_TABLES:
+                        _crow = db.execute(
+                            f"""SELECT management_contract_id AS cid
+                                FROM {TARGET_TABLES[_ttype]}
+                                WHERE tenant_id=? AND id=?""",
+                            (TENANT_ID, _tid)).fetchone()
+                    if _crow is not None and _crow["cid"] is not None:
+                        _fact_contracts.add(_crow["cid"])
                 revalidate_skipped_for_fact_contracts(
                     db, actor, sorted(_fact_contracts))
                 revalidate_all_confirmed_skipped(db, actor)

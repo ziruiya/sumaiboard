@@ -3239,6 +3239,40 @@ def register_rental_routes(app, connect, require_actor, audit):
                   "contract_month_dispositions", row["id"],
                   "INVALIDATED: facts appeared after confirmation")
 
+    def g102_invalidate_skipped_contract(db, actor, contract_id):
+        """M-16-R1-R1-R1-R1-R1-R1 (GPT round 7): contract-wide variant
+        for facts whose disposition evidence is NOT month-scoped.
+        disposition_evidence() counts a contract's UNALLOCATED
+        payments across ALL months (no period filter), so one such
+        payment landing in September is evidence against EVERY
+        month's CONFIRMED SKIPPED of that contract -- invalidating
+        only the payment's own month would leave the other months'
+        CONFIRMED rows consumable on stale evidence (the round-7
+        serial counter-example: 2029-08 CONFIRMED surviving a
+        September receipt). Same common contract lock and FOR UPDATE
+        re-read as the per-month entry; every CONFIRMED SKIPPED row
+        of the contract is invalidated, by the same by-construction
+        argument (the contract-wide evidence is now non-empty for
+        each of those months)."""
+        db.execute(
+            """SELECT id FROM management_contracts WHERE tenant_id=? AND id=?
+               FOR UPDATE""",
+            (TENANT_ID, contract_id)).fetchone()
+        rows = db.execute(
+            """SELECT id FROM contract_month_dispositions WHERE tenant_id=?
+               AND management_contract_id=?
+               AND status='CONFIRMED' AND result='SKIPPED' FOR UPDATE""",
+            (TENANT_ID, contract_id)).fetchall()
+        for row in rows:
+            db.execute(
+                """UPDATE contract_month_dispositions SET status='INVALIDATED',
+                   updated_by=?, updated_at=UTC_TIMESTAMP(6), version=version+1
+                   WHERE tenant_id=? AND id=?""",
+                (actor.user_id, TENANT_ID, row["id"]))
+            audit(db, actor.user_id, "g102.dispositions.revalidate",
+                  "contract_month_dispositions", row["id"],
+                  "INVALIDATED: contract-wide facts appeared after confirmation")
+
     def charge_values(lease, contract, charge_type, month, amount, source, first=None, last=None, due=None):
         code = charge_type["charge_code"]
         rule = contract["charge_rule_snapshot"].get(code)
@@ -3676,11 +3710,14 @@ def register_rental_routes(app, connect, require_actor, audit):
             audit(db, actor.user_id, "rental.payments.created", "payments", row_id, f"{values['amount']} 円")
             # M-16-R1-R1-R1-R1-R1: fact-side SKIPPED trigger: an
             # UNALLOCATED payment is disposition evidence for its
-            # contract, so the receipt itself revalidates that
-            # contract's month inside this transaction.
+            # contract. M-16-R1-R1-R1-R1-R1-R1 (GPT round 7): that
+            # evidence query is NOT month-scoped -- it counts the
+            # contract's UNALLOCATED payments across all months --
+            # so the trigger is contract-wide, not the receipt month
+            # only; a per-month trigger left other months' CONFIRMED
+            # SKIPPED consumable on stale evidence.
             if contract_id is not None:
-                g102_invalidate_skipped_month(db, actor, contract_id,
-                                              posting.replace(day=1))
+                g102_invalidate_skipped_contract(db, actor, contract_id)
             return payment_detail(db, row_id)
 
         return idempotent_write(operation, "payments", parameters)
