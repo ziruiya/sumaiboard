@@ -394,6 +394,59 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             # have its start shifted when it extends past the new period.
             today = date.today()
             new_end = valid_to or date(9999, 12, 31)
+            # M-06-R1-R1-R1-R1: the FINALIZED/CLOSED guard for the
+            # AFFECTED period runs FIRST, before the history/future
+            # branch split below -- a future-dated share row must not
+            # bypass it by taking the future branch. It also runs when
+            # `existing` is empty (first registration for the period).
+            _settled_months = [r["settlement_month"] for r in db.execute(
+                """SELECT s.settlement_month FROM owner_settlements s
+                   JOIN management_contract_units cu
+                     ON cu.tenant_id=s.tenant_id AND cu.management_contract_id=s.management_contract_id
+                   WHERE s.tenant_id=? AND cu.unit_id=? AND s.status='FINALIZED'
+                     AND s.settlement_month >= ?
+                     AND s.settlement_month < COALESCE(?, DATE '9999-12-31')
+                   FOR UPDATE""",
+                (TENANT_ID, unit_id, valid_from.replace(day=1), valid_to),
+            ).fetchall()]
+            _closed_months = []
+            for _crow in db.execute(
+                    """SELECT period FROM month_closes WHERE status='CLOSED'
+                       AND period >= ? AND period < COALESCE(?, DATE '9999-12-31')
+                       FOR UPDATE""",
+                    (valid_from.replace(day=1), valid_to)).fetchall():
+                _cp = _crow["period"]
+                _closed_months.append(
+                    _cp.replace(day=1) if isinstance(_cp, date)
+                    else date(int(str(_cp)[:4]), int(str(_cp)[5:7]), 1))
+            if _settled_months or _closed_months:
+                # The guard protects the holder basis a FINALIZED
+                # settlement / CLOSED month already consumed. A
+                # registration that leaves the effective holder set of
+                # EVERY affected month exactly as it is (e.g. first
+                # registration of the current representative as sole
+                # holder on a LEGACY_SINGLE unit) rewrites nothing and
+                # stays legal; any change of holders over an affected
+                # month is refused.
+                _new_set = {pid: frac for pid, frac in normalized}
+                _noop = True
+                for _month in _settled_months + _closed_months:
+                    _cur = {}
+                    for _r in existing:
+                        if _r["valid_from"] <= _month and (
+                                _r["valid_to"] is None
+                                or _r["valid_to"] > _month):
+                            _cur[_r["party_id"]] = _cur.get(
+                                _r["party_id"], Fraction(0)) + Fraction(
+                                    _r["share_numerator"],
+                                    _r["share_denominator"])
+                    if not _cur:
+                        _cur = {unit["owner_party_id"]: Fraction(1)}
+                    if _cur != _new_set:
+                        _noop = False
+                        break
+                if not _noop:
+                    invalid("確定済み精算または締め済み期間を含む持分は置換できません（更正手続きが必要です）")
             for row in existing:
                 row_end = row["valid_to"] or date(9999, 12, 31)
                 if row["valid_from"] >= today:
@@ -1157,7 +1210,7 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 if kind == "management" else rental._g102_terms_snapshot_lease(row))
 
     def validate_change_fields(db, kind, row, change_type, changes,
-                               effective_date=None):
+                               effective_date=None, base_snapshot=None):
         """Whitelist + reference/range validation for one amendment's delta.
         Runs at registration and again, inside the lock, at confirmation
         (M-03/M-04). Returns the normalized delta to apply to a snapshot."""
@@ -1261,9 +1314,18 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                         and destination["effective_from"] > effective_date:
                     invalid("送金先バージョンは変更の効力発生日時点で有効でなければなりません"
                             f"（送金先の効力発生日 {destination['effective_from']} > 変更効力発生日 {effective_date}）")
-                if kind == "management" and "payee_party_id" not in changes \
-                        and destination["payee_party_id"] != row["payee_party_id"]:
-                    invalid("送金先は契約の送金先関係者のものを指定してください")
+                if kind == "management" and "payee_party_id" not in changes:
+                    # M-03-R1-R1-R1-R1: the payee the destination must
+                    # belong to is the one in effect on the amendment's
+                    # effective_date -- the resolved BASE SNAPSHOT --
+                    # never the current contract mirror `row`, whose
+                    # payee may still be the pre-change one while a
+                    # future confirmed version already moved it.
+                    _base_payee = (base_snapshot.get("payee_party_id")
+                                   if base_snapshot is not None
+                                   else row["payee_party_id"])
+                    if destination["payee_party_id"] != _base_payee:
+                        invalid("送金先は契約の送金先関係者のものを指定してください")
                 delta[key] = value
             elif key in ("start_date", "scheduled_end_date", "end_date"):
                 # TERM dates may not be nulled: a contract period must
@@ -1406,12 +1468,10 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             if month_closed(db, effective_date):
                 invalid("締め済み月の効力発生日は指定できません")
             finalized_month_gate(db, kind, row["id"], effective_date)
-            delta = validate_change_fields(
-                db, kind, row, values["change_type"], values["changes"],
-                effective_date=effective_date)
-            # M-03-R1-R1-R1: the change baseline is the terms version in
-            # effect on the amendment's effective_date, not the current
-            # contract mirror, when such a version exists.
+            # M-03-R1-R1-R1-R1: resolve the effective baseline FIRST
+            # (the terms version in effect on the amendment's
+            # effective_date), then validate the state-dependent fields
+            # against THAT baseline snapshot -- not the contract mirror.
             version_table = ("contract_terms_versions" if kind == "management"
                              else "lease_terms_versions")
             baseline = resolve_terms_version(db, version_table, row["id"],
@@ -1419,6 +1479,9 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             snapshot = (_load_json(baseline["terms_snapshot"])
                         if baseline is not None
                         else snapshot_of(db, kind, row))
+            delta = validate_change_fields(
+                db, kind, row, values["change_type"], values["changes"],
+                effective_date=effective_date, base_snapshot=snapshot)
             after = dict(snapshot) | delta
             validate_terms_snapshot(kind, after)
             seq = db.execute(
@@ -1525,7 +1588,7 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 delta = {k: v for k, v in after.items() if before.get(k) != v}
                 delta = validate_change_fields(
                     db, kind, row, sibling["change_type"], delta,
-                    effective_date=effective_date)
+                    effective_date=effective_date, base_snapshot=base_snapshot)
                 for key, value in delta.items():
                     # Per-sibling baseline (M-02-R1): the field must not
                     # have moved away from THIS sibling's registered
@@ -2457,6 +2520,16 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             if not table_exists(db, table):
                 invalid("対象エンティティのテーブルが未実装です")
             get(db, table, values["entity_id"])
+            if values["entity_type"] == "MIGRATION_BATCH" \
+                    and link_target_is_confirmed(
+                        db, "MIGRATION_BATCH", values["entity_id"],
+                        lock=True):
+                # M-32-R1-R1-R1-R1: the VALIDATED seal covers ADDING
+                # links too, judged under the same target-row lock the
+                # unlink path uses -- the evidence set a batch was
+                # validated against is frozen from VALIDATED onward.
+                invalid("検証済み（VALIDATED）以降の移行批次には証跡リンクを"
+                        "追加できません（証跡集合は封印されています）")
             row_id = insert(db, actor, "file_links", dict(
                 values, file_id=file_id, linked_by=actor.user_id,
                 visibility_class=visibility,
@@ -2827,9 +2900,28 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             "Wt_anomaly": wt_anomaly, "T_anomaly": t_anomaly,
             # M-18-R1-R1-R1: explicit consumability + the deferred
             # L_target reduction component (M-18 (4)).
+            # M-18-R1-R1-R1-R1: when principal has over-covered the
+            # recovered amount while an advance obligation is still
+            # open (D_advance > 0 with L_advance_open > 0), the excess
+            # can only be resolved by reducing the obligation towards
+            # L_target -- a mechanism deferred to G1-03. (The R2D10
+            # shape's negative N_new_raw is itself a symptom of that
+            # missing adjustment -- the supplementary payment over-
+            # fulfils precisely because it could not reduce L -- so
+            # DEFERRED takes precedence over the N_new negativity flag;
+            # hard fact-chain anomalies (split / W_t / T) still win.)
+            # The computed
+            # D/L amounts are then NOT finished business truth and must
+            # not be labelled OK: consumers may read the eligibility
+            # status only, never the unfinished amounts.
             "quantities_status": (
                 "NOT_CONSUMABLE_ANOMALY"
-                if (n_new_raw < 0 or wt_anomaly or t_anomaly or split_anomaly)
+                if (wt_anomaly or t_anomaly or split_anomaly)
+                else "NOT_CONSUMABLE_DEFERRED"
+                if (advance_open > 0
+                    and principal - recovered + advance_open + t_balance > 0)
+                else "NOT_CONSUMABLE_ANOMALY"
+                if n_new_raw < 0
                 else "OK"),
             "L_reduction_status": "DEFERRED_G1_03",
             "P_principal": principal, "R_recovered_advance": recovered,
@@ -3048,11 +3140,23 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
         """Spec 10.3: a CONFIRMED SKIPPED disposition whose evidence no
         longer holds (a fact appeared afterwards -- including an unpaid
         root carried over from an earlier month) is INVALIDATED, keeping
-        its history row; re-registration uses a new revision."""
+        its history row; re-registration uses a new revision.
+
+        M-16-R1-R1-R1-R1: this path takes the SAME contract-level lock
+        confirm_disposition takes (the management_contracts row,
+        FOR UPDATE) and re-reads the CONFIRMED set FOR UPDATE inside it
+        (latest read). Fact writes (which call this via
+        revalidate_all_confirmed_skipped) and confirmations therefore
+        serialize on one common guard: in any interleaving, a SKIPPED
+        confirmed against facts that have since appeared is invalidated
+        by the fact write itself, and a confirmation re-verifies its
+        evidence inside the same lock before committing."""
+        get(db, "management_contracts", contract_id, lock=True)
         rows = db.execute(
             """SELECT * FROM contract_month_dispositions WHERE tenant_id=?
                AND management_contract_id=? AND status='CONFIRMED'
-               AND result='SKIPPED' ORDER BY period_month, revision""",
+               AND result='SKIPPED' ORDER BY period_month, revision
+               FOR UPDATE""",
             (TENANT_ID, contract_id)).fetchall()
         invalidated = []
         for row in rows:

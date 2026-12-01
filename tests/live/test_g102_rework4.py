@@ -656,11 +656,14 @@ finance.call("POST", f"/api/rental/g102/migration-batches/{batch32_id}/items", {
     "source_record_key": "P-R5-032", "object_category": "PAYMENT",
     "source_amount": 500, "target_entity_type": "PAYMENT",
     "target_entity_id": pay32})
-manager.call("POST", f"/api/rental/g102/migration-batches/{batch32_id}/transition",
-             {"action": "validate"})
+# M-32-R1-R1-R1-R1 (round 6 fixture correction): the evidence link is
+# bound while the batch is still DRAFT -- after VALIDATED the evidence
+# set is sealed and adding a link is refused (see R6-32 in rework5).
 status, link = finance.call("POST", f"/api/rental/g102/files/{file5}/links", {
     "entity_type": "MIGRATION_BATCH", "entity_id": batch32_id,
     "link_role": "EVIDENCE", "visibility_class": "INTERNAL"})
+manager.call("POST", f"/api/rental/g102/migration-batches/{batch32_id}/transition",
+             {"action": "validate"})
 link5 = link["id"] if status == 201 else 0
 check("R5-32b link created on the unposted batch", status == 201, str(link)[:160])
 if link5:

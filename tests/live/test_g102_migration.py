@@ -132,66 +132,25 @@ def facts():
 
 
 # --- M-39 environment hard gate (before ANY destructive operation) ------------
-# M-39-R1-R1-R1: EXACT whitelist, item by item -- project name, services,
-# containers, ports, DB environment variables, EVERY volume and bind
-# mount. Any unknown volume, bind mount or production path raises an
-# explicit exception BEFORE `down -v` is ever reached (no assert: this
-# must also fire under `python -O`).
-_EXPECTED_VOLUMES = {
-    "sumaiboard-g102up_g102up-attach", "sumaiboard-g102up_g102up-backup",
-    "sumaiboard-g102up_g102up-docs", "sumaiboard-g102up_g102up-mysql",
-}
-_EXPECTED_MOUNTS = {
-    "app": {("g102up-docs", "/app/private_storage/referral-documents"),
-            ("g102up-attach", "/app/attachments"),
-            ("g102up-backup", "/app/backups")},
-    "mysql": {("g102up-mysql", "/var/lib/mysql")},
-}
-_PROD_PATH_MARKERS = ("/opt/sumaiboard", "mallboard", "suzutrader",
-                      "/root/build/sb-g101", "sb_g102test", "g102test")
-
-
-def _gate_fail(message):
-    raise RuntimeError(f"environment gate REFUSED: {message}")
-
+# M-39-R1-R1-R1-R1: the gate lives in g102_env_gate.validate_config --
+# EXACT whitelist, item by item: project name, services, containers,
+# ports, DB environment variables INCLUDING the app's actual DB_HOST /
+# DB_PORT (must point at this stack's isolated mysql service), EVERY
+# volume and bind mount, and every volume's driver / driver_opts /
+# external flags (a whitelisted name whose local driver binds another
+# directory is refused). Explicit RuntimeError, never assert.
+import os as _os
+import sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from g102_env_gate import validate_config as _validate_config
 
 for _yml in (BASE_YML, CAND_YML):
     _cfg = json.loads(run(
         f"docker compose -f {_yml} config --format json").stdout)
-    if _cfg.get("name") != "sumaiboard-g102up":
-        _gate_fail(f"project name {_cfg.get('name')!r} != 'sumaiboard-g102up'")
-    _services = _cfg.get("services", {})
-    if set(_services) != {"app", "mysql"}:
-        _gate_fail(f"services {sorted(_services)} != ['app', 'mysql']")
-    _containers = {svc.get("container_name") for svc in _services.values()}
-    if _containers != {"g102up-app", "g102up-mysql"}:
-        _gate_fail(f"containers {_containers}")
-    _volumes = {v.get("name") for v in _cfg.get("volumes", {}).values()}
-    if _volumes != _EXPECTED_VOLUMES:
-        _gate_fail(f"top-level volumes {_volumes} != {_EXPECTED_VOLUMES}")
-    for _svc_name, _svc in _services.items():
-        _env = _svc.get("environment") or {}
-        if _svc_name == "app":
-            if _env.get("DB_NAME") != "sb_g102up" or _env.get("DB_USER") != "sb_g102up":
-                _gate_fail(f"app DB env {_env}")
-        if _svc_name == "mysql":
-            if _env.get("MYSQL_DATABASE") != "sb_g102up" or _env.get("MYSQL_USER") != "sb_g102up":
-                _gate_fail(f"mysql DB env {_env}")
-        for _port in _svc.get("ports") or []:
-            if str(_port.get("published")) not in ("18298", "13307"):
-                _gate_fail(f"unexpected published port {_port}")
-        _mounts = set()
-        for _vol in _svc.get("volumes") or []:
-            if _vol.get("type") != "volume":
-                _gate_fail(f"bind mount is not whitelisted: {_vol}")
-            _mounts.add((_vol.get("source"), _vol.get("target")))
-            for _marker in _PROD_PATH_MARKERS:
-                if _marker in str(_vol.get("source")) or _marker in str(_vol.get("target")):
-                    _gate_fail(f"production/test path in mount: {_vol}")
-        if _mounts != _EXPECTED_MOUNTS[_svc_name]:
-            _gate_fail(f"{_svc_name} mounts {_mounts} != {_EXPECTED_MOUNTS[_svc_name]}")
+    _validate_config(_cfg)
 print("environment gate OK: exact whitelist matched for both compose "
-      "files (project/services/containers/ports/DB env/all volumes)")
+      "files (project/services/containers/ports/DB env incl. DB_HOST/"
+      "DB_PORT/all volumes incl. driver_opts)")
 
 # --- phase 1: baseline seed ---------------------------------------------------
 compose(BASE_YML, "down", "-v")

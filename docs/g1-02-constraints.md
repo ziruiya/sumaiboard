@@ -275,3 +275,115 @@
   消費（M-18 (4)）、④区間別（跨バージョン）管理費・賃料計算
   （M-01）。いずれも本パッケージでは入口を閉鎖するか明示状態で
   返し、静默な近似計算は行わない。
+
+## 8. 返工 R6 の最小修正（GPT 第5ラウンド残余 7 件、-R1-R1-R1-R1）
+
+- 請求生成の全期間カバレッジ（M-01）: charges/generate は精算側
+  （calculate_settlement）と同一の完全カバレッジ守衛を賃貸サービス
+  期間 [first, last] に適用する。lease 条項の effective_to は
+  ここでは包含式（その日まで有効）として扱い、交差するバージョンが
+  あっても期間の一部しか覆わない場合は全体を 422 で拒否し何も
+  書かない。区間別計算は引き続き G1-03 繰延。
+- 変更基準の先行解決（M-03）: create_amendment は effective_date
+  時点で有効な条項バージョン（base_snapshot）を先に解決し、
+  validate_change_fields はそのスナップショットの payee を基準に
+  送金先の帰属を検証する（契約ミラーは使わない）。confirm_amendment
+  も確定時に解決した base_snapshot を渡して再検証する。これにより
+  未来の確定バージョンで payee が A→B に移った後、B の期間では
+  B の送金先のみが受理され、A の送金先は登記・確定の双方で拒否
+  される。最終合成スナップショットの payee と destination の
+  一致はこの検証で担保される。
+- 持分守衛の分流前統一（M-06）: replace_shares は、対象期間に
+  FINALIZED 精算月または CLOSED 月が含まれる場合の守衛を、履歴/
+  未来の分流より前に統一して実行する。existing 持分行が無い
+  首次登記経路でも同じ守衛が走る。守衛が守るのは確定済み事実が
+  消費した持有人構成であり、影響月の持有人集合を完全に従来通り
+  に保つ登記（例: LEGACY_SINGLE の現代表者を単独持有人として
+  初めて登記する無変更の登記）は従来通り可能で、持有人を変える
+  登記のみが拒否される。
+- SKIPPED の共通契約ロック（M-16）: 確定側（confirm_disposition）、
+  domain 側の全量 revalidate（revalidate_confirmed_skipped /
+  revalidate_all_confirmed_skipped）、rental 側の月次失効
+  （g102_invalidate_skipped_month）は、いずれも同一の契約行ロック
+  （management_contracts FOR UPDATE）を取り、その内側で CONFIRMED
+  集合を FOR UPDATE の最新読みで再取得してから失効/確定する。
+  どの交錯順序でも「事実が変わったのに消費可能な CONFIRMED
+  SKIPPED」は残らない。
+- 繰延量の消費資格（M-18）: expense_quantities は、立替義務が
+  未消滅（L_advance_open > 0）かつ元本が回収額を上回る（D_advance
+  > 0）ために L_target への義務減額調整が実際に必要な場合、
+  quantities_status='NOT_CONSUMABLE_DEFERRED' を返す（数値自体は
+  修正しない）。この形状の負の N_new_raw は当該調整の欠落自体が
+  症状であるため DEFERRED が優先し、分割/W_t/T の事実チェーン
+  異常は引き続き NOT_CONSUMABLE_ANOMALY が優先する。
+  disposition_evidence は状態が OK でない liability の金額を
+  一切消費せず、資格状態（anomaly フラグ）のみを証跡に残す。
+- 移行バッチ封印の実装追随（M-32）: §7 で登記した VALIDATED
+  封印意味を実装が満たした。link_file は MIGRATION_BATCH への
+  新規リンクについて、unlink と同じ対象行ロックの下で封印状態を
+  判定し、VALIDATED 以降の追加を 422 で拒否する。解除も従来通り
+  422。DRAFT の間の追加・解除は引き続き可能。
+- 破壊的テスト環境ゲートの完全化（M-39）: ゲートを共有モジュール
+  tests/live/g102_env_gate.py に切り出し、test_g102_migration.py
+  は破壊的操作の前に両 compose ファイルへ適用する。検証には
+  app の実 DB_HOST / DB_PORT が隔離 mysql サービス
+  （127.0.0.1:13307）を指すこと、および全ボリュームの driver /
+  driver_opts / external の拒否（名前が白リスト通りでも local
+  driver の bind で別ディレクトリへ転送する構成は拒否）が
+  含まれる。拒否は引き続き明示的な RuntimeError（assert 不使用）。
+
+## 8. 返工 R6 の最小修正（GPT 第5ラウンド残余 7 件、-R1-R1-R1-R1）
+
+- 請求生成の全期間カバレッジ（M-01）: charges/generate は精算側
+  （calculate_settlement）と同一の完全カバレッジ守衛を賃貸サービス
+  期間 [first, last] に適用する。lease 条項の effective_to は
+  ここでは包含式（その日まで有効）として扱い、交差するバージョンが
+  あっても期間の一部しか覆わない場合は全体を 422 で拒否し何も
+  書かない。区間別計算は引き続き G1-03 繰延。
+- 変更基準の先行解決（M-03）: create_amendment は effective_date
+  時点で有効な条項バージョン（base_snapshot）を先に解決し、
+  validate_change_fields はそのスナップショットの payee を基準に
+  送金先の帰属を検証する（契約ミラーは使わない）。confirm_amendment
+  も確定時に解決した base_snapshot を渡して再検証する。これにより
+  未来の確定バージョンで payee が A→B に移った後、B の期間では
+  B の送金先のみが受理され、A の送金先は登記・確定の双方で拒否
+  される。最終合成スナップショットの payee と destination の
+  一致はこの検証で担保される。
+- 持分守衛の分流前統一（M-06）: replace_shares は、対象期間に
+  FINALIZED 精算月または CLOSED 月が含まれる場合の守衛を、履歴/
+  未来の分流より前に統一して実行する。existing 持分行が無い
+  首次登記経路でも同じ守衛が走る。守衛が守るのは確定済み事実が
+  消費した持有人構成であり、影響月の持有人集合を完全に従来通り
+  に保つ登記（例: LEGACY_SINGLE の現代表者を単独持有人として
+  初めて登記する無変更の登記）は従来通り可能で、持有人を変える
+  登記のみが拒否される。
+- SKIPPED の共通契約ロック（M-16）: 確定側（confirm_disposition）、
+  domain 側の全量 revalidate（revalidate_confirmed_skipped /
+  revalidate_all_confirmed_skipped）、rental 側の月次失効
+  （g102_invalidate_skipped_month）は、いずれも同一の契約行ロック
+  （management_contracts FOR UPDATE）を取り、その内側で CONFIRMED
+  集合を FOR UPDATE の最新読みで再取得してから失効/確定する。
+  どの交錯順序でも「事実が変わったのに消費可能な CONFIRMED
+  SKIPPED」は残らない。
+- 繰延量の消費資格（M-18）: expense_quantities は、立替義務が
+  未消滅（L_advance_open > 0）かつ元本が回収額を上回る（D_advance
+  > 0）ために L_target への義務減額調整が実際に必要な場合、
+  quantities_status='NOT_CONSUMABLE_DEFERRED' を返す（数値自体は
+  修正しない）。この形状の負の N_new_raw は当該調整の欠落自体が
+  症状であるため DEFERRED が優先し、分割/W_t/T の事実チェーン
+  異常は引き続き NOT_CONSUMABLE_ANOMALY が優先する。
+  disposition_evidence は状態が OK でない liability の金額を
+  一切消費せず、資格状態（anomaly フラグ）のみを証跡に残す。
+- 移行バッチ封印の実装追随（M-32）: §7 で登記した VALIDATED
+  封印意味を実装が満たした。link_file は MIGRATION_BATCH への
+  新規リンクについて、unlink と同じ対象行ロックの下で封印状態を
+  判定し、VALIDATED 以降の追加を 422 で拒否する。解除も従来通り
+  422。DRAFT の間の追加・解除は引き続き可能。
+- 破壊的テスト環境ゲートの完全化（M-39）: ゲートを共有モジュール
+  tests/live/g102_env_gate.py に切り出し、test_g102_migration.py
+  は破壊的操作の前に両 compose ファイルへ適用する。検証には
+  app の実 DB_HOST / DB_PORT が隔離 mysql サービス
+  （127.0.0.1:13307）を指すこと、および全ボリュームの driver /
+  driver_opts / external の拒否（名前が白リスト通りでも local
+  driver の bind で別ディレクトリへ転送する構成は拒否）が
+  含まれる。拒否は引き続き明示的な RuntimeError（assert 不使用）。

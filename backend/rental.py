@@ -3210,10 +3210,19 @@ def register_rental_routes(app, connect, require_actor, audit):
         non-empty by construction, so a CONFIRMED SKIPPED for the same
         contract+month is auto-invalidated inside the writing
         transaction -- no operator revalidate call is needed."""
+        # M-16-R1-R1-R1-R1: the COMMON contract-level guard -- the same
+        # management_contracts row lock confirm_disposition takes -- is
+        # acquired first, and the CONFIRMED set is re-read FOR UPDATE
+        # (latest read) inside it, so a fact write and a confirmation
+        # serialize on one lock in either order.
+        db.execute(
+            """SELECT id FROM management_contracts WHERE tenant_id=? AND id=?
+               FOR UPDATE""",
+            (TENANT_ID, contract_id)).fetchone()
         rows = db.execute(
             """SELECT id FROM contract_month_dispositions WHERE tenant_id=?
                AND management_contract_id=? AND period_month=?
-               AND status='CONFIRMED' AND result='SKIPPED'""",
+               AND status='CONFIRMED' AND result='SKIPPED' FOR UPDATE""",
             (TENANT_ID, contract_id, period)).fetchall()
         for row in rows:
             db.execute(
@@ -3316,6 +3325,23 @@ def register_rental_routes(app, connect, require_actor, audit):
                 if not lease_versions:
                     invalid("有効な賃貸条項バージョンが存在しないため請求を生成できません"
                             "（契約ミラー値へのフォールバックは禁止されています）")
+                # M-01-R1-R1-R1-R1: an INTERSECTING version is not enough --
+                # the same full-coverage guard as calculate_settlement is
+                # applied to the lease service period [first, last], where
+                # a version's effective_to is an INCLUSIVE last day here.
+                _cursor = first
+                for _version in lease_versions:
+                    if _version["effective_from"] > _cursor:
+                        break
+                    _vend = (_version["effective_to"] + timedelta(days=1)
+                             if _version["effective_to"] is not None
+                             else last + timedelta(days=1))
+                    if _vend > _cursor:
+                        _cursor = _vend
+                if _cursor <= last:
+                    invalid("有効な賃貸条項バージョンがサービス期間の一部しか"
+                            "覆っていないため請求を生成できません"
+                            "（部分カバレッジでの請求生成は禁止されています）")
                 if len(lease_versions) > 1:
                     invalid("請求期間中に賃貸条項バージョンが切り替わるため、単一バージョン"
                             "計算では請求を生成できません（明示的ブロック：区間別計算は G1-03）")
