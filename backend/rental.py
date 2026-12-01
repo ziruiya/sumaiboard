@@ -477,6 +477,239 @@ TABLE_DEFINITIONS = {
         UNIQUE (tenant_id, management_contract_id, period_month, revision),
         UNIQUE (tenant_id, current_key)
     """,
+    # ---- G1-03 functional layer (spec sumaiboard-g1-03 V1.0, section 13.3 B).
+    # New tables only; existing tables keep their meaning (spec 12.3 / G1-02
+    # 15.4). bank_evidences already exists above (G1-02 section 9.5) and is
+    # EXTENDED by migration v6, not redefined here.
+    "bank_csv_profiles": """
+        bank_code VARCHAR(4) NOT NULL, profile_name VARCHAR(120) NOT NULL,
+        profile_version INT NOT NULL, encoding VARCHAR(16) NOT NULL,
+        header_row_index INT NOT NULL DEFAULT 0, column_mapping JSON NOT NULL,
+        date_format VARCHAR(32) NOT NULL, amount_sign_rule VARCHAR(24) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, bank_code, profile_name, profile_version)
+    """,
+    "utility_tariff_plans": """
+        building_id BIGINT, meter_type VARCHAR(16) NOT NULL,
+        charge_type_id BIGINT NOT NULL, basic_fee_amount BIGINT NOT NULL,
+        unit_price DECIMAL(12,4) NOT NULL, tier_json JSON,
+        rounding_rule VARCHAR(16) NOT NULL DEFAULT 'FLOOR',
+        effective_from DATE, effective_to DATE,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, meter_type, status)
+    """,
+    "utility_meters": """
+        meter_code VARCHAR(40) NOT NULL, unit_id BIGINT NOT NULL,
+        meter_type VARCHAR(16) NOT NULL, serial_number VARCHAR(80),
+        installed_from DATE, installed_to DATE,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, meter_code)
+    """,
+    "meter_readings": """
+        meter_id BIGINT NOT NULL, lease_id BIGINT NOT NULL,
+        meter_type VARCHAR(16) NOT NULL, reading_date DATE NOT NULL,
+        service_month DATE NOT NULL,
+        previous_value DECIMAL(12,3) NOT NULL, current_value DECIMAL(12,3) NOT NULL,
+        tariff_plan_id BIGINT, tariff_snapshot JSON,
+        usage_amount DECIMAL(12,3) NOT NULL, charge_amount BIGINT,
+        charge_id BIGINT, reading_group_id VARCHAR(40) NOT NULL,
+        billing_unit_key VARCHAR(80) NOT NULL, revision INT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        idempotency_key VARCHAR(120) NOT NULL,
+        current_key VARCHAR(80) GENERATED ALWAYS AS
+            (CASE WHEN status NOT IN ('SUPERSEDED','CANCELLED')
+             THEN billing_unit_key END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key), UNIQUE (tenant_id, current_key),
+        INDEX (tenant_id, service_month)
+    """,
+    "bank_statement_files": """
+        fund_account_id BIGINT NOT NULL, profile_id BIGINT,
+        profile_version INT, mapping_hash CHAR(64),
+        file_id BIGINT NOT NULL, file_hash CHAR(64) NOT NULL,
+        period_from DATE NOT NULL, period_to DATE NOT NULL,
+        coverage_from DATE, coverage_to DATE, balance_as_of_date DATE,
+        row_count INT NOT NULL, total_in_amount BIGINT NOT NULL,
+        total_out_amount BIGINT NOT NULL, closing_balance BIGINT,
+        status VARCHAR(20) NOT NULL DEFAULT 'UPLOADED',
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key),
+        UNIQUE (tenant_id, fund_account_id, file_hash),
+        INDEX (tenant_id, status)
+    """,
+    "bank_statement_lines": """
+        statement_file_id BIGINT NOT NULL, row_seq INT NOT NULL,
+        raw_content TEXT NOT NULL, raw_hash CHAR(64) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, statement_file_id, row_seq)
+    """,
+    "bank_statement_line_parses": """
+        statement_line_id BIGINT NOT NULL, parse_revision INT NOT NULL,
+        profile_id BIGINT, profile_version INT, mapping_hash CHAR(64),
+        bank_transaction_ref VARCHAR(80),
+        transaction_date DATE NOT NULL, value_date DATE,
+        direction VARCHAR(8) NOT NULL, amount BIGINT NOT NULL,
+        counterparty_name VARCHAR(200), description VARCHAR(400),
+        balance_after BIGINT, row_hash CHAR(64) NOT NULL,
+        parse_status VARCHAR(16) NOT NULL DEFAULT 'OK',
+        classification VARCHAR(16), judged_by INT, judged_at DATETIME(6),
+        judge_note VARCHAR(400), is_current TINYINT NOT NULL DEFAULT 1,
+        current_key BIGINT GENERATED ALWAYS AS
+            (CASE WHEN is_current = 1 THEN statement_line_id END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, statement_line_id, parse_revision),
+        UNIQUE (tenant_id, current_key)
+    """,
+    "bank_transactions": """
+        fund_account_id BIGINT NOT NULL, bank_transaction_ref VARCHAR(80),
+        transaction_date DATE NOT NULL, value_date DATE,
+        direction VARCHAR(8) NOT NULL, amount BIGINT NOT NULL,
+        counterparty_name VARCHAR(200), description VARCHAR(400),
+        dedup_status VARCHAR(24) NOT NULL DEFAULT 'CLEAN',
+        nature_kind VARCHAR(24), nature_fact_ref VARCHAR(120),
+        payment_id BIGINT, status VARCHAR(16) NOT NULL DEFAULT 'IMPORTED',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, fund_account_id, bank_transaction_ref),
+        INDEX (tenant_id, status), INDEX (tenant_id, transaction_date)
+    """,
+    "bank_transaction_sources": """
+        bank_transaction_id BIGINT NOT NULL, statement_line_id BIGINT NOT NULL,
+        parse_id BIGINT NOT NULL, relation VARCHAR(24) NOT NULL,
+        judged_by INT, judged_at DATETIME(6), judge_note VARCHAR(400),
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, statement_line_id),
+        INDEX (tenant_id, bank_transaction_id)
+    """,
+    "payment_attributions": """
+        payment_id BIGINT NOT NULL, attribution_seq INT NOT NULL,
+        management_contract_id BIGINT,
+        attributed_by INT NOT NULL, basis_kind VARCHAR(24) NOT NULL,
+        basis_detail JSON NOT NULL, accounting_month DATE NOT NULL,
+        occurred_at DATETIME(6) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'EFFECTIVE',
+        supersedes_id BIGINT,
+        current_key BIGINT GENERATED ALWAYS AS
+            (CASE WHEN status = 'EFFECTIVE' THEN payment_id END) STORED,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, payment_id, attribution_seq),
+        UNIQUE (tenant_id, current_key), UNIQUE (tenant_id, idempotency_key)
+    """,
+    "bank_evidence_lines": """
+        evidence_id BIGINT NOT NULL, line_seq INT NOT NULL,
+        bank_reference VARCHAR(120), attempt_id BIGINT,
+        result VARCHAR(16) NOT NULL, actual_amount BIGINT NOT NULL,
+        bank_value_date DATE, accounting_month DATE,
+        bank_fund_fact_ref VARCHAR(120),
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, evidence_id, line_seq)
+    """,
+    "fund_account_reconciliations": """
+        fund_account_id BIGINT NOT NULL, period_month DATE NOT NULL,
+        revision INT NOT NULL, statement_balance BIGINT,
+        balance_method VARCHAR(24), balance_basis JSON,
+        ledger_balance BIGINT NOT NULL, ledger_watermark JSON NOT NULL,
+        bridge_items JSON NOT NULL, difference_amount BIGINT NOT NULL DEFAULT 0,
+        status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        confirmed_by INT, confirmed_at DATETIME(6),
+        current_key VARCHAR(80) GENERATED ALWAYS AS
+            (CASE WHEN status <> 'INVALIDATED'
+             THEN CONCAT(fund_account_id, ':', LEFT(period_month, 7)) END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, fund_account_id, period_month, revision),
+        UNIQUE (tenant_id, current_key)
+    """,
+    "advance_obligation_reductions": """
+        obligation_id BIGINT NOT NULL, amount BIGINT NOT NULL,
+        accounting_month DATE NOT NULL, source_kind VARCHAR(32) NOT NULL,
+        source_id BIGINT NOT NULL, reason TEXT,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key),
+        INDEX (tenant_id, obligation_id)
+    """,
+    "management_fee_repayments": """
+        credit_id BIGINT NOT NULL, amount BIGINT NOT NULL,
+        fund_account_id BIGINT NOT NULL, status VARCHAR(20) NOT NULL DEFAULT 'INITIATED',
+        initiated_by INT NOT NULL, approved_by INT, evidence_ref VARCHAR(255),
+        fund_ledger_entry_id BIGINT, movement_id BIGINT,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key),
+        INDEX (tenant_id, credit_id, status)
+    """,
+    "remittance_differences": """
+        obligation_id BIGINT NOT NULL, attempt_id BIGINT,
+        amount BIGINT NOT NULL, kind VARCHAR(24) NOT NULL DEFAULT 'RETURN_SHORTFALL',
+        status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+        bearer VARCHAR(24), resolution_note TEXT, resolved_by INT,
+        resolved_at DATETIME(6), evidence_ref VARCHAR(255),
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, obligation_id, status)
+    """,
+    "g103_cutover_transitions": """
+        domain VARCHAR(24) NOT NULL, scope_ref VARCHAR(80) NOT NULL DEFAULT 'global',
+        from_state VARCHAR(16) NOT NULL, to_state VARCHAR(16) NOT NULL,
+        reason TEXT, actor_id INT, first_month DATE,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, domain, scope_ref)
+    """,
+    "expense_payment_instructions": """
+        instruction_code VARCHAR(40) NOT NULL, payee_party_id BIGINT NOT NULL,
+        payer_fund_source VARCHAR(24) NOT NULL, fund_account_id BIGINT,
+        scheduled_date DATE NOT NULL, total_amount BIGINT NOT NULL DEFAULT 0,
+        status VARCHAR(20) NOT NULL DEFAULT 'DRAFT',
+        submitted_by INT, submitted_at DATETIME(6),
+        approved_by INT, approved_at DATETIME(6),
+        rejected_reason TEXT, cancelled_by INT, cancelled_reason TEXT,
+        payee_snapshot JSON NOT NULL, version_hash CHAR(64) NOT NULL,
+        payment_group_id VARCHAR(80), idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, instruction_code), UNIQUE (tenant_id, idempotency_key)
+    """,
+    "expense_payment_instruction_lines": """
+        instruction_id BIGINT NOT NULL, liability_id BIGINT NOT NULL,
+        amount BIGINT NOT NULL, fund_source_kind VARCHAR(16) NOT NULL,
+        reservation_id BIGINT, status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+        executed_amount BIGINT NOT NULL DEFAULT 0,
+        source_allocation_id BIGINT, source_refund_id BIGINT,
+        bank_evidence_ref VARCHAR(120), executed_at DATETIME(6),
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, instruction_id), INDEX (tenant_id, liability_id)
+    """,
+    "tenant_refund_records": """
+        source_payment_id BIGINT NOT NULL, amount BIGINT NOT NULL,
+        payee_snapshot JSON NOT NULL, approved_by INT NOT NULL,
+        evidence_ref VARCHAR(120), ledger_entry_id BIGINT,
+        status VARCHAR(16) NOT NULL DEFAULT 'APPROVED',
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key),
+        INDEX (tenant_id, source_payment_id)
+    """,
+    "fund_transfer_instructions": """
+        instruction_code VARCHAR(40) NOT NULL,
+        from_account_id BIGINT NOT NULL, to_account_id BIGINT NOT NULL,
+        amount BIGINT NOT NULL, fund_category VARCHAR(32),
+        management_contract_id BIGINT, reason VARCHAR(500) NOT NULL,
+        business_ref VARCHAR(120), cross_nature TINYINT NOT NULL DEFAULT 0,
+        status VARCHAR(20) NOT NULL DEFAULT 'INSTRUCTED',
+        transaction_group_id VARCHAR(80) NOT NULL,
+        confirmed_by INT, confirmed_at DATETIME(6),
+        out_funds_date DATE, in_funds_date DATE,
+        out_entry_id BIGINT, in_entry_id BIGINT,
+        out_bank_transaction_id BIGINT, in_bank_transaction_id BIGINT,
+        out_evidence_file_id BIGINT, in_evidence_file_id BIGINT,
+        idempotency_key VARCHAR(120) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, instruction_code), UNIQUE (tenant_id, idempotency_key),
+        UNIQUE (tenant_id, transaction_group_id),
+        INDEX (tenant_id, status)
+    """,
 }
 
 RELATIONSHIPS = {
@@ -621,6 +854,69 @@ RELATIONSHIPS = {
     "contract_month_dispositions": {
         "management_contract_id": "management_contracts", "settlement_id": "owner_settlements",
         "registered_by": "users", "confirmed_by": "users",
+    },
+    # G1-03 functional layer relationships (FK generation only; user columns
+    # follow the existing "users" convention).
+    "bank_csv_profiles": {},
+    "utility_tariff_plans": {
+        "building_id": "buildings", "charge_type_id": "charge_types",
+    },
+    "utility_meters": {"unit_id": "units"},
+    "meter_readings": {
+        "meter_id": "utility_meters", "lease_id": "leases",
+        "tariff_plan_id": "utility_tariff_plans", "charge_id": "rent_charges",
+    },
+    "bank_statement_files": {
+        "fund_account_id": "fund_accounts", "profile_id": "bank_csv_profiles",
+        "file_id": "stored_files",
+    },
+    "bank_statement_lines": {"statement_file_id": "bank_statement_files"},
+    "bank_statement_line_parses": {
+        "statement_line_id": "bank_statement_lines",
+        "profile_id": "bank_csv_profiles", "judged_by": "users",
+    },
+    "bank_transactions": {
+        "fund_account_id": "fund_accounts", "payment_id": "payments",
+    },
+    "bank_transaction_sources": {
+        "bank_transaction_id": "bank_transactions",
+        "statement_line_id": "bank_statement_lines",
+        "parse_id": "bank_statement_line_parses", "judged_by": "users",
+    },
+    "payment_attributions": {
+        "payment_id": "payments",
+        "management_contract_id": "management_contracts",
+        "attributed_by": "users", "supersedes_id": "payment_attributions",
+    },
+    "bank_evidence_lines": {
+        "evidence_id": "bank_evidences", "attempt_id": "remittance_attempts",
+    },
+    "fund_account_reconciliations": {
+        "fund_account_id": "fund_accounts", "confirmed_by": "users",
+    },
+    "expense_payment_instructions": {
+        "payee_party_id": "parties", "fund_account_id": "fund_accounts",
+        "submitted_by": "users", "approved_by": "users", "cancelled_by": "users",
+    },
+    "expense_payment_instruction_lines": {
+        "instruction_id": "expense_payment_instructions",
+        "liability_id": "expense_liabilities",
+        "reservation_id": "expense_reservations",
+        "source_allocation_id": "payment_allocations",
+        "source_refund_id": "expense_payments",
+    },
+    "tenant_refund_records": {
+        "source_payment_id": "payments", "approved_by": "users",
+        "ledger_entry_id": "fund_ledger_entries",
+    },
+    "fund_transfer_instructions": {
+        "from_account_id": "fund_accounts", "to_account_id": "fund_accounts",
+        "management_contract_id": "management_contracts",
+        "confirmed_by": "users",
+        "out_entry_id": "fund_ledger_entries", "in_entry_id": "fund_ledger_entries",
+        "out_bank_transaction_id": "bank_transactions",
+        "in_bank_transaction_id": "bank_transactions",
+        "out_evidence_file_id": "stored_files", "in_evidence_file_id": "stored_files",
     },
 }
 
@@ -1648,6 +1944,187 @@ def g102_assert_share_gate(db, contract_id, start, end):
             raise HTTPException(422, f"部屋 {row['unit_id']}: {violation}")
 
 
+# ---------------------------------------------------------------------------
+# G1-03 migration v6 (spec sumaiboard-g1-03 V1.0 sections 2/3/4/6/8/11/13.3).
+# The sixteen functional-layer tables are declared in TABLE_DEFINITIONS and
+# created by the RENTAL_SCHEMA executescript on every startup (fresh and
+# upgrade paths converge); this migration adds ONLY the additive columns on
+# pre-existing tables, guarded by information_schema exactly like v3/v5, so
+# it is idempotent and re-entrant. No column is dropped, renamed or
+# redefined, and the v5 gate verify_and_extend_g102 is untouched.
+# ---------------------------------------------------------------------------
+G103_NEW_TABLES = (
+    "bank_csv_profiles", "utility_tariff_plans", "utility_meters",
+    "meter_readings", "bank_statement_files", "bank_statement_lines",
+    "bank_statement_line_parses", "bank_transactions",
+    "bank_transaction_sources", "payment_attributions",
+    "bank_evidence_lines", "fund_account_reconciliations",
+    "expense_payment_instructions", "expense_payment_instruction_lines",
+    "tenant_refund_records", "fund_transfer_instructions",
+)
+
+G103_ADDED_COLUMNS = (
+    # section 13.3 B2 functional columns on pre-existing tables.
+    ("remittance_attempts", "attempt_amount", "attempt_amount BIGINT NULL"),
+    ("month_closes", "origin_period_status",
+     "origin_period_status VARCHAR(16) NULL"),
+    ("month_closes", "origin_scope_ref", "origin_scope_ref VARCHAR(120) NULL"),
+    ("fund_accounts", "remitter_code", "remitter_code VARCHAR(10) NULL"),
+    ("remittance_batches", "exposed_at", "exposed_at DATETIME(6) NULL"),
+    ("remittance_batches", "exposed_by", "exposed_by INT NULL"),
+    # bank_evidences exists since G1-02 (section 9.5 interface); G1-03
+    # section 8.5 fixes its recording fields additively.
+    ("bank_evidences", "recorded_by", "recorded_by INT NULL"),
+    ("bank_evidences", "recorded_at", "recorded_at DATETIME(6) NULL"),
+    ("bank_evidences", "summary", "summary JSON NULL"),
+)
+
+
+def add_g103_schema(db):
+    """G1-03 migration v6: additive columns only (guarded, idempotent)."""
+    for table, column, definition in G103_ADDED_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+
+# ---------------------------------------------------------------------------
+# G1-03 migration v7 (batch B3, sections 5/6/7 + carryover items 3/4):
+# the independent non-cash obligation-reduction fact chain (carryover 3),
+# the management-fee repayment workflow carrier (section 5.4), and the
+# SUPPLEMENTARY settlement columns frozen in G1-02 section 9.2/9.3.
+# Additive only, guarded and idempotent exactly like v6.
+# ---------------------------------------------------------------------------
+G103_B3_TABLES = ("advance_obligation_reductions", "management_fee_repayments")
+
+G103_B3_COLUMNS = (
+    ("owner_settlements", "original_settlement_id",
+     "original_settlement_id BIGINT NULL"),
+    ("owner_settlements", "supplementary_seq",
+     "supplementary_seq INT NULL"),
+    ("owner_settlements", "origin_period", "origin_period DATE NULL"),
+    ("owner_settlements", "accounting_month", "accounting_month DATE NULL"),
+)
+
+
+def add_g103_b3_schema(db):
+    """G1-03 migration v7: additive columns only (guarded, idempotent)."""
+    for table, column, definition in G103_B3_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+def verify_g103_b3_schema(db):
+    """Startup gate for the v7 objects (same discipline as v6)."""
+    missing = []
+    for table in G103_B3_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,),
+        ).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    for table, column, _definition in G103_B3_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-03 migration v7 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# G1-03 migration v8 (batch B4, sections 8/9/10/11/12 + F carryovers):
+# remittance execution columns (obligation account link + idempotency key,
+# batch lifecycle), zeng name-kana columns, and the two B4 fact tables
+# declared in TABLE_DEFINITIONS (remittance_differences,
+# g103_cutover_transitions). Additive only, guarded and idempotent.
+# ---------------------------------------------------------------------------
+G103_B4_TABLES = ("remittance_differences", "g103_cutover_transitions")
+
+G103_B4_COLUMNS = (
+    ("remittance_obligations", "fund_account_id",
+     "fund_account_id BIGINT NULL"),
+    ("remittance_obligations", "idempotency_key",
+     "idempotency_key VARCHAR(120) NULL"),
+    ("remittance_obligations", "frozen_at", "frozen_at DATETIME(6) NULL"),
+    ("remittance_batches", "batch_code", "batch_code VARCHAR(60) NULL"),
+    ("remittance_batches", "fund_account_id",
+     "fund_account_id BIGINT NULL"),
+    ("remittance_batches", "file_id", "file_id BIGINT NULL"),
+    ("remittance_batches", "generated_by", "generated_by INT NULL"),
+    ("remittance_batches", "batch_status", "batch_status VARCHAR(24) NULL"),
+    ("remittance_batches", "transfer_date", "transfer_date DATE NULL"),
+    ("remittance_batches", "version_hash", "version_hash CHAR(64) NULL"),
+    ("remittance_batches", "created_by_user", "created_by_user INT NULL"),
+    ("remittance_batches", "approved_by", "approved_by INT NULL"),
+    ("remittance_batches", "approved_at", "approved_at DATETIME(6) NULL"),
+    ("remittance_batches", "submitted_at", "submitted_at DATETIME(6) NULL"),
+    ("remittance_batches", "submitted_by", "submitted_by INT NULL"),
+    ("remittance_attempts", "row_no", "row_no INT NULL"),
+    ("fund_accounts", "bank_name_kana", "bank_name_kana VARCHAR(30) NULL"),
+    ("fund_accounts", "branch_name_kana",
+     "branch_name_kana VARCHAR(30) NULL"),
+    ("fund_accounts", "remitter_name_kana",
+     "remitter_name_kana VARCHAR(40) NULL"),
+    ("remittance_destinations", "bank_name_kana",
+     "bank_name_kana VARCHAR(30) NULL"),
+    ("remittance_destinations", "branch_name_kana",
+     "branch_name_kana VARCHAR(30) NULL"),
+)
+
+
+def add_g103_b4_schema(db):
+    """G1-03 migration v8: additive columns only (guarded, idempotent)."""
+    for table, column, definition in G103_B4_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+def verify_g103_b4_schema(db):
+    """Startup gate for the v8 objects (same discipline as v6/v7)."""
+    missing = []
+    for table in G103_B4_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,),
+        ).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    for table, column, _definition in G103_B4_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-03 migration v8 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
+def verify_g103_schema(db):
+    """G1-03 own startup verification (additive to the v5 gate): every
+    functional-layer table and every v6 column must be present, otherwise
+    startup refuses instead of serving a half-migrated schema. Idempotent;
+    reconciles nothing, verifies only."""
+    missing = []
+    for table in G103_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,),
+        ).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    for table, column, _definition in G103_ADDED_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-03 migration v6 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -1658,7 +2135,10 @@ def ensure_rental_schema(db):
     applied = {row["version"] for row in db.execute("SELECT version FROM rental_schema_migrations")}
     for version, migrate in ((1, None), (2, widen_rental_columns),
                              (3, add_g102_columns), (4, backfill_g102),
-                             (5, verify_and_extend_g102)):
+                             (5, verify_and_extend_g102),
+                             (6, add_g103_schema),
+                             (7, add_g103_b3_schema),
+                             (8, add_g103_b4_schema)):
         if version in applied:
             continue
         if migrate:
@@ -1672,6 +2152,11 @@ def ensure_rental_schema(db):
     # ran inside the migrations table, so a post-migration tamper was
     # never detected and the refusal test could pass spuriously.)
     verify_and_extend_g102(db)
+    # G1-03: same startup-gate discipline for the v6 objects (own verifier,
+    # additive only; the v5 gate above is not modified).
+    verify_g103_schema(db)
+    verify_g103_b3_schema(db)
+    verify_g103_b4_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):
@@ -2249,7 +2734,7 @@ def register_rental_routes(app, connect, require_actor, audit):
     occupancy_states = ("VACANT", "APPLYING", "CONTRACTING", "OCCUPIED", "TERMINATION_PENDING")
     choices = {
         "party_type": ("individual", "company"),
-        "calculation_basis": ("CASH_COLLECTED",),
+        "calculation_basis": ("CASH_COLLECTED", "CONTRACT_RENT"),
         "rounding_rule": ("FLOOR",),
         "acquisition_channel": ("OWN_SALE", "OTHER_PURCHASE", "INHERITANCE", "MANAGEMENT_TRANSFER", "OTHER"),
         "deposit_custodian": ("COMPANY", "OWNER", "OTHER"),
@@ -2375,7 +2860,7 @@ def register_rental_routes(app, connect, require_actor, audit):
                     value = json.dumps(value)
             if not valid or (key in choices and value not in choices[key]):
                 if key == "calculation_basis":
-                    invalid("計算基準には実収納基準（CASH_COLLECTED）を指定してください")
+                    invalid("計算基準には CASH_COLLECTED または CONTRACT_RENT を指定してください")
                 invalid(f"入力値が正しくありません（{key}）")
             if table == "buildings" and key == "status" and value not in {"ACTIVE", "INACTIVE"}:
                 invalid("建物の状態が正しくありません")
@@ -3385,9 +3870,13 @@ def register_rental_routes(app, connect, require_actor, audit):
                     invalid("有効な賃貸条項バージョンがサービス期間の一部しか"
                             "覆っていないため請求を生成できません"
                             "（部分カバレッジでの請求生成は禁止されています）")
-                if len(lease_versions) > 1:
-                    invalid("請求期間中に賃貸条項バージョンが切り替わるため、単一バージョン"
-                            "計算では請求を生成できません（明示的ブロック：区間別計算は G1-03）")
+                # G1-03 carryover 5: a mid-period terms-version switch no
+                # longer blocks billing. The service period is split on
+                # the versions' HALF-OPEN intervals [effective_from,
+                # effective_to) -- the same segmentation convention the
+                # section 5 management-fee engine uses on the contract
+                # side -- and each segment is priced with ITS version's
+                # snapshot, then summed into the single monthly charge.
                 lease_snapshot = lease_versions[0]["terms_snapshot"]
                 lease_snapshot = (json.loads(lease_snapshot)
                                   if isinstance(lease_snapshot, (str, bytes))
@@ -3411,9 +3900,32 @@ def register_rental_routes(app, connect, require_actor, audit):
                     reasons[contract] += len(pending)
                     continue
                 for charge_type in pending:
-                    amount = lease["rent_amount" if charge_type["charge_code"] == "RENT" else "common_fee_amount"]
-                    if lease["proration_rule"] == "ACTUAL_DAYS_FLOOR":
-                        amount = amount * ((last - first).days + 1) // last_day.day
+                    amount_key = "rent_amount" if charge_type["charge_code"] == "RENT" else "common_fee_amount"
+                    if len(lease_versions) == 1:
+                        amount = lease[amount_key]
+                        if lease["proration_rule"] == "ACTUAL_DAYS_FLOOR":
+                            amount = amount * ((last - first).days + 1) // last_day.day
+                    else:
+                        amount = 0
+                        for _version in lease_versions:
+                            _seg_first = max(first, _version["effective_from"])
+                            _seg_end_exclusive = _version["effective_to"] or (last + timedelta(days=1))
+                            _seg_last = min(last, _seg_end_exclusive - timedelta(days=1))
+                            if _seg_first > _seg_last:
+                                continue
+                            _snap = _version["terms_snapshot"]
+                            _snap = (json.loads(_snap)
+                                     if isinstance(_snap, (str, bytes)) else _snap)
+                            _monthly = lease[amount_key]
+                            if isinstance(_snap, dict) and _snap.get(amount_key) is not None:
+                                _monthly = _snap[amount_key]
+                            _seg_days = (_seg_last - _seg_first).days + 1
+                            if lease["proration_rule"] == "ACTUAL_DAYS_FLOOR":
+                                amount += _monthly * _seg_days // last_day.day
+                            elif _seg_first == first and _seg_last == last:
+                                amount += _monthly
+                            else:
+                                amount += _monthly * _seg_days // last_day.day
                     values = charge_values(lease, contract, charge_type, month, amount, "MONTHLY_RECURRING", first, last)
                     if values is None:
                         reasons["NO_CHARGE_RULE"] += 1

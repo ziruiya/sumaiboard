@@ -928,7 +928,13 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 # read-only and untouched. The conversion machinery below
                 # (fact_resolution / conversion_usage / check_cumulative)
                 # is retained for G1-03 but is unreachable from this API.
-                invalid("資金性質変換は本バッチでは無効です（G1-03 で再設計）")
+                # G1-03 B1: cross-nature conversions are owned by the
+                # G1-03 engine (single semantics; this endpoint keeps
+                # refusing them and points at the owning endpoint).
+                invalid("資金性質変換は本バッチでは無効です。"
+                        "跨性质转换は G1-03 引擎で承接します"
+                        "（POST /api/rental/g103/transfers で指示を起票し、"
+                        "executive 確認後に発生登記してください）")
             ref = values.get("business_ref")
             ref_match = re.fullmatch(
                 r"(SETTLEMENT|DEDUCTION|ACCRUAL):([0-9]+)",
@@ -2749,18 +2755,24 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
         return settled + int(lines["s"])
 
     def obligation_reduction_fact(db, obligation, as_of=None):
-        """M-18-R1-R1-R1 (option 2): fund_ledger_entries are NOT a legal
-        source of obligation reductions. Spec 7.4 (1) settles an
-        obligation through settlement ADJUSTMENT lines and actual
-        repayment fund entries (obligation_settled_fact); the reduction
-        of the obligation ITSELF towards L_target has no non-fund fact
-        carrier in the current schema, so the fund-entry source is
-        WITHDRAWN (zero) and L_target auto-adjustment consumption is
-        DEFERRED to G1-03 (registered in docs/g1-02-constraints.md).
-        An OUT fund entry can therefore no longer伪装 a non-cash
-        obligation adjustment. The obligation amount column stays
-        immutable."""
-        return 0
+        """G1-03 carryover 3 (M-18 closed): the reduction of an obligation
+        ITSELF towards L_target is carried by the INDEPENDENT non-cash
+        fact chain advance_obligation_reductions (migration v7) -- never
+        by fund_ledger_entries. An OUT fund entry still cannot masquerade
+        as a non-cash obligation adjustment: fund entries settle an
+        obligation only through obligation_settled_fact. The obligation
+        amount column stays immutable; reductions are signed facts
+        (amount > 0 = reduction magnitude) bounded by accounting month."""
+        bound = " AND accounting_month<=?" if as_of else ""
+        params = [TENANT_ID, obligation["id"]]
+        if as_of:
+            params.append(as_of)
+        row = db.execute(
+            f"""SELECT COALESCE(SUM(amount),0) AS s
+                FROM advance_obligation_reductions
+                WHERE tenant_id=? AND obligation_id=?{bound}""",
+            tuple(params)).fetchone()
+        return int(row["s"])
 
     def expense_quantities(db, liability, as_of=None):  # noqa: F811
         """Spec 7.4 quantities for one liability, recomputed from facts.
@@ -2947,6 +2959,13 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
             settled_total += settled
             advance_open += int(obligation["amount"]) - settled - reduction
         recovered -= settled_total
+        # G1-03 carryover 3: L_target is now computed FORMALLY from the
+        # fact chains (frozen section 7.4 (1): L_target = max(0, R-P-T)).
+        # The recorded reduction facts are consumed above; whatever part
+        # of the open obligation still exceeds L_target is a PENDING
+        # reduction -- only that remainder keeps the DEFERRED status.
+        l_target = max(0, recovered - principal - t_balance)
+        pending_reduction = max(0, advance_open - l_target)
         unfulfilled = confirmed - fulfilled
         n_value = unfulfilled - reserved_q
         n_new_raw = n_value - wt - t_balance
@@ -2978,12 +2997,21 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
                 "NOT_CONSUMABLE_ANOMALY"
                 if (wt_anomaly or t_anomaly or split_anomaly)
                 else "NOT_CONSUMABLE_DEFERRED"
-                if (advance_open > 0
-                    and principal - recovered + advance_open + t_balance > 0)
+                if pending_reduction > 0
                 else "NOT_CONSUMABLE_ANOMALY"
                 if n_new_raw < 0
                 else "OK"),
-            "L_reduction_status": "DEFERRED_G1_03",
+            # A reversal without split amounts (Split_anomaly) leaves
+            # the R / W_t attribution of the reversal indeterminate, so
+            # the recovered-amount reduction feeding L_target cannot be
+            # formally fixed either: that component stays DEFERRED
+            # until the split is resolved by facts (M-18 R5-18e).
+            "L_reduction_status": (
+                "DEFERRED_G1_03"
+                if pending_reduction > 0 or split_anomaly
+                else "FACT_CHAIN_G1_03"),
+            "L_target": l_target,
+            "L_pending_reduction": pending_reduction,
             "P_principal": principal, "R_recovered_advance": recovered,
             "L_advance_open": advance_open,
             "D_advance": principal - recovered + advance_open + t_balance,

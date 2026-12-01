@@ -36,6 +36,7 @@ from backend.deployment_context import (
 from backend.pdf_export import PDF_TEMPLATE_VERSION, build_pdf_isolated
 from backend import rental
 from backend import domain_g102
+from backend import domain_g103
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,7 +54,7 @@ DB_CONFIG = {
 REFERRAL_STORAGE_DIR = Path(os.getenv(
     "REFERRAL_STORAGE_DIR", "/app/private_storage/referral-documents"
 ))
-APP_VERSION = os.getenv("APP_VERSION", "3.2.0").strip() or "3.2.0"
+APP_VERSION = os.getenv("APP_VERSION", "3.3.0").strip() or "3.3.0"
 MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
@@ -8271,6 +8272,25 @@ def ops_status_detail(request: Request):
 
 rental.register_rental_routes(app, connect, require_actor, audit)
 domain_g102.register_g102_routes(app, connect, require_actor, audit, normalize_role=_normalized_role)
+
+
+def _g103_step_up_check(request: Request) -> bool:
+    """G1-03 section 2.1 reveal: the step-up is valid for THIS request
+    only -- a successful check consumes it (clears step_up_at), so the
+    next reveal needs a fresh step-up authentication."""
+    with connect() as db:
+        session = _session_row(db, request)
+        if not _step_up_valid(session):
+            return False
+        db.execute("UPDATE auth_sessions SET step_up_at=NULL WHERE id=?",
+                   (session["session_id"],))
+        db.commit()
+        return True
+
+
+domain_g103.register_g103_routes(app, connect, require_actor, audit,
+                                 normalize_role=_normalized_role,
+                                 step_up_check=_g103_step_up_check)
 
 
 @app.get("/api/rental/g102/fund-accounts/{account_id}/reveal")
