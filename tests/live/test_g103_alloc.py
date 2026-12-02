@@ -460,24 +460,42 @@ finance.call("POST", f"{G103}/payments/{p6}/attributions", {
     "basis_detail": {"note": "返還テスト"}})
 status, body = finance.call("POST", f"{G103}/tenant-refunds", {
     "source_payment_id": p6, "amount": 25000,
-    "payee_snapshot": {"name": "ダレカ"}, "approved_by": 4})
+    "payee_snapshot": {"name": "ダレカ"}})
 check("A38 refund above the unallocated remainder is rejected (cumulative cap)",
       status == 422, str(body)[:200])
-status, body = finance.call("POST", f"{G103}/tenant-refunds", {
+# M-33 (RW-3): approval is a real executive action, never a supplied
+# user id. A draft created by the executive cannot be self-approved.
+status, body = exec1.call("POST", f"{G103}/tenant-refunds", {
     "source_payment_id": p6, "amount": 15000,
-    "payee_snapshot": {"name": "ダレカ"}, "approved_by": 3})
-check("A39 approver must differ from the drafter and be executive",
+    "payee_snapshot": {"name": "ダレカ"}})
+self_draft = body["id"] if status == 201 else 0
+status, body = exec1.call("POST",
+                          f"{G103}/tenant-refunds/{self_draft}/approve", {})
+check("A39 approver must differ from the drafter (self-approval rejected)",
       status == 422, str(body)[:200])
+finance.call("POST", f"{G103}/tenant-refunds/{self_draft}/cancel",
+             {"reason": "A39 self-draft cleanup"})
 status, body = finance.call("POST", f"{G103}/tenant-refunds", {
     "source_payment_id": p6, "amount": 15000,
-    "payee_snapshot": {"name": "ダレカ"}, "approved_by": 4})
+    "payee_snapshot": {"name": "ダレカ"}})
 refund_id = body["id"]
-check("A40 refund record APPROVED (15000)", status == 201
-      and body["status"] == "APPROVED", str(body)[:200])
+check("A40a refund is created as DRAFT by the drafter (no approval yet)",
+      status == 201 and body["status"] == "DRAFT"
+      and body["approved_by"] is None, str(body)[:200])
+status, body = exec1.call("POST",
+                          f"{G103}/tenant-refunds/{refund_id}/approve", {})
+_snap = body.get("approval_snapshot") if status == 200 else None
+if isinstance(_snap, str):
+    _snap = json.loads(_snap)
+check("A40 refund record APPROVED by the executive's own action (15000)",
+      status == 200 and body["status"] == "APPROVED"
+      and body["approved_by"] == 4
+      and _snap["amount"] == 15000
+      and _snap["drafter"] == 3, str(body)[:240])
 status, body = finance.call("POST", f"{G103}/tenant-refunds", {
     "source_payment_id": p6, "amount": 10000,
-    "payee_snapshot": {"name": "ダレカ"}, "approved_by": 4})
-check("A41 second refund pushing the cumulative total over the remainder is rejected",
+    "payee_snapshot": {"name": "ダレカ"}})
+check("A41 second refund pushing the cumulative total over the remainder is rejected (approved occupation counts)",
       status == 422, str(body)[:200])
 status, body = finance.call("POST", f"{G103}/tenant-refunds/{refund_id}/execute",
                             {"evidence_bank_transaction_id": 1})
@@ -515,17 +533,27 @@ check("A45 executed refund is listed with its evidence reference",
       executed["status"] == "EXECUTED", str(executed)[:200])
 
 # --- opening attribution sync (service-layer migration) -------------------------
-legacy_payment = int(sql(f"""SELECT id FROM payments
-                             WHERE management_contract_id={CONTRACT}
-                               AND id NOT IN (SELECT payment_id FROM payment_attributions)
-                             LIMIT 1""") or 0)
+# RW-6 / M-16 correction (reply-17 item 2): the old A46 escaped through
+# "legacy_payment == 0 or ..." whenever the seed happened to contain no
+# unattributed cached payment, asserting nothing. The fixture is now
+# DETERMINISTIC: a legacy payment (cached contract, no attribution row)
+# is inserted for OTHER_CONTRACT and the sync must attribute exactly it.
+sql(f"""INSERT INTO payments
+        (tenant_id, payment_code, received_date, amount, payer_name,
+         payment_source, fund_account_id, management_contract_id,
+         idempotency_key, status)
+        VALUES (1, 'A46-LEGACY-1', '2026-11-10', 12345,
+                'A46 legacy fixture', 'BANK', {account_id},
+                {OTHER_CONTRACT}, 'a46-legacy-1', 'UNALLOCATED')""")
+legacy_payment = int(sql(
+    "SELECT id FROM payments WHERE payment_code='A46-LEGACY-1'"))
 status, body = finance.call("POST", f"{G103}/attributions/sync-opening", {})
 created = body["created"]
 status2, body2 = finance.call("POST", f"{G103}/attributions/sync-opening", {})
 check("A46 opening attribution sync is idempotent",
       status == 200 and status2 == 200 and body2["created"] == 0
-      and (legacy_payment == 0 or sql(
-          f"SELECT basis_kind FROM payment_attributions WHERE payment_id={legacy_payment} LIMIT 1") == "OPENING"),
+      and created >= 1
+      and sql(f"SELECT basis_kind FROM payment_attributions WHERE payment_id={legacy_payment} LIMIT 1") == "OPENING",
       f"created={created} again={body2.get('created')}")
 
 print()

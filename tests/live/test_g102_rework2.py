@@ -531,8 +531,8 @@ if status == 201:
                  {"action": "validate"})
     status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
                               {"action": "post"})
-    check("R2C13 correction does NOT post in this batch (M-14-R1-R1-R1 closure)",
-          status == 422 and "G1-03" in detail(body), f"{status} {body}")
+    check("R2C13 correction without a domain reversal fact does NOT post (M-17: FAILED verification, batch atomic)",
+          status == 422 and "FAILED" in detail(body), f"{status} {body}")
     # Now create the real domain correction fact and land the correction
     # item on it.
     sql(f"""INSERT INTO management_fee_accruals (tenant_id, management_contract_id,
@@ -555,19 +555,19 @@ if status == 201:
              WHERE id={cit['id']}""")
     status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
                               {"action": "post"})
-    check("R2C13b correction STILL does not post even with the domain reversal fact (M-14-R1-R1-R1 closure)",
-          status == 422 and "G1-03" in detail(body), f"{status} {body}")
+    check("R2C13b correction posts once the real domain reversal fact backs it (M-17 implemented)",
+          status == 200 and body.get("status") == "POSTED", f"{status} {body}")
     cit_state = sql(f"SELECT result FROM migration_batch_items WHERE id={cit['id']}")
-    check("R2C13c correction item stays PENDING, no partial posting",
-          cit_state == "PENDING", cit_state)
+    check("R2C13c correction item is POSTED with its verified amount",
+          cit_state == "POSTED", cit_state)
     status, body = exec2.call("POST", f"/api/rental/g102/migration-batches/{abatch_id}/transition",
                               {"action": "reverse", "reversal_approval_ref": "AP-R2",
                                "correction_facts": {str(ait["id"]): cit["id"]}})
-    check("R2C14 reverse cannot proceed while the correction is unposted (M-14-R1-R1-R1)",
-          status == 422, f"{status} {body}")
+    check("R2C14 reverse proceeds with the posted correction fact bound (M-17)",
+          status == 200 and body.get("status") == "REVERSED", f"{status} {body}")
     state = sql(f"SELECT result FROM migration_batch_items WHERE id={ait['id']}")
-    check("R2C15 original item stays POSTED (its correction is deferred to G1-03)",
-          state == "POSTED", state)
+    check("R2C15 original item is REVERSED through its correction fact",
+          state == "REVERSED", state)
 
 # ===========================================================================
 # R2-F: files / links (M-27, M-31, M-32, M-33)

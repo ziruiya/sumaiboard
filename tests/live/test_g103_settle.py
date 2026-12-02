@@ -542,9 +542,18 @@ status, body = finance.call("POST",
                              "idempotency_key": "stl3-repay-1"})
 repay3 = body["id"]
 exec1.call("POST", f"{G103}/management-fee-repayments/{repay3}/approve", {})
+sql(f"""INSERT INTO bank_transactions
+        (tenant_id, fund_account_id, transaction_date, direction,
+         amount, counterparty_name, dedup_status, status,
+         created_by, updated_by)
+        VALUES (1, {account_id}, '2026-11-25', 'OUT', 1250,
+                '振替', 'CLEAN', 'IMPORTED', 4, 4)""")
+stl_repay_out = int(sql("SELECT MAX(id) FROM bank_transactions "
+                        f"WHERE fund_account_id={account_id} "
+                        "AND direction='OUT'"))
 status, body = finance.call("POST",
                             f"{G103}/management-fee-repayments/{repay3}/confirm",
-                            {"evidence_ref": "BANK_TXN:STL3"})
+                            {"evidence_ref": f"banktxn:{stl_repay_out}"})
 check("S14 credit fully repaid before finalize", status == 200, str(body)[:200])
 status, body = finance.call("POST", f"{G103}/settlements/{stl3}/finalize", {})
 check("S15 finalize now fails (source fact changed after approval)",
@@ -637,9 +646,19 @@ finance.call("POST", f"{G103}/payment-instructions/{ins5}/submit", {})
 exec1.call("POST", f"{G103}/payment-instructions/{ins5}/approve", {})
 line5 = body["lines"][0]["id"] if "lines" in body else int(sql(
     f"SELECT id FROM expense_payment_instruction_lines WHERE instruction_id={ins5}"))
+sql(f"""INSERT INTO bank_transactions
+        (tenant_id, fund_account_id, transaction_date, direction,
+         amount, counterparty_name, dedup_status, status,
+         created_by, updated_by)
+        VALUES (1, {company_account}, '2026-11-25', 'OUT', 12000,
+                '振替', 'CLEAN', 'IMPORTED', 4, 4)""")
+stl5_out = int(sql("SELECT MAX(id) FROM bank_transactions "
+                   f"WHERE fund_account_id={company_account} "
+                   "AND direction='OUT'"))
 status, body = finance.call(
     "POST", f"{G103}/payment-instructions/{ins5}/lines/{line5}/execute",
-    {"amount": 12000, "paid_date": "2026-11-25"})
+    {"amount": 12000, "paid_date": "2026-11-25",
+     "bank_evidence_ref": f"banktxn:{stl5_out}"})
 check("S21 company advance payment executed (D becomes 12000)",
       status == 201 and body["quantities"]["D_advance"] == 12000,
       str(body)[:240])

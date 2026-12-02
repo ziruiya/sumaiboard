@@ -534,14 +534,22 @@ status, body = finance.call("POST",
                             f"{G103}/reconciliations/{r2}/confirm",
                             {"bridge_items": bridge,
                              "executive_confirmed_by": 3})
-check("A51 bridge confirmer must differ from the confirmer",
-      status == 422 and any("別人" in b for b in blockers_of(body)),
+check("A51 RW-4 M-19: requester-supplied executive_confirmed_by is "
+      "rejected outright (deputized approval no longer exists)",
+      status == 422 and "executive_confirmed_by" in str(body),
+      str(body)[:240])
+status, body = exec2.call("POST",
+                          f"{G103}/reconciliations/{r2}/approve",
+                          {"bridge_items": bridge})
+check("A52a RW-4 M-19: a real executive approve call records the "
+      "approval fact bound to revision/watermark/bridge",
+      status == 200 and body.get("approved_by") == exec2_id,
       str(body)[:240])
 status, body = finance.call("POST",
                             f"{G103}/reconciliations/{r2}/confirm",
-                            {"bridge_items": bridge,
-                             "executive_confirmed_by": exec2_id})
-check("A52 bridge confirmation by another executive succeeds",
+                            {"bridge_items": bridge})
+check("A52 bridge confirmation succeeds on the bound executive "
+      "approval fact",
       status == 200 and body["status"] == "CONFIRMED"
       and body["difference_amount"] == 0, str(body)[:240])
 

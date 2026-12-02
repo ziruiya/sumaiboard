@@ -392,17 +392,49 @@ def make_instruction(contract_tag, code, payer_source, account_id, lines,
         "lines": lines})
 
 
+def bank_out_ref(account_id, amount, date="2026-11-25"):
+    """RW-4 M-40 fixture: a REAL bank OUT fact for an execution."""
+    sql(f"""INSERT INTO bank_transactions
+            (tenant_id, fund_account_id, transaction_date, direction,
+             amount, counterparty_name, dedup_status, status,
+             created_by, updated_by)
+            VALUES (1, {account_id}, '{date}', 'OUT', {amount},
+                    '振替', 'CLEAN', 'IMPORTED', 4, 4)""")
+    txn_id = int(sql("SELECT MAX(id) FROM bank_transactions "
+                     f"WHERE fund_account_id={account_id} "
+                     "AND direction='OUT'"))
+    return f"banktxn:{txn_id}"
+
+
+def bank_in_id(account_id, amount, date="2026-11-25"):
+    """RW-4 M-40 fixture: a REAL bank IN fact for a refund."""
+    sql(f"""INSERT INTO bank_transactions
+            (tenant_id, fund_account_id, transaction_date, direction,
+             amount, counterparty_name, dedup_status, status,
+             created_by, updated_by)
+            VALUES (1, {account_id}, '{date}', 'IN', {amount},
+                    '返金', 'CLEAN', 'IMPORTED', 4, 4)""")
+    return int(sql("SELECT MAX(id) FROM bank_transactions "
+                   f"WHERE fund_account_id={account_id} "
+                   "AND direction='IN'"))
+
+
 def approve_and_execute(ins_id, line_amounts, client_note=""):
     finance.call("POST", f"{G103}/payment-instructions/{ins_id}/submit", {})
     status, body = exec1.call(
         "POST", f"{G103}/payment-instructions/{ins_id}/approve", {})
     assert status == 200, (status, body)
     results = []
+    account_of = int(sql(
+        "SELECT fund_account_id FROM expense_payment_instructions "
+        f"WHERE id={ins_id}"))
     for line in body["lines"]:
         if line["amount"] in line_amounts:
             s, b = finance.call(
                 "POST", f"{G103}/payment-instructions/{ins_id}/lines/{line['id']}/execute",
-                {"amount": line["amount"], "paid_date": "2026-11-25"})
+                {"amount": line["amount"], "paid_date": "2026-11-25",
+                 "bank_evidence_ref": bank_out_ref(account_of,
+                                                   line["amount"])})
             results.append((s, b))
     return results
 
@@ -471,12 +503,19 @@ q = quantities(liab)
 check("E05 EX-03 group2: company payment 4000 -> F=4000 U=8000 D=4000",
       q["F_fulfilled"] == 4000 and q["U_unfulfilled"] == 8000
       and q["D_advance"] == 4000, str(q))
+ledger_before_e06 = int(sql("SELECT COUNT(*) FROM fund_ledger_entries"))
 status, body = finance.call("POST", f"{G103}/expenses/direct-payments", {
     "liability_id": liab, "amount": 5000, "paid_date": "2026-11-20",
     "payee_party_id": PAYEE,
     "evidence_ref": "RECEIPT:G2", "idempotency_key": "expg2-direct"})
+# RW-6 / M-16 correction (reply-17 item 6): E06 used to assert the 201
+# alone. It now also proves the DIRECT_PARTY registration wrote NO fund
+# ledger entry (the "no ledger" half of its own name), and E07 below
+# proves the F-only quantity effect.
 check("E06 EX-03 group2: DIRECT_PARTY payment registers F only (no ledger)",
-      status == 201, str(body)[:200])
+      status == 201
+      and int(sql("SELECT COUNT(*) FROM fund_ledger_entries"))
+      == ledger_before_e06, str(body)[:200])
 q = quantities(liab)
 check("E07 EX-03 group2: after direct 5000 -> F=9000 U=3000, D unchanged 4000",
       q["F_fulfilled"] == 9000 and q["U_unfulfilled"] == 3000
@@ -541,7 +580,8 @@ line_q = [l for l in body["lines"]
           if l["fund_source_kind"] == "RESERVATION_Q"][0]
 status, body = finance.call(
     "POST", f"{G103}/payment-instructions/{ins}/lines/{line_q['id']}/execute",
-    {"amount": 5000, "paid_date": "2026-11-25"})
+    {"amount": 5000, "paid_date": "2026-11-25",
+     "bank_evidence_ref": bank_out_ref(owner_account, 5000)})
 consume = sql(f"""SELECT COUNT(*) FROM expense_reservation_movements m
                   JOIN expense_reservations r ON r.id=m.reservation_id
                   WHERE r.liability_id={liab}
@@ -565,14 +605,15 @@ status, body = exec1.call("POST", f"{G103}/payment-instructions/{ins}/approve", 
 line = body["lines"][0]
 status, body = finance.call(
     "POST", f"{G103}/payment-instructions/{ins}/lines/{line['id']}/execute",
-    {"amount": 120000, "paid_date": "2026-11-25"})
+    {"amount": 120000, "paid_date": "2026-11-25",
+     "bank_evidence_ref": "banktxn:1"})
 check("E14 EX-16: executing 120000 against a 12000 authorization is refused",
       status == 422 and any("EX-16" in x for x in blockers_of(body)),
       str(body)[:240])
 status, body = finance.call("POST", f"{G103}/payment-executions/abnormal", {
     "liability_id": liab, "fund_account_id": company_account, "amount": 120000,
     "paid_date": "2026-11-26", "payee_party_id": PAYEE,
-    "evidence_ref": "BANK:ABNORMAL16"})
+    "evidence_ref": bank_out_ref(company_account, 120000, "2026-11-26")})
 check("E15 EX-16: the bank actual is registered as an abnormal fact",
       status == 201 and body.get("abnormal") is True and body.get("isolated_from_F") is True, str(body)[:200])
 q = quantities(liab)
@@ -641,7 +682,8 @@ pay19 = int(sql(f"""SELECT id FROM expense_payments
                     ORDER BY id LIMIT 1"""))
 status, body = finance.call("POST", f"{G103}/expense-refunds", {
     "payment_id": pay19, "refund_kind": "PAYMENT_WITHDRAWAL",
-    "amount": 4000, "idempotency_key": "exp19-refund"})
+    "amount": 4000, "idempotency_key": "exp19-refund",
+    "bank_txn_id": bank_in_id(company_account, 4000)})
 check("E21 EX-19 setup: withdrawal refund fixes t_quota=4000",
       status == 201 and int(body["t_quota_amount"]) == 4000, str(body)[:240])
 refund_row = body["refund_payment_id"]
@@ -713,7 +755,8 @@ ledger_before = int(sql("SELECT COUNT(*) FROM fund_ledger_entries"))
 status, body = finance.call("POST", f"{G103}/expense-refunds", {
     "payment_id": pay_rf, "refund_kind": "COST_REDUCTION",
     "amount": 3000,
-    "idempotency_key": "exprf-cr"})
+    "idempotency_key": "exprf-cr",
+    "bank_txn_id": bank_in_id(company_account, 3000)})
 check("E27 COST_REDUCTION refund books the reversal and auto-generates "
       "the 3000 return obligation (R=12000 > P=9000)",
       status == 201 and int(body["quantities"]["L_advance_open"]) == 3000,
@@ -728,6 +771,25 @@ check("E29 carryover 4: quantities basis names its fact sources "
       == ["REFUND_NETTED_PAYMENTS", "FINALIZED_SETTLEMENTS_ONLY"]
       and len(q["basis_fact_ids"]["refund_reversal_payment_ids"]) >= 1
       and len(q["basis_fact_ids"]["finalized_settlement_ids"]) >= 1, str(q))
+# RW-6 / M-16 correction (reply-17 item 5): the ids the basis NAMES are
+# verified against the DB facts themselves -- every named settlement
+# really is FINALIZED and every named refund-reversal payment really is
+# a REFUNDED_REVERSAL expense payment of THIS liability.
+_fin_ids = ",".join(str(int(x)) for x in
+                    q["basis_fact_ids"]["finalized_settlement_ids"])
+_rev_ids = ",".join(str(int(x)) for x in
+                    q["basis_fact_ids"]["refund_reversal_payment_ids"])
+check("E29b basis fact ids resolve to real FINALIZED settlements and "
+      "this liability's refund-reversal payments",
+      int(sql(f"""SELECT COUNT(*) FROM owner_settlements
+                  WHERE id IN ({_fin_ids}) AND status='FINALIZED'"""))
+      == len(q["basis_fact_ids"]["finalized_settlement_ids"])
+      and int(sql(f"""SELECT COUNT(*) FROM expense_payments
+                      WHERE id IN ({_rev_ids})
+                        AND liability_id={liab}
+                        AND reversal_of_id IS NOT NULL"""))
+      == len(q["basis_fact_ids"]["refund_reversal_payment_ids"]),
+      str(q["basis_fact_ids"]))
 # carryover 4: a DRAFT settlement must NOT settle the obligation
 status, body = finance.call("POST", f"{G103}/settlements/generate", {
     "management_contract_id": contract, "period_month": "2026-12-01",

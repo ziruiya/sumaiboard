@@ -49,9 +49,9 @@ ADDED_COLUMNS = [
     ("bank_evidences", "summary"),
 ]
 # Startup side effects that legitimately add rows on the upgrade boot:
-# one audit event chain entry and the v6+v7+v8 migration records.
+# one audit event chain entry and the v6+v7+v8+v9 migration records.
 ALLOWED_COUNT_DIFFS = {"audit_events": 1, "audit_logs": 1,
-                       "audit_outbox": 1, "rental_schema_migrations": 3}
+                       "audit_outbox": 1, "rental_schema_migrations": 7}
 
 
 def check(name, condition, detail=""):
@@ -123,12 +123,12 @@ guard_environment()
 table_count = int(sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE()"))
-check("S01 fresh install has 135 tables (v8 adds 2)", table_count == 135,
+check("S01 fresh install has 136 tables (RW-2 adds 1)", table_count == 136,
       str(table_count))
 versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
                "FROM rental_schema_migrations")
-check("S02 migrations are exactly {1..8}", versions == "1,2,3,4,5,6,7,8",
-      versions)
+check("S02 migrations are exactly {1..12}",
+      versions == "1,2,3,4,5,6,7,8,9,10,11,12", versions)
 for table in NEW_TABLES:
     exists = sql(f"""SELECT COUNT(*) FROM information_schema.TABLES
                      WHERE TABLE_SCHEMA=DATABASE()
@@ -154,6 +154,43 @@ baseline = (sql("SELECT COUNT(*) FROM buildings"),
 check("S06 seed baseline 20/200/4680", baseline == ("20", "200", "4680"),
       str(baseline))
 
+
+RW6_FK_EXPECTED = [
+    ("advance_obligation_reductions", "obligation_id",
+     "remittance_obligations"),
+    ("management_fee_repayments", "credit_id", "management_fee_credits"),
+    ("management_fee_repayments", "fund_account_id", "fund_accounts"),
+    ("management_fee_repayments", "fund_ledger_entry_id",
+     "fund_ledger_entries"),
+    ("management_fee_repayments", "movement_id",
+     "management_fee_credit_movements"),
+    ("remittance_differences", "obligation_id", "remittance_obligations"),
+    ("remittance_differences", "attempt_id", "remittance_attempts"),
+]
+
+
+def fk_count(table, column, ref, db="sb_g103", root=False):
+    return sql(f"""SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE
+                   WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{table}'
+                     AND COLUMN_NAME='{column}'
+                     AND REFERENCED_TABLE_NAME='{ref}'""",
+               db=db, root=root)
+
+
+for _t, _c, _r in RW6_FK_EXPECTED:
+    check(f"S17 RW-6 FK present: {_t}.{_c} -> {_r}",
+          fk_count(_t, _c, _r) == "1", fk_count(_t, _c, _r))
+composite_cols = sql("""SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE
+                   WHERE TABLE_SCHEMA=DATABASE()
+                     AND TABLE_NAME='bank_transaction_sources'
+                     AND CONSTRAINT_NAME='fk_rw6_bts_parse_line'
+                     AND REFERENCED_TABLE_NAME='bank_statement_line_parses'
+                     AND COLUMN_NAME IN ('tenant_id', 'statement_line_id',
+                                         'parse_id')""")
+check("S17 RW-6 composite FK fk_rw6_bts_parse_line: sources (tenant_id, "
+      "statement_line_id, parse_id) -> parses (tenant_id, "
+      "statement_line_id, id)", composite_cols == "3", composite_cols)
+
 # --- migration rerun is idempotent -----------------------------------------
 before_tables = sql("SELECT COUNT(*) FROM information_schema.TABLES "
                     "WHERE TABLE_SCHEMA=DATABASE()")
@@ -168,9 +205,9 @@ after_versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
                      "FROM rental_schema_migrations")
 after_facts = (sql("SELECT COUNT(*) FROM fund_ledger_entries"),
                sql("SELECT COUNT(*) FROM payments"))
-check("S08 rerun keeps 135 tables and migrations {1..8}",
-      after_tables == before_tables == "135"
-      and after_versions == "1,2,3,4,5,6,7,8",
+check("S08 rerun keeps 136 tables and migrations {1..12}",
+      after_tables == before_tables == "136"
+      and after_versions == "1,2,3,4,5,6,7,8,9,10,11,12",
       f"{after_tables} / {after_versions}")
 check("S09 rerun changes no ledger/payment rows",
       after_facts == before_facts, f"{before_facts} -> {after_facts}")
@@ -207,6 +244,7 @@ pristine_counts = {
     t: int(sql(f"SELECT COUNT(*) FROM `{t}`", db="sb_g103up_a", root=True))
     for t in table_names}
 
+
 run("docker rm -f g103up-app")
 boot = run(
     "docker run -d --name g103up-app --network host --cpus 0.5 "
@@ -228,12 +266,28 @@ check("S12 candidate container boots on the sample DB",
 up_tables = int(sql("SELECT COUNT(*) FROM information_schema.TABLES "
                     "WHERE TABLE_SCHEMA=DATABASE()", db="sb_g103up_b",
                     root=True))
-check("S13 upgraded DB has 135 tables", up_tables == 135, str(up_tables))
+up_fk_ok = all(fk_count(t, c, r, db="sb_g103up_b", root=True) == "1"
+               for t, c, r in RW6_FK_EXPECTED)
+up_composite_cols = sql("""SELECT COUNT(*)
+                           FROM information_schema.KEY_COLUMN_USAGE
+                           WHERE TABLE_SCHEMA=DATABASE()
+                             AND TABLE_NAME='bank_transaction_sources'
+                             AND CONSTRAINT_NAME='fk_rw6_bts_parse_line'
+                             AND REFERENCED_TABLE_NAME=
+                               'bank_statement_line_parses'
+                             AND COLUMN_NAME IN ('tenant_id',
+                                                 'statement_line_id',
+                                                 'parse_id')""",
+                        db="sb_g103up_b", root=True)
+check("S18 RW-6 upgraded DB carries the M-34 FK set incl. composite",
+      up_fk_ok and up_composite_cols == "3",
+      f"{up_fk_ok}/{up_composite_cols}")
+check("S13 upgraded DB has 136 tables", up_tables == 136, str(up_tables))
 up_versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
                   "FROM rental_schema_migrations", db="sb_g103up_b",
                   root=True)
-check("S14 upgraded migrations are {1..8}",
-      up_versions == "1,2,3,4,5,6,7,8", up_versions)
+check("S14 upgraded migrations are {1..12}",
+      up_versions == "1,2,3,4,5,6,7,8,9,10,11,12", up_versions)
 up_baseline = (sql("SELECT COUNT(*) FROM buildings", db="sb_g103up_b",
                    root=True),
                sql("SELECT COUNT(*) FROM units", db="sb_g103up_b",

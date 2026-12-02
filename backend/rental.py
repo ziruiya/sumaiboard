@@ -205,7 +205,8 @@ TABLE_DEFINITIONS = {
         batch_id BIGINT NOT NULL, source_system VARCHAR(60) NOT NULL,
         source_namespace VARCHAR(120) NOT NULL, source_record_key VARCHAR(160) NOT NULL,
         source_identity_key VARCHAR(400) NOT NULL, object_category VARCHAR(40) NOT NULL,
-        source_payload_hash CHAR(64) NOT NULL, target_entity_type VARCHAR(40),
+        source_payload_hash CHAR(64) NOT NULL, source_payload JSON,
+        target_entity_type VARCHAR(40),
         target_entity_id BIGINT, source_amount BIGINT NOT NULL, posted_amount BIGINT,
         result VARCHAR(16) NOT NULL DEFAULT 'PENDING', failure_reason TEXT,
         item_role VARCHAR(16) NOT NULL DEFAULT 'ROOT', root_item_id BIGINT,
@@ -354,7 +355,8 @@ TABLE_DEFINITIONS = {
         entry_kind VARCHAR(24) NOT NULL DEFAULT 'ACTUAL', payment_group_id VARCHAR(80),
         historical_paid_amount BIGINT, opening_receivable_amount BIGINT, refund_kind VARCHAR(24),
         reversal_of_id BIGINT, withdrawal_refund_id BIGINT, t_quota_amount BIGINT,
-        t_consumed_amount BIGINT, accounting_month DATE, idempotency_key VARCHAR(120) NOT NULL,
+        t_consumed_amount BIGINT, accounting_month DATE,
+        bank_evidence_ref VARCHAR(120), idempotency_key VARCHAR(120) NOT NULL,
         migration_batch_id BIGINT, created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
         UNIQUE (tenant_id, idempotency_key)
     """,
@@ -519,9 +521,10 @@ TABLE_DEFINITIONS = {
         billing_unit_key VARCHAR(80) NOT NULL, revision INT NOT NULL,
         status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
         idempotency_key VARCHAR(120) NOT NULL,
-        current_key VARCHAR(80) GENERATED ALWAYS AS
+        current_key VARCHAR(120) GENERATED ALWAYS AS
             (CASE WHEN status NOT IN ('SUPERSEDED','CANCELLED')
-             THEN billing_unit_key END) STORED,
+             THEN CONCAT(billing_unit_key, '#', meter_id, '#', revision)
+             END) STORED,
         created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
         UNIQUE (tenant_id, idempotency_key), UNIQUE (tenant_id, current_key),
         INDEX (tenant_id, service_month)
@@ -616,6 +619,7 @@ TABLE_DEFINITIONS = {
         bridge_items JSON NOT NULL, difference_amount BIGINT NOT NULL DEFAULT 0,
         status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
         confirmed_by INT, confirmed_at DATETIME(6),
+        approved_by INT, approved_at DATETIME(6), approval_snapshot JSON,
         current_key VARCHAR(80) GENERATED ALWAYS AS
             (CASE WHEN status <> 'INVALIDATED'
              THEN CONCAT(fund_account_id, ':', LEFT(period_month, 7)) END) STORED,
@@ -651,6 +655,14 @@ TABLE_DEFINITIONS = {
         created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
         INDEX (tenant_id, obligation_id, status)
     """,
+    "remittance_difference_dispositions": """
+        difference_id BIGINT NOT NULL, obligation_id BIGINT NOT NULL,
+        disposition_kind VARCHAR(32) NOT NULL, bearer VARCHAR(24) NOT NULL,
+        amount BIGINT NOT NULL, evidence_file_id BIGINT,
+        supplementary_settlement_id BIGINT, note TEXT,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, difference_id), INDEX (tenant_id, obligation_id)
+    """,
     "g103_cutover_transitions": """
         domain VARCHAR(24) NOT NULL, scope_ref VARCHAR(80) NOT NULL DEFAULT 'global',
         from_state VARCHAR(16) NOT NULL, to_state VARCHAR(16) NOT NULL,
@@ -683,7 +695,8 @@ TABLE_DEFINITIONS = {
     """,
     "tenant_refund_records": """
         source_payment_id BIGINT NOT NULL, amount BIGINT NOT NULL,
-        payee_snapshot JSON NOT NULL, approved_by INT NOT NULL,
+        payee_snapshot JSON NOT NULL, approved_by INT,
+        approved_at DATETIME(6), approval_snapshot JSON,
         evidence_ref VARCHAR(120), ledger_entry_id BIGINT,
         status VARCHAR(16) NOT NULL DEFAULT 'APPROVED',
         idempotency_key VARCHAR(120) NOT NULL,
@@ -891,8 +904,31 @@ RELATIONSHIPS = {
     "bank_evidence_lines": {
         "evidence_id": "bank_evidences", "attempt_id": "remittance_attempts",
     },
+    "remittance_difference_dispositions": {
+        "difference_id": "remittance_differences",
+        "obligation_id": "remittance_obligations",
+        "evidence_file_id": "stored_files",
+        "supplementary_settlement_id": "owner_settlements",
+    },
     "fund_account_reconciliations": {
         "fund_account_id": "fund_accounts", "confirmed_by": "users",
+    },
+    # G1-03 RW-6 (M-34): explicit entity references for the B3/B4 fact
+    # tables. Fresh installs get these FKs from _create_table; existing
+    # databases get them from migration v12 (same target set).
+    "advance_obligation_reductions": {
+        "obligation_id": "remittance_obligations",
+    },
+    "management_fee_repayments": {
+        "credit_id": "management_fee_credits",
+        "fund_account_id": "fund_accounts",
+        "initiated_by": "users", "approved_by": "users",
+        "fund_ledger_entry_id": "fund_ledger_entries",
+        "movement_id": "management_fee_credit_movements",
+    },
+    "remittance_differences": {
+        "obligation_id": "remittance_obligations",
+        "attempt_id": "remittance_attempts", "resolved_by": "users",
     },
     "expense_payment_instructions": {
         "payee_party_id": "parties", "fund_account_id": "fund_accounts",
@@ -2101,6 +2137,278 @@ def verify_g103_b4_schema(db):
     return True
 
 
+# ---------------------------------------------------------------------------
+# G1-03 migration v9 (rework RW-3, M-33): tenant refunds become a real
+# two-step approval -- creation is a DRAFT with approved_by NULL, and the
+# executive approval action records approved_at plus the binding
+# approval_snapshot. Additive columns + one nullability relaxation,
+# guarded and idempotent exactly like v6-v8.
+# ---------------------------------------------------------------------------
+G103_RW3_COLUMNS = (
+    ("tenant_refund_records", "approved_at",
+     "approved_at DATETIME(6) NULL"),
+    ("tenant_refund_records", "approval_snapshot",
+     "approval_snapshot JSON NULL"),
+)
+
+
+def add_g103_rw3_schema(db):
+    """G1-03 migration v9: RW-3 refund approval columns."""
+    for table, column, definition in G103_RW3_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+    row = db.execute(
+        """SELECT IS_NULLABLE FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME='tenant_refund_records'
+             AND COLUMN_NAME='approved_by'""").fetchone()
+    if row is not None and row["IS_NULLABLE"] == "NO":
+        db.execute(
+            "ALTER TABLE tenant_refund_records "
+            "MODIFY approved_by INT NULL")
+
+
+def verify_g103_rw3_schema(db):
+    """Startup gate for the v9 objects (same discipline as v6-v8)."""
+    missing = []
+    for table, column, _definition in G103_RW3_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    row = db.execute(
+        """SELECT IS_NULLABLE FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME='tenant_refund_records'
+             AND COLUMN_NAME='approved_by'""").fetchone()
+    if row is None or row["IS_NULLABLE"] != "YES":
+        missing.append("column tenant_refund_records.approved_by "
+                       "(nullable)")
+    if missing:
+        raise RuntimeError(
+            "G1-03 migration v9 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# G1-03 migration v10 (rework RW-4, M-19 / M-40): reconciliations gain
+# a real executive approval fact (approved_by / approved_at /
+# approval_snapshot binding revision + watermark + bridge items), and
+# expense_payments gains the bank evidence identity column that the
+# M-40 anti-replay checks consume. Additive only, guarded and
+# idempotent exactly like v6-v9.
+# ---------------------------------------------------------------------------
+G103_RW4_COLUMNS = (
+    ("fund_account_reconciliations", "approved_by",
+     "approved_by INT NULL"),
+    ("fund_account_reconciliations", "approved_at",
+     "approved_at DATETIME(6) NULL"),
+    ("fund_account_reconciliations", "approval_snapshot",
+     "approval_snapshot JSON NULL"),
+    ("expense_payments", "bank_evidence_ref",
+     "bank_evidence_ref VARCHAR(120) NULL"),
+)
+
+
+def add_g103_rw4_schema(db):
+    """G1-03 migration v10: RW-4 approval / bank-evidence columns."""
+    for table, column, definition in G103_RW4_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+def verify_g103_rw4_schema(db):
+    """Startup gate for the v10 objects (same discipline as v6-v9)."""
+    missing = []
+    for table, column, _definition in G103_RW4_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-03 migration v10 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# G1-03 migration v11 (rework RW-5, M-11): billing_unit_key returns to the
+# frozen E-04 granularity -- the billing-unit series identity derived from
+# lease_id + meter_type + service_month (invariant across revisions);
+# meter_id leaves the series identity and remains only the physical
+# reading-fact identity. current_key therefore keys the current version
+# per (series, meter, revision) so several meters of one billing unit
+# can coexist, exactly as E-04's one-current-charge-per-billing-unit is
+# enforced at the charge (source_reference) level by finalize.
+# ---------------------------------------------------------------------------
+def add_g103_rw5_schema(db):
+    """G1-03 migration v11: RW-5 M-11 billing series identity and
+    M-32 opening-item payload persistence."""
+    _g102_add_column(db, "migration_batch_items", "source_payload",
+                     "source_payload JSON NULL")
+    db.execute(
+        """UPDATE meter_readings
+           SET billing_unit_key = LEFT(billing_unit_key,
+               LENGTH(billing_unit_key)
+               - LENGTH(SUBSTRING_INDEX(billing_unit_key, ':', -1)) - 1)
+           WHERE (CHAR_LENGTH(billing_unit_key)
+                  - CHAR_LENGTH(REPLACE(billing_unit_key, ':', ''))) = 3""")
+    row = db.execute(
+        """SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='meter_readings'
+             AND COLUMN_NAME='current_key'""").fetchone()
+    expr = (row["GENERATION_EXPRESSION"] or "") if row else ""
+    if "meter_id" not in expr:
+        db.execute("ALTER TABLE meter_readings DROP COLUMN current_key")
+        db.execute(
+            """ALTER TABLE meter_readings ADD COLUMN
+               current_key VARCHAR(120) GENERATED ALWAYS AS
+               (CASE WHEN status NOT IN ('SUPERSEDED','CANCELLED')
+                THEN CONCAT(billing_unit_key, '#', meter_id, '#', revision)
+                END) STORED""")
+        db.execute(
+            """ALTER TABLE meter_readings
+               ADD UNIQUE KEY uq_mr_current_key (tenant_id, current_key)""")
+
+
+def verify_g103_rw5_schema(db):
+    """Startup gate for the v11 objects (same discipline as v6-v10)."""
+    row = db.execute(
+        """SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='meter_readings'
+             AND COLUMN_NAME='current_key'""").fetchone()
+    expr = (row["GENERATION_EXPRESSION"] or "") if row else ""
+    if "meter_id" not in expr or "billing_unit_key" not in expr:
+        raise RuntimeError(
+            "G1-03 migration v11 blocked: meter_readings.current_key "
+            "is not the RW-5 (series, meter, revision) expression")
+    if not _g102_column_exists(db, "migration_batch_items",
+                                "source_payload"):
+        raise RuntimeError(
+            "G1-03 migration v11 blocked: missing column "
+            "migration_batch_items.source_payload")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# G1-03 migration v12 (rework RW-6, M-34): referential integrity for the
+# B3/B4 financial fact tables. advance_obligation_reductions gains its
+# obligation FK; management_fee_repayments gains explicit credit /
+# account / ledger / movement references; remittance_differences gains
+# obligation / attempt references; bank_transaction_sources gains the
+# COMPOSITE guarantee that a source's parse belongs to the very raw line
+# the source claims (parse.statement_line_id == source.statement_line_id),
+# backed by a unique key on parses (tenant_id, statement_line_id, id).
+# Guarded and idempotent exactly like v6-v11: an FK that already covers
+# the same columns/target (e.g. created by _create_table on a fresh
+# install) is detected and left alone.
+# ---------------------------------------------------------------------------
+G103_RW6_FKS = (
+    ("advance_obligation_reductions", ("obligation_id",),
+     "remittance_obligations", ("id",), "fk_rw6_aor_obligation"),
+    ("management_fee_repayments", ("credit_id",),
+     "management_fee_credits", ("id",), "fk_rw6_mfr_credit"),
+    ("management_fee_repayments", ("fund_account_id",),
+     "fund_accounts", ("id",), "fk_rw6_mfr_account"),
+    ("management_fee_repayments", ("initiated_by",),
+     "users", ("id",), "fk_rw6_mfr_initiated"),
+    ("management_fee_repayments", ("approved_by",),
+     "users", ("id",), "fk_rw6_mfr_approved"),
+    ("management_fee_repayments", ("fund_ledger_entry_id",),
+     "fund_ledger_entries", ("id",), "fk_rw6_mfr_ledger"),
+    ("management_fee_repayments", ("movement_id",),
+     "management_fee_credit_movements", ("id",), "fk_rw6_mfr_movement"),
+    ("remittance_differences", ("obligation_id",),
+     "remittance_obligations", ("id",), "fk_rw6_rd_obligation"),
+    ("remittance_differences", ("attempt_id",),
+     "remittance_attempts", ("id",), "fk_rw6_rd_attempt"),
+    ("remittance_differences", ("resolved_by",),
+     "users", ("id",), "fk_rw6_rd_resolved"),
+    ("bank_transaction_sources", ("statement_line_id", "parse_id"),
+     "bank_statement_line_parses", ("statement_line_id", "id"),
+     "fk_rw6_bts_parse_line"),
+)
+
+
+def _g103_fk_covers(db, table, columns, ref_table):
+    """True when some FK on `table` already covers exactly `columns`
+    (in order) referencing `ref_table`. User references are single
+    column without the tenant prefix; entity references carry it."""
+    rows = db.execute(
+        """SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION
+           FROM information_schema.KEY_COLUMN_USAGE
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+             AND REFERENCED_TABLE_NAME=? ORDER BY CONSTRAINT_NAME,
+             ORDINAL_POSITION""", (table, ref_table)).fetchall()
+    by_constraint = {}
+    for row in rows:
+        by_constraint.setdefault(row["CONSTRAINT_NAME"], []).append(
+            row["COLUMN_NAME"])
+    wanted = list(columns)
+    if ref_table != "users":
+        wanted = ["tenant_id"] + wanted
+    return any(cols == wanted for cols in by_constraint.values())
+
+
+def _g103_index_exists(db, table, index_name):
+    return db.execute(
+        """SELECT 1 FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+             AND INDEX_NAME=? LIMIT 1""",
+        (table, index_name)).fetchone() is not None
+
+
+def add_g103_rw6_schema(db):
+    """G1-03 migration v12: RW-6 M-34 referential integrity."""
+    if not _g103_index_exists(db, "bank_statement_line_parses",
+                               "uq_rw6_bslp_line_id"):
+        db.execute(
+            """ALTER TABLE bank_statement_line_parses
+               ADD UNIQUE KEY uq_rw6_bslp_line_id
+               (tenant_id, statement_line_id, id)""")
+    for table, columns, ref_table, ref_columns, name in G103_RW6_FKS:
+        if _g103_fk_covers(db, table, columns, ref_table):
+            continue
+        if ref_table == "users":
+            local = ", ".join(f"`{c}`" for c in columns)
+            remote = ", ".join(f"`{c}`" for c in ref_columns)
+            db.execute(
+                f"ALTER TABLE `{table}` ADD CONSTRAINT `{name}` "
+                f"FOREIGN KEY ({local}) REFERENCES `{ref_table}` ({remote})")
+        else:
+            local = ", ".join(["`tenant_id`"] +
+                              [f"`{c}`" for c in columns])
+            remote = ", ".join(["`tenant_id`"] +
+                               [f"`{c}`" for c in ref_columns])
+            db.execute(
+                f"ALTER TABLE `{table}` ADD CONSTRAINT `{name}` "
+                f"FOREIGN KEY ({local}) REFERENCES `{ref_table}` ({remote})")
+
+
+def verify_g103_rw6_schema(db):
+    """Startup gate for the v12 objects (same discipline as v6-v11),
+    including the RW-5 meter series identity cross-check (M-34 tail):
+    meter_readings.current_key must remain the (series, meter,
+    revision) expression over billing_unit_key."""
+    missing = []
+    for table, columns, ref_table, _rc, _n in G103_RW6_FKS:
+        if not _g103_fk_covers(db, table, columns, ref_table):
+            missing.append(f"fk {table}({','.join(columns)})->{ref_table}")
+    if not _g103_index_exists(db, "bank_statement_line_parses",
+                              "uq_rw6_bslp_line_id"):
+        missing.append("unique key bank_statement_line_parses."
+                       "uq_rw6_bslp_line_id")
+    row = db.execute(
+        """SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='meter_readings'
+             AND COLUMN_NAME='current_key'""").fetchone()
+    expr = (row["GENERATION_EXPRESSION"] or "") if row else ""
+    if not all(token in expr for token in
+               ("billing_unit_key", "meter_id", "revision")):
+        missing.append("meter_readings.current_key series expression")
+    if missing:
+        raise RuntimeError(
+            "G1-03 migration v12 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
 def verify_g103_schema(db):
     """G1-03 own startup verification (additive to the v5 gate): every
     functional-layer table and every v6 column must be present, otherwise
@@ -2138,7 +2446,11 @@ def ensure_rental_schema(db):
                              (5, verify_and_extend_g102),
                              (6, add_g103_schema),
                              (7, add_g103_b3_schema),
-                             (8, add_g103_b4_schema)):
+                             (8, add_g103_b4_schema),
+                             (9, add_g103_rw3_schema),
+                             (10, add_g103_rw4_schema),
+                             (11, add_g103_rw5_schema),
+                             (12, add_g103_rw6_schema)):
         if version in applied:
             continue
         if migrate:
@@ -2157,6 +2469,10 @@ def ensure_rental_schema(db):
     verify_g103_schema(db)
     verify_g103_b3_schema(db)
     verify_g103_b4_schema(db)
+    verify_g103_rw3_schema(db)
+    verify_g103_rw4_schema(db)
+    verify_g103_rw5_schema(db)
+    verify_g103_rw6_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):
@@ -3280,6 +3596,13 @@ def register_rental_routes(app, connect, require_actor, audit):
             if row["status"] != "DRAFT":
                 allowed = ["external_signature_status"]
         values = fields(table, payload, allowed)
+        if table == "fee_plans" and row["status"] != "DRAFT" and \
+                any(key != "plan_name" for key in values):
+            # M-31: the legacy generic CRUD must not rewrite a live
+            # fee plan version (new-model immutability). Changes go
+            # through a new version on the G1-03 fee-plan path.
+            conflict("有効化済みの料金プランは旧 CRUD では変更できません。"
+                     "新版を G1-03 料金プラン経路で作成してください")
         if not values and rows is None:
             invalid("更新項目を入力してください")
         merged = row | values
@@ -3390,6 +3713,17 @@ def register_rental_routes(app, connect, require_actor, audit):
         payload = dict(payload)
         check_version(payload, row)
         sources, target, allowed = transitions[table][action]
+        if table == "fee_plans" and action in {"activate", "retire"}:
+            # M-31: legacy fee-plan activation must not bypass the
+            # new model's executive-only activation, and after the
+            # management_fee cutover it is closed entirely.
+            if action == "activate" and \
+                    actor.account_role not in {"executive", "administrator"}:
+                raise HTTPException(
+                    403, "料金プランの有効化は executive のみ可能です"
+                         "（G1-03 料金プラン経路の有効化要件）")
+            refuse_if_cutover_activated(
+                db, ("management_fee",), "旧料金プラン有効化・退役")
         if row["status"] not in sources:
             invalid(f"現在の状態（{row['status']}）から指定の操作はできません（{target}）")
         values = fields(table, payload, allowed)
@@ -3621,6 +3955,46 @@ def register_rental_routes(app, connect, require_actor, audit):
         closes = db.execute("SELECT status FROM month_closes WHERE period=? FOR UPDATE", (period,)).fetchall()
         if any(row["status"] in {"CLOSED", "REOPEN_REQUESTED"} for row in closes):
             raise HTTPException(423, f"{period} は月次締め済みです")
+
+    def cutover_state_of(db, domain):
+        """G1-03 cutover domain state (system_configs cutover_state:*),
+        NOT_STARTED when never transitioned."""
+        row = db.execute(
+            "SELECT value_json FROM system_configs WHERE config_key=?",
+            (f"cutover_state:{domain}",)).fetchone()
+        if row is None:
+            return "NOT_STARTED"
+        try:
+            value = json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            return "NOT_STARTED"
+        return value if isinstance(value, str) else "NOT_STARTED"
+
+    def refuse_if_cutover_activated(db, domains, route_label):
+        """M-31: once a G1-03 domain is ACTIVATED, its legacy write
+        entrance is closed. The formal g103 engine is the only write
+        path; no parallel financial writes may remain."""
+        active = [d for d in domains
+                  if cutover_state_of(db, d) == "ACTIVATED"]
+        if active:
+            conflict(f"{route_label}は切替済み領域（{', '.join(active)}）"
+                     "では使用できません。G1-03 正式経路を使用してください")
+
+    def refuse_if_g103_managed_payment(db, payment_id):
+        """M-31: a payment already living in the G1-03 attribution /
+        bank-import pipeline (attribution facts or a bank-transaction
+        link) must not be written through the legacy allocation
+        entrance, which moves funds with the legacy engine."""
+        managed = db.execute(
+            """SELECT 1 FROM payment_attributions
+               WHERE tenant_id=? AND payment_id=? LIMIT 1""",
+            (TENANT_ID, payment_id)).fetchone() or db.execute(
+            """SELECT 1 FROM bank_transactions
+               WHERE tenant_id=? AND payment_id=? LIMIT 1""",
+            (TENANT_ID, payment_id)).fetchone()
+        if managed:
+            conflict("この入金は G1-03 帰属・消込経路で管理されています。"
+                     "旧消込入口は使用できません")
 
     def management_for_period(db, unit_id, start, end, *, full_coverage=False):
         # The caller holds the unit lock, which also guards management assignments.
@@ -3877,16 +4251,10 @@ def register_rental_routes(app, connect, require_actor, audit):
                 # section 5 management-fee engine uses on the contract
                 # side -- and each segment is priced with ITS version's
                 # snapshot, then summed into the single monthly charge.
-                lease_snapshot = lease_versions[0]["terms_snapshot"]
-                lease_snapshot = (json.loads(lease_snapshot)
-                                  if isinstance(lease_snapshot, (str, bytes))
-                                  else lease_snapshot)
-                if isinstance(lease_snapshot, dict):
-                    lease = dict(lease)
-                    for _key in ("rent_amount", "common_fee_amount",
-                                 "payment_due_day", "proration_rule"):
-                        if lease_snapshot.get(_key) is not None:
-                            lease[_key] = lease_snapshot[_key]
+                # M-36 (RW-5): the first segment's snapshot must NOT
+                # override the lease for later segments. Every segment
+                # below is priced from its OWN frozen snapshot; the
+                # lease row itself is never rewritten here.
                 pending = [row for row in types if (lease["id"], row["id"]) not in duplicates]
                 reasons["ALREADY_EXISTS"] += len(types) - len(pending)
                 if not pending:
@@ -3901,32 +4269,56 @@ def register_rental_routes(app, connect, require_actor, audit):
                     continue
                 for charge_type in pending:
                     amount_key = "rent_amount" if charge_type["charge_code"] == "RENT" else "common_fee_amount"
-                    if len(lease_versions) == 1:
-                        amount = lease[amount_key]
-                        if lease["proration_rule"] == "ACTUAL_DAYS_FLOOR":
-                            amount = amount * ((last - first).days + 1) // last_day.day
-                    else:
-                        amount = 0
-                        for _version in lease_versions:
-                            _seg_first = max(first, _version["effective_from"])
-                            _seg_end_exclusive = _version["effective_to"] or (last + timedelta(days=1))
-                            _seg_last = min(last, _seg_end_exclusive - timedelta(days=1))
-                            if _seg_first > _seg_last:
-                                continue
-                            _snap = _version["terms_snapshot"]
-                            _snap = (json.loads(_snap)
-                                     if isinstance(_snap, (str, bytes)) else _snap)
-                            _monthly = lease[amount_key]
-                            if isinstance(_snap, dict) and _snap.get(amount_key) is not None:
-                                _monthly = _snap[amount_key]
-                            _seg_days = (_seg_last - _seg_first).days + 1
-                            if lease["proration_rule"] == "ACTUAL_DAYS_FLOOR":
-                                amount += _monthly * _seg_days // last_day.day
-                            elif _seg_first == first and _seg_last == last:
-                                amount += _monthly
-                            else:
-                                amount += _monthly * _seg_days // last_day.day
+                    # M-36 (RW-5): every segment is priced from ITS OWN
+                    # frozen terms snapshot -- the segment amount AND
+                    # its proration_rule. A segment whose snapshot lacks
+                    # either is a hard failure: falling back to the
+                    # lease mirror would price frozen business from
+                    # unfrozen facts. Segments tile [first, last] (the
+                    # gap check above already proved coverage); overlap
+                    # is proven impossible here, so no day is priced
+                    # twice and the tiling itself is the proof.
+                    amount = 0
+                    _segments = []
+                    _covered_until = first.toordinal() - 1
+                    for _version in lease_versions:
+                        _seg_first = max(first, _version["effective_from"])
+                        _seg_end_exclusive = _version["effective_to"] or (last + timedelta(days=1))
+                        _seg_last = min(last, _seg_end_exclusive - timedelta(days=1))
+                        if _seg_first > _seg_last:
+                            continue
+                        if _seg_first.toordinal() <= _covered_until:
+                            invalid("賃貸条項バージョンの区間が重複しているため請求を生成できません（区間の二重計価は禁止されています）")
+                        _snap = _version["terms_snapshot"]
+                        _snap = (json.loads(_snap)
+                                 if isinstance(_snap, (str, bytes)) else _snap)
+                        if not isinstance(_snap, dict) or _snap.get(amount_key) is None or _snap.get("proration_rule") is None:
+                            invalid("賃貸条項スナップショットに区間の金額または proration_rule が欠落しているため請求を生成できません（契約ミラー値へのフォールバックは禁止されています）")
+                        _monthly = _snap[amount_key]
+                        _rule = _snap["proration_rule"]
+                        _seg_days = (_seg_last - _seg_first).days + 1
+                        if _rule == "ACTUAL_DAYS_FLOOR":
+                            _seg_amount = _monthly * _seg_days // last_day.day
+                        elif _seg_first == first and _seg_last == last:
+                            _seg_amount = _monthly
+                        else:
+                            _seg_amount = _monthly * _seg_days // last_day.day
+                        amount += _seg_amount
+                        _covered_until = max(_covered_until, _seg_last.toordinal())
+                        _segments.append(dict(
+                            terms_version=_version["terms_version"],
+                            segment_from=_seg_first.isoformat(),
+                            segment_to=_seg_last.isoformat(),
+                            days=_seg_days, monthly_amount=_monthly,
+                            proration_rule=_rule, amount=_seg_amount))
                     values = charge_values(lease, contract, charge_type, month, amount, "MONTHLY_RECURRING", first, last)
+                    if values is not None:
+                        # Reproducible provenance: each segment's frozen
+                        # version and amount source ride on the charge.
+                        _bs = values["beneficiary_snapshot"]
+                        _bs = json.loads(_bs) if isinstance(_bs, (str, bytes)) else dict(_bs)
+                        _bs["rent_segments"] = _segments
+                        values["beneficiary_snapshot"] = json.dumps(_bs, ensure_ascii=False)
                     if values is None:
                         reasons["NO_CHARGE_RULE"] += 1
                     else:
@@ -4325,6 +4717,7 @@ def register_rental_routes(app, connect, require_actor, audit):
             posting = today_jst()
             require_open_period(db, posting)
             payment = get(db, "payments", row_id, lock=True)
+            refuse_if_g103_managed_payment(db, row_id)
             existing = by_key(db, "payment_allocations", key)
             if existing:
                 return idempotent_result(db, "payment_allocations", existing, parameters)
@@ -4379,6 +4772,7 @@ def register_rental_routes(app, connect, require_actor, audit):
             require_open_period(db, posting)
             original = get(db, "payment_allocations", row_id)
             payment = get(db, "payments", original["payment_id"], lock=True)
+            refuse_if_g103_managed_payment(db, original["payment_id"])
             charge = get(db, "rent_charges", original["charge_id"], lock=True)
             existing = by_key(db, "payment_allocations", key)
             if existing:
@@ -4428,6 +4822,7 @@ def register_rental_routes(app, connect, require_actor, audit):
             posting = today_jst()
             require_open_period(db, posting)
             payment = get(db, "payments", row_id, lock=True)
+            refuse_if_g103_managed_payment(db, row_id)
             options = dict(payload)
             options.pop("reason")
             money_version(options, payment)
@@ -4811,6 +5206,13 @@ def register_rental_routes(app, connect, require_actor, audit):
         def operation(db):
             require_open_period(db, day)
             previous = period_record(db, period, lock=True)
+            if previous and previous["status"] == "PREPARED":
+                # M-31: legacy and G1-03 month-close entrances share
+                # the same month_closes record, period lock and
+                # snapshot chain; a second parallel prepare is refused
+                # (close or cancel the existing prepare first).
+                conflict("この期間は既に PREPARED です"
+                         "（新旧月締入口で同一の期間記録を共有します）")
             revision = previous["snapshot_version"] + 1 if previous else 1
             snapshot = json.dumps(rental_period_snapshot(db, day), sort_keys=True, separators=(",", ":"))
             digest = hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
@@ -5131,6 +5533,8 @@ def register_rental_routes(app, connect, require_actor, audit):
         month = month_value(payload["settlement_month"])
 
         def operation(db):
+            refuse_if_cutover_activated(
+                db, ("management_fee", "expenses"), "旧精算生成")
             settlement_period(db, month, today_jst())
             contract = decode(get(db, "management_contracts", contract_id, lock=True))
             if contract["status"] not in {"ACTIVE", "ENDED"} or contract["start_date"] > month_end(month):
@@ -5174,6 +5578,8 @@ def register_rental_routes(app, connect, require_actor, audit):
 
         def operation(db):
             row, _, _ = lock_settlement(db, row_id)
+            refuse_if_cutover_activated(
+                db, ("management_fee", "expenses"), "旧精算調整")
             if row["status"] != "DRAFT":
                 invalid("下書きの精算のみ調整できます")
             options = dict(payload)
@@ -5330,6 +5736,17 @@ def register_rental_routes(app, connect, require_actor, audit):
             if settlement_carry_out(db, source):
                 conflict("後続の精算に引き継いだ残高は、その精算で模擬送金してください")
             row, contract, operation_date = lock_settlement(db, row_id)
+            # M-31 / INV-10: simulated remittances stay isolated, but
+            # once the remittance domain is ACTIVATED a settlement
+            # that carries a formal remittance obligation must be
+            # paid through the formal engine, never the simulated one.
+            if cutover_state_of(db, "remittance") == "ACTIVATED" and \
+                    db.execute(
+                        """SELECT 1 FROM remittance_obligations
+                           WHERE tenant_id=? AND settlement_id=?
+                           LIMIT 1""", (TENANT_ID, row_id)).fetchone():
+                conflict("この精算には G1-03 送金義務が存在します。"
+                         "模擬送金ではなく正式送金経路を使用してください")
             options = dict(payload)
             check_version(options, row)
             if row["status"] != "FINALIZED":
@@ -5439,6 +5856,8 @@ def register_rental_routes(app, connect, require_actor, audit):
             elif action == "reject":
                 values.update(submitted_by=None, approved_by=None, approved_at=None)
             elif action == "finalize":
+                refuse_if_cutover_activated(
+                    db, ("management_fee", "expenses"), "旧精算確定")
                 # Spec 4.3 gate re-checked at finalize time.
                 g102_assert_share_gate(db, row["management_contract_id"],
                                        row["settlement_month"],

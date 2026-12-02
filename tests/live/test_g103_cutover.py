@@ -67,13 +67,57 @@ if match_contract is not None:
         "reason": "照合解消済みのため有効化",
         "management_contract_id": match_contract,
         "period_month": "2026-11-01"})
-    check("EX-32g ACTIVATED allowed once dual-check matches for scope",
-          status == 200 and body["state"] == "ACTIVATED", str(body)[:200])
+    # M-10 correction: a contract-scoped dual-check pass earns the
+    # contract a READY marker only. It must NOT flip the domain-global
+    # state to ACTIVATED (the domain is the upper gate, section 12.1).
+    check("EX-32g contract-scoped pass records READY only; the global "
+          "state is NOT flipped to ACTIVATED (M-10)",
+          status == 200 and body.get("contract_state") == "READY"
+          and body.get("state") == "READY", str(body)[:200])
+    status, body = finance.call("GET", f"{G103}/cutover")
+    states = {i["domain"]: i["state"] for i in body["items"]}
+    check("EX-32h remittance domain remains READY after the "
+          "contract-scoped pass", states.get("remittance") == "READY",
+          str(states))
+
+
+def opening_import(payload):
+    """M-32 (RW-5) lifecycle driver: register (DRAFT + control totals
+    recorded up front) -> validate -> confirm by the executive (the
+    real second person). Returns the confirm response, whose shape
+    matches the historical single-call posting response."""
+    items = payload["items"]
+    control = {"count": len(items),
+               "amount": sum(int(i["amount"]) for i in items)}
+    status, body = finance.call("POST", f"{G103}/opening-imports",
+                                {**payload, "control_totals": control})
+    assert status == 201, (status, body)
+    if not body.get("registered"):
+        body = dict(body)
+        body["posted"] = []
+        body["blocked"] = []
+        body["unresolved"] = []
+        body["totals"] = {"posted_count": 0, "posted_amount": 0,
+                          "duplicate_count": len(body.get("duplicates", [])),
+                          "blocked_count": 0, "unresolved_count": 0,
+                          "by_category": {}, "cash_amount": 0,
+                          "obligation_count": 0, "obligation_amount": 0}
+        return 201, body
+    batch_id = body["batch_id"]
+    s2, b2 = finance.call(
+        "POST", f"{G103}/opening-imports/{batch_id}/validate", {})
+    if s2 != 200:
+        return status, {**body, "validate_status": s2,
+                        "validate_body": b2}
+    s3, b3 = exec1.call(
+        "POST", f"{G103}/opening-imports/{batch_id}/confirm", {})
+    assert s3 == 201, (s3, b3)
+    return s3, b3
 
 # --- EX-33: opening import minimum path -----------------------------------------
 account_id = make_account("B4-OPEN")
 key1 = "legacy:ns1:OPENING_BALANCE:ACC-001"
-status, body = finance.call("POST", f"{G103}/opening-imports", {
+status, body = opening_import({
     "batch_code": "B4-OPEN-1",
     "items": [{"source_identity_key": key1,
                "object_category": "OPENING_BALANCE",
@@ -85,7 +129,7 @@ check("EX-33b cash landed exactly once in OPENING_BALANCE entries",
       sql("SELECT COALESCE(SUM(amount),0) FROM fund_ledger_entries "
           "WHERE source_type='OPENING_BALANCE' "
           f"AND fund_account_id={account_id}") == "1000000")
-status, body = finance.call("POST", f"{G103}/opening-imports", {
+status, body = opening_import({
     "batch_code": "B4-OPEN-2",
     "items": [{"source_identity_key": key1,
                "object_category": "OPENING_BALANCE",
@@ -101,7 +145,7 @@ check("EX-33c re-import with the same source_identity_key returns the "
 lease_id = int(sql("SELECT id FROM leases LIMIT 1"))
 ctype_id = int(sql("SELECT id FROM charge_types ORDER BY id LIMIT 1"))
 key2 = "legacy:ns1:OPENING_RECEIVABLE:RCV-001"
-status, body = finance.call("POST", f"{G103}/opening-imports", {
+status, body = opening_import({
     "batch_code": "B4-OPEN-3",
     "items": [{"source_identity_key": key2,
                "object_category": "OPENING_RECEIVABLE", "amount": 85000,
@@ -113,12 +157,26 @@ check("EX-33d opening receivable is separated by source type (not cash)",
       and sql("SELECT COUNT(*) FROM rent_charges WHERE source_type="
               "'OPENING_RECEIVABLE' AND source_reference="
               f"'opening:{key2}'") == "1", str(body)[:240])
-status, body = finance.call("POST", f"{G103}/opening-imports", {
+status, body = opening_import({
+    "batch_code": "B4-OPEN-BOGUS",
+    "control_totals": {"count": 1, "amount": 1},
     "items": [{"source_identity_key": "legacy:ns1:BOGUS:X-1",
                "object_category": "BOGUS", "amount": 1}]})
-check("EX-33e unknown categories are reported as blocked rows with reasons",
-      status == 201 and body["totals"]["blocked_count"] == 1
-      and body["blocked"][0]["reason"], str(body)[:240])
+check("EX-33e M-32: an unknown category can only register as DRAFT "
+      "(the old single-call blocked-row expectation encoded the "
+      "per-row capture-and-continue defect)",
+      status == 201 and body["status"] == "DRAFT", str(body)[:240])
+bogus_batch = body["batch_id"]
+status, body = finance.call(
+    "POST", f"{G103}/opening-imports/{bogus_batch}/validate", {})
+check("EX-33e2 M-32: full pre-validation blocks the unknown category; "
+      "the batch stays DRAFT and nothing is booked",
+      status == 422 and any("BOGUS" in b for b in blockers_of(body))
+      and sql(f"SELECT status FROM migration_batches WHERE id={bogus_batch}")
+      == "DRAFT"
+      and sql("SELECT COUNT(*) FROM migration_batch_items WHERE "
+              "root_identity_key='legacy:ns1:BOGUS:X-1' "
+              "AND result='POSTED'") == "0", str(body)[:240])
 
 # --- F: per-account close blockers ------------------------------------------------
 status, body = finance.call("GET", f"{G103}/remittance-obligations?status=OPEN")
@@ -201,7 +259,7 @@ ob_item = {"source_identity_key": key_ob,
            "bank_account_number": "7654321",
            "bank_account_holder": "\uff94\uff8f\uff80\uff9e\uff80\uff9b\uff73",
            "fund_account_id": account_id}
-status, body = finance.call("POST", f"{G103}/opening-imports", {
+status, body = opening_import({
     "batch_code": "B5-OPEN-OB", "items": [ob_item]})
 check("B5-01 settled-not-remitted opening row posts (not blocked)",
       status == 201 and body["totals"]["posted_count"] == 1
@@ -230,7 +288,7 @@ check("B5-05 reconciliation split: obligation counted as obligation, "
       body["totals"]["obligation_count"] == 1
       and body["totals"]["obligation_amount"] == 68750
       and body["totals"]["cash_amount"] == 0, str(body["totals"])[:240])
-status, body = finance.call("POST", f"{G103}/opening-imports", {
+status, body = opening_import({
     "batch_code": "B5-OPEN-OB2", "items": [ob_item]})
 check("B5-06 re-import is idempotent via the ROOT source_identity_key "
       "(no second settlement, no second obligation)",
@@ -283,7 +341,7 @@ mx_items = [
      "object_category": "UNRESOLVED", "amount": 1000,
      "follow_up_due": "2027-01-31"},
 ]
-status, body = finance.call("POST", f"{G103}/opening-imports", {
+status, body = opening_import({
     "batch_code": "B5-OPEN-MX", "items": mx_items})
 check("B5-07 all remaining funds rows land (7 posted + 1 unresolved, "
       "0 blocked)",

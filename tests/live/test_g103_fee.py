@@ -408,9 +408,19 @@ ins1 = body["id"]
 finance.call("POST", f"{G103}/payment-instructions/{ins1}/submit", {})
 status, body = exec1.call("POST", f"{G103}/payment-instructions/{ins1}/approve", {})
 line1 = body["lines"][0]["id"]
+sql(f"""INSERT INTO bank_transactions
+        (tenant_id, fund_account_id, transaction_date, direction,
+         amount, counterparty_name, dedup_status, status,
+         created_by, updated_by)
+        VALUES (1, {company_account}, '2026-11-25', 'OUT', 12000,
+                '振替', 'CLEAN', 'IMPORTED', 4, 4)""")
+fee_out = int(sql("SELECT MAX(id) FROM bank_transactions "
+                  f"WHERE fund_account_id={company_account} "
+                  "AND direction='OUT'"))
 status, body = finance.call(
     "POST", f"{G103}/payment-instructions/{ins1}/lines/{line1}/execute",
-    {"amount": 12000, "paid_date": "2026-11-25"})
+    {"amount": 12000, "paid_date": "2026-11-25",
+     "bank_evidence_ref": f"banktxn:{fee_out}"})
 check("F03 advance executed", status == 201, str(body)[:200])
 status, body = finance.call("POST", f"{G103}/settlements/generate",
                             {"management_contract_id": contract1,
@@ -516,9 +526,18 @@ check("F13 repayment initiated; L NOT reduced by initiation alone",
 exec1.call("POST", f"{G103}/management-fee-repayments/{repay}/approve", {})
 check("F14 approval is authorization only: L still 1250 before evidence",
       fee_family(root3)["L"] == 1250)
+sql(f"""INSERT INTO bank_transactions
+        (tenant_id, fund_account_id, transaction_date, direction,
+         amount, counterparty_name, dedup_status, status,
+         created_by, updated_by)
+        VALUES (1, {account_id}, '2026-11-25', 'OUT', 500,
+                '振替', 'CLEAN', 'IMPORTED', 4, 4)""")
+fee_repay_out = int(sql("SELECT MAX(id) FROM bank_transactions "
+                        f"WHERE fund_account_id={account_id} "
+                        "AND direction='OUT'"))
 status, body = finance.call("POST",
                             f"{G103}/management-fee-repayments/{repay}/confirm",
-                            {"evidence_ref": "BANK_TXN:FEE3"})
+                            {"evidence_ref": f"banktxn:{fee_repay_out}"})
 check("F15 evidence-backed confirmation settles 500 (L=750)",
       status == 200 and fee_family(root3)["L"] == 750, str(body)[:200])
 status, body = finance.call("POST", f"{G103}/settlements/generate", {

@@ -86,6 +86,9 @@ status, body = finance.call(
 check("EX-09b regeneration returns the identical file hash (idempotent)",
       status == 200 and body["file_hash"] == file_hash1
       and body.get("idempotent") is True, str(body)[:200])
+sql("""UPDATE auth_sessions SET step_up_at =
+       DATE_ADD(UTC_TIMESTAMP(), INTERVAL 9 HOUR)
+       WHERE user_id=4 AND revoked_at IS NULL""")
 status, dl = exec1.call("GET", f"{G103}/remittance-batches/{batch1_id}/file")
 raw = base64.b64decode(dl["content_base64"])
 records = raw.decode("shift_jis").split("\r\n")
@@ -192,9 +195,12 @@ check("EX-11a partial arrival: F=arrived, shortfall isolated as D, "
       and ob3["status"] != "CONFIRMED", str(dims))
 diff_id = int(sql("SELECT id FROM remittance_differences "
                   f"WHERE obligation_id={ob3['id']} AND status='OPEN'"))
+_evidence_file = int(sql("SELECT MIN(id) FROM stored_files"))
 status, body = exec1.call(
     "POST", f"{G103}/remittance-differences/{diff_id}/resolve",
-    {"bearer": "BANK_FEE", "note": "手数料差額として処置確定"})
+    {"bearer": "BANK_FEE", "note": "手数料差額として処置確定",
+     "disposition_kind": "BANK_FEE_WAIVER",
+     "evidence_file_id": _evidence_file})
 ob3 = obligation_of(stl3)
 check("EX-11b resolved difference becomes P_d and completes CONFIRMED",
       status == 200 and ob3["status"] == "CONFIRMED"
@@ -261,7 +267,9 @@ check("EX-31a resend success alone does not confirm while D unresolved",
 diff4 = int(sql("SELECT id FROM remittance_differences "
                 f"WHERE obligation_id={ob4['id']} AND status='OPEN'"))
 exec1.call("POST", f"{G103}/remittance-differences/{diff4}/resolve",
-           {"bearer": "COMPANY", "note": "会社負担で処置確定"})
+           {"bearer": "COMPANY", "note": "会社負担で処置確定",
+            "disposition_kind": "COMPANY_ABSORPTION",
+            "evidence_file_id": _evidence_file})
 check("EX-31b only after P_d does the obligation reach CONFIRMED",
       obligation_of(stl4)["status"] == "CONFIRMED")
 
@@ -291,8 +299,12 @@ status, queue = finance.call("GET", f"{G103}/remittance-results/exceptions")
 check("EX-22c UNKNOWN sits in the exception queue (no auto resend)",
       any(a["id"] == attempt5 for a in queue["unknown_attempts"]),
       str(queue)[:200])
-import_result([{"attempt_id": attempt5, "result": "SUCCEEDED",
-                "actual_amount": 90000, "debit_confirmed": True}])
+status, body = exec1.call("POST", f"{G103}/remittance-results/import", {
+    "evidence_type": "BANK_RESULT_FILE",
+    "lines": [{"attempt_id": attempt5, "result": "SUCCEEDED",
+               "actual_amount": 90000, "debit_confirmed": True,
+               "bank_reference": "BANK-REF-EX22-FINAL"}]})
+assert status == 201, (status, body)
 ob5 = obligation_of(stl5)
 check("EX-22d final evidence settles UNKNOWN to CONFIRMED, debit fact "
       "written exactly once",

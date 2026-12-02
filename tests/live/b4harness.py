@@ -36,7 +36,19 @@ def guard_environment():
                           "DEPLOYMENT_ID"], capture_output=True, text=True)
     assert out.stdout.strip() == "sumaiboard-g103test", out.stdout
     assert sql("SELECT DATABASE()") == "sb_g103"
-    print("environment guard OK")
+    # N-01 (RW-6): the faketime premise of the whole B4+ suite family
+    # must be VERIFIED at harness start, not assumed -- the app clock
+    # has to sit at the compose-configured frozen instant.
+    fake_env = subprocess.run(
+        ["docker", "exec", "g103test-app", "printenv", "FAKETIME"],
+        capture_output=True, text=True).stdout.strip()
+    app_date = subprocess.run(
+        ["docker", "exec", "g103test-app", "date", "-u", "+%Y-%m-%d"],
+        capture_output=True, text=True).stdout.strip()
+    assert fake_env and fake_env.startswith(app_date), (
+        f"faketime NOT in effect: FAKETIME={fake_env!r} "
+        f"app date={app_date!r}")
+    print(f"environment guard OK (faketime self-check: {fake_env})")
 
 
 class Client:

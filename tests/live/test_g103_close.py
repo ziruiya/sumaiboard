@@ -29,24 +29,27 @@ sql("""INSERT INTO month_closes (id, period, snapshot_version, status,
        snapshot_json, snapshot_sha256, prepared_by, prepared_at)
        VALUES ('b4-close-202608', '2026-08', 1, 'CLOSED', '{"scope":"rental"}',
                'x', 3, UTC_TIMESTAMP(6))""")
+# M-30 (RW-5) corrected expectations: the frozen state machine allows
+# prepare ONLY from OPEN / REOPENED. The former EX-23d-f expectations
+# (prepare from CLOSED succeeds and cancel restores CLOSED) encoded
+# the defect itself; they are replaced, not deleted (M-16 ledger).
 status, body = finance.call("POST", f"{G103}/month-closes/2026-08/prepare", {})
-check("EX-23d prepare from CLOSED saves origin CLOSED",
-      status == 201 and body["origin_period_status"] == "CLOSED",
-      str(body)[:200])
-status, body = finance.call("POST", f"{G103}/month-closes/2026-08/cancel-prepare",
-                            {"reason": "原状復元テスト"})
-check("EX-23e cancel restores CLOSED (not OPEN)",
-      status == 200 and body["status"] == "CLOSED", str(body)[:200])
+check("EX-23d M-30: prepare from CLOSED is refused (OPEN/REOPENED only)",
+      status == 409, str(status) + str(body)[:200])
+check("EX-23e M-30: the refused prepare created no new month-close row",
+      sql("SELECT COUNT(*) FROM month_closes WHERE period='2026-08'")
+      == "1", "")
 status, body = finance.call("GET", f"{G103}/month-closes/2026-08")
-check("EX-23f persisted state is CLOSED again",
+check("EX-23f persisted state remains CLOSED",
       body["status"] == "CLOSED", str(body)[:200])
 
 # --- EX-23c: REOPENED origin keeps its scope ---------------------------------
 sql("""INSERT INTO month_closes (id, period, snapshot_version, status,
        snapshot_json, snapshot_sha256, prepared_by, prepared_at,
-       reopen_reason)
+       origin_scope_ref, reopen_reason)
        VALUES ('b4-close-202609', '2026-09', 1, 'REOPENED', '{"scope":"rental"}',
-               'x', 3, UTC_TIMESTAMP(6), 'scope:allocations')""")
+               'x', 3, UTC_TIMESTAMP(6), 'scope:allocations',
+               '再開理由テキスト')""")
 status, body = finance.call("POST", f"{G103}/month-closes/2026-09/prepare", {})
 check("EX-23g prepare from REOPENED saves origin + scope",
       status == 201 and body["origin_period_status"] == "REOPENED"

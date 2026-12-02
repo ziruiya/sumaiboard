@@ -180,14 +180,38 @@ def register_g103_routes(app, connect, require_actor, audit,
     # period status is re-checked while holding the locks, and only then
     # may entity rows be locked (period locks always precede entity locks).
     # ------------------------------------------------------------------
+    def _reopen_scope_tokens(row):
+        """Structured reopen scope identities held by ONE approval
+        record: the origin_scope_ref entries (comma/semicolon/space
+        separated; an entry may carry the 'scope:' prefix). Returns
+        the exact token set in both prefixed and bare forms."""
+        tokens = set()
+        raw = (row or {}).get("origin_scope_ref")
+        if raw:
+            for part in re.split(r"[,;\s]+", str(raw)):
+                part = part.strip()
+                if not part:
+                    continue
+                tokens.add(part)
+                if part.startswith("scope:"):
+                    tokens.add(part[len("scope:"):])
+        return tokens
+
     def lock_periods(db, months, *, scope=None):
         """Take period locks for `months` (iterable of date, day=1) in
         ascending order and re-check each month's status under the lock.
-        PREPARED/CLOSED/REOPEN_REQUESTED reject with 423. REOPENED months
-        only accept writes whose scope token was approved for the reopen
-        (the token must appear in origin_scope_ref / reopen_reason)."""
+        PREPARED/CLOSED/REOPEN_REQUESTED reject with 423. REOPENED
+        months only accept writes whose scope token EXACTLY matches a
+        structured scope identity on the CURRENT approval record (the
+        latest snapshot_version row, M-18 / INV-03-04): free-text
+        reopen reasons are never an authorization source, historical
+        or superseded records are never inherited, and substring
+        matching is not a match."""
         ordered = sorted({month.replace(day=1) for month in months})
         statuses = {}
+        wanted = scope
+        if isinstance(wanted, str) and wanted.startswith("scope:"):
+            wanted = wanted[len("scope:"):]
         for month in ordered:
             period = month.strftime("%Y-%m")
             db.execute(
@@ -197,21 +221,19 @@ def register_g103_routes(app, connect, require_actor, audit,
                 "SELECT period FROM month_close_period_locks "
                 "WHERE period=? FOR UPDATE", (period,))
             rows = db.execute(
-                """SELECT status, origin_scope_ref, reopen_reason
+                """SELECT status, origin_scope_ref
                    FROM month_closes WHERE period=?
                    ORDER BY snapshot_version DESC""", (period,),
             ).fetchall()
-            status = rows[0]["status"] if rows else "OPEN"
+            current = rows[0] if rows else None
+            status = current["status"] if current else "OPEN"
             statuses[period] = status
             if status in ("PREPARED", "CLOSED", "REOPEN_REQUESTED"):
                 period_locked(
                     f"{period} は {status} のため書き込みできません"
                     "（更正は開放月に origin を対象月として記帳してください）")
             if status == "REOPENED":
-                haystack = " ".join(
-                    str(row.get(key) or "") for row in rows
-                    for key in ("origin_scope_ref", "reopen_reason"))
-                if not scope or scope not in haystack:
+                if not wanted or wanted not in _reopen_scope_tokens(current):
                     period_locked(
                         f"{period} は REOPENED ですが、本書込は再開承認の"
                         "事項清単に含まれていません")
@@ -799,26 +821,53 @@ def register_g103_routes(app, connect, require_actor, audit,
             invalid("有効（EFFECTIVE）な管理費控除のみ業務事実にできます")
         root = get(db, "management_fee_accruals",
                    fact["root_accrual_id"], lock=True)
-        family = db.execute(
-            """SELECT COALESCE(SUM(accrued_amount),0) AS a
-               FROM management_fee_accruals WHERE tenant_id=?
-                 AND (id=? OR original_accrual_id=?)""",
-            (TENANT_ID, root["id"], root["id"])).fetchone()
-        return root["management_contract_id"], int(family["a"])
+        # M-01 (RW-3): the conversion limit is the EFFECTIVELY RECOVERED
+        # amount of this deduction line -- the net EFFECTIVE deductions
+        # on the same (root, settlement_line) -- never the accrual
+        # family's gross accrued total. An accrual proves a receivable,
+        # not recovered funds.
+        recovered = db.execute(
+            """SELECT COALESCE(SUM(amount),0) AS a
+               FROM management_fee_deductions WHERE tenant_id=?
+                 AND root_accrual_id=? AND settlement_line_id=?
+                 AND effective_status='EFFECTIVE'""",
+            (TENANT_ID, root["id"],
+             fact["settlement_line_id"])).fetchone()
+        return root["management_contract_id"], int(recovered["a"])
 
     def conversion_used(db, ref):
-        """Cumulative amount already converted against this exact fact
-        (exact-fact accounting; proportional pool attribution is
-        forbidden, so no cross-fact sharing is computed)."""
+        """Cumulative amount already converted against this fact's
+        economic pool. SETTLEMENT and DEDUCTION refs that name the same
+        economic fact (a deduction belonging to the settlement) share
+        ONE pool: consumption recorded under either ref counts against
+        both, so the same recovered money can never be converted twice
+        by switching the ref type (M-01/M-02, carryover item 1)."""
         match = FACT_REF_RE.fullmatch(ref or "")
         ftype, fid = match.group(1), int(match.group(2))
-        row = db.execute(
-            """SELECT COALESCE(SUM(amount),0) AS used
-               FROM fund_ledger_entries WHERE tenant_id=?
-                 AND direction='OUT'
-                 AND source_type=? AND source_id=?""",
-            (TENANT_ID, f"business_fact:{ftype}", fid)).fetchone()
-        return int(row["used"])
+        refs = {(ftype, fid)}
+        if ftype == "SETTLEMENT":
+            for row in db.execute(
+                    """SELECT id FROM management_fee_deductions
+                       WHERE tenant_id=? AND settlement_id=?""",
+                    (TENANT_ID, fid)).fetchall():
+                refs.add(("DEDUCTION", int(row["id"])))
+        else:
+            row = db.execute(
+                """SELECT settlement_id FROM management_fee_deductions
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, fid)).fetchone()
+            if row is not None:
+                refs.add(("SETTLEMENT", int(row["settlement_id"])))
+        total = 0
+        for rtype, rid in refs:
+            row = db.execute(
+                """SELECT COALESCE(SUM(amount),0) AS used
+                   FROM fund_ledger_entries WHERE tenant_id=?
+                     AND direction='OUT'
+                     AND source_type=? AND source_id=?""",
+                (TENANT_ID, f"business_fact:{rtype}", rid)).fetchone()
+            total += int(row["used"])
+        return total
 
     def transfer_view(db, row):
         view = dict(row)
@@ -1003,6 +1052,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                      "必須です"])
 
         def operation(db):
+            # M-09 unified lock order: period locks FIRST, then the
+            # instruction / account / evidence entity locks.
+            lock_periods(db, [funds_date.replace(day=1)],
+                         scope="transfer")
             instruction = get(db, "fund_transfer_instructions", row_id,
                               lock=True)
             if instruction["status"] not in (
@@ -1017,10 +1070,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                 conflict(f"{leg} 腿は既に登記されています")
             account_id = instruction["from_account_id"] if leg == "OUT" \
                 else instruction["to_account_id"]
-            # Unified lock set: period locks first (ascending), then the
-            # account row, then the evidence row (section 1.1).
-            lock_periods(db, [funds_date.replace(day=1)],
-                         scope="transfer")
+            # Period locks were taken at the top of this operation
+            # (M-09 unified order); entity locks follow here.
             account = get(db, "fund_accounts", account_id, lock=True)
             if account["status"] != "ACTIVE":
                 blocked([f"口座 {account_id} は有効ではありません"])
@@ -1047,10 +1098,35 @@ def register_g103_routes(app, connect, require_actor, audit,
                 if bank_txn["nature_kind"] not in (
                         None, "INTERNAL_TRANSFER"):
                     blocked(["銀行取引行は既に別の資金事実に分類されています"])
+                # M-21 sweep (RW-3): a pre-cutoff bank row may not be
+                # used to (re)create transfer cash facts either -- the
+                # cutoff guard covers every first-cash entrance, not
+                # only convert/isolate.
+                _cutoff = migration_cutoff(db)
+                if _cutoff is not None and \
+                        bank_txn["transaction_date"] <= _cutoff and \
+                        _verified_opening_fact(db, bank_txn) is None:
+                    blocked(["期初 cutoff 以前の銀行取引行は期初事実と"
+                             "突合できないため、振替発生の現金事実を"
+                             "作れません"])
             if _is_int(values.get("evidence_file_id")):
                 get(db, "stored_files", values["evidence_file_id"])
             amount = int(instruction["amount"])
             contract_id = instruction["management_contract_id"]
+            if instruction["cross_nature"] and leg == "OUT":
+                # M-02 (RW-3): re-validate the cumulative conversion
+                # limit HERE, at actual occurrence time, inside the
+                # unified lock set (period locks and the instruction /
+                # account locks are already held; fact_resolution takes
+                # the fact locks). Confirmation alone must not let two
+                # confirmed instructions jointly over-consume one fact.
+                _fact_contract, fact_amount = fact_resolution(
+                    db, instruction["business_ref"])
+                used = conversion_used(db, instruction["business_ref"])
+                if used + amount > fact_amount:
+                    blocked([f"業務事実の有効額度を超えています"
+                             f"（事実金額 {fact_amount} 円・既変換 {used} 円・"
+                             f"本件 {amount} 円）"])
             if leg == "OUT":
                 source_type, source_id = "fund_transfer", row_id
                 if instruction["cross_nature"]:
@@ -1130,6 +1206,236 @@ def register_g103_routes(app, connect, require_actor, audit,
     # ------------------------------------------------------------------
     # Section 2.4: account reconciliations (revision + watermark).
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # RW-4 shared gates (M-07 / M-19 / M-20 / M-24 / M-25 / M-26 /
+    # M-37 / M-40). One qualification source for every consumer; no
+    # parallel re-implementations.
+    # ------------------------------------------------------------------
+    def expense_formally_confirmed(item):
+        """M-24 unified formal-confirmation qualification (spec 6.1 /
+        6.2 / 7.1): an expense item is formally confirmed ONLY when
+        status='CONFIRMED' AND confirmed_at is set. The B3-11 composite
+        (status='CONFIRMED' + confirmed_at=NULL) is a DRAFT and must
+        never satisfy a payment, settlement, reservation, recovery or
+        any other expense consumer."""
+        return item["status"] == "CONFIRMED" \
+            and item["confirmed_at"] is not None
+
+    def bank_txn_id_of_ref(ref):
+        """M-40 bank fact identity: 'banktxn:{id}' (the BANK_TXN:
+        spelling is accepted for the same numeric identity)."""
+        if not isinstance(ref, str):
+            return None
+        match = re.match(r"(?i)^bank_?txn:(\d+)$", ref.strip())
+        return int(match.group(1)) if match else None
+
+    def bank_fact_for_ref(db, ref, *, direction, account_id, amount,
+                          on_date=None):
+        """M-40: resolve a bank evidence reference to a REAL
+        bank_transactions fact and verify amount / direction / account
+        / date / non-duplicate status. Returns the row; 422 otherwise.
+        Approval is authorization only -- it is never bank evidence."""
+        txn_id = bank_txn_id_of_ref(ref)
+        if txn_id is None:
+            invalid("bank_evidence_ref は実在する銀行取引への参照"
+                    "（banktxn:{id}）で指定してください")
+        txn = db.execute(
+            "SELECT * FROM bank_transactions WHERE tenant_id=? AND id=?",
+            (TENANT_ID, txn_id)).fetchone()
+        if txn is None:
+            invalid("bank_evidence_ref の銀行取引が存在しません")
+        if int(txn["fund_account_id"]) != int(account_id):
+            invalid("銀行証拠の口座が支払口座と一致しません")
+        if txn["direction"] != direction:
+            invalid("銀行証拠の方向が資金の方向と一致しません")
+        if int(txn["amount"]) != int(amount):
+            invalid("銀行証拠の金額が実行金額と一致しません")
+        if txn["dedup_status"] == "CONFIRMED_DUPLICATE" \
+                or txn["status"] == "EXCLUDED":
+            invalid("銀行証拠の取引は重複・除外済みで証拠資格がありません")
+        if on_date is not None and txn["transaction_date"] != on_date:
+            invalid("銀行証拠の日付が支払日と一致しません")
+        return txn
+
+    def bank_evidence_consumed(db, ref, *, exclude_line_id=None,
+                               exclude_repayment_id=None):
+        """M-40 fact-identity anti-replay: one real bank fact funds at
+        most one cash fact. Checks instruction-line executions, fee
+        credit repayments and expense payments (RW-4 column)."""
+        for row in db.execute(
+                """SELECT id FROM expense_payment_instruction_lines
+                   WHERE tenant_id=? AND bank_evidence_ref=?
+                     AND executed_amount>0""", (TENANT_ID, ref)).fetchall():
+            if exclude_line_id is None or int(row["id"]) != exclude_line_id:
+                return True
+        for row in db.execute(
+                """SELECT id FROM management_fee_repayments
+                   WHERE tenant_id=? AND evidence_ref=?
+                     AND status='CONFIRMED'""", (TENANT_ID, ref)).fetchall():
+            if exclude_repayment_id is None \
+                    or int(row["id"]) != exclude_repayment_id:
+                return True
+        if db.execute(
+                """SELECT id FROM expense_payments WHERE tenant_id=?
+                     AND bank_evidence_ref=? LIMIT 1""",
+                (TENANT_ID, ref)).fetchone() is not None:
+            return True
+        return False
+
+    def bridge_fact_signed(db, account, row, item):
+        """M-20 (spec 2.4 / R3-01): re-derive a bridge item's signed
+        amount from the REAL fact -- account ownership, amount cap,
+        direction consistency, timing (fact date not after the period
+        month-end), evidence qualification and single consumption
+        within the currently valid reconciliations. Returns
+        (signed_amount, blocker_or_None). The requested amount is
+        never trusted on its own."""
+        fact_type = item.get("fact_ref_type")
+        table = {"LEDGER_ENTRY": "fund_ledger_entries",
+                 "BANK_TRANSACTION": "bank_transactions",
+                 "TRANSFER": "fund_transfer_instructions"}.get(fact_type)
+        if table is None:
+            return 0, "橋接項目の事実種別が正しくありません"
+        fact = db.execute(
+            f"SELECT * FROM {table} WHERE tenant_id=? AND id=?",
+            (TENANT_ID, item["fact_ref_id"])).fetchone()
+        if fact is None:
+            return 0, (f"橋接項目の事実 {fact_type}:"
+                       f"{item['fact_ref_id']} が存在しません")
+        amount = int(item["amount"])
+        month_end = _month_end(row["period_month"])
+        evidence = str(item.get("evidence_ref") or "")
+        stored = re.match(r"^stored_file:(\d+)$", evidence)
+        if stored:
+            if db.execute(
+                    "SELECT id FROM stored_files WHERE tenant_id=? "
+                    "AND id=?", (TENANT_ID, int(stored.group(1)))
+                    ).fetchone() is None:
+                return 0, "橋接項目の証拠ファイルが存在しません"
+        elif bank_txn_id_of_ref(evidence) is None:
+            return 0, ("橋接項目には実在する証拠参照（stored_file:{id} "
+                       "または banktxn:{id}）が必要です")
+        for other in db.execute(
+                """SELECT bridge_items FROM fund_account_reconciliations
+                   WHERE tenant_id=? AND fund_account_id=?
+                     AND status='CONFIRMED' AND id<>?""",
+                (TENANT_ID, account["id"], row["id"])).fetchall():
+            for used in (_json_of(other["bridge_items"], []) or []):
+                if isinstance(used, dict) \
+                        and used.get("fact_ref_type") == fact_type \
+                        and used.get("fact_ref_id") == item["fact_ref_id"]:
+                    return 0, ("橋接項目の事実は既に別の有効照合で"
+                               "消費されています")
+        if fact_type == "LEDGER_ENTRY":
+            if int(fact["fund_account_id"]) != int(account["id"]):
+                return 0, "橋接項目の事実が対象口座に属していません"
+            if amount > int(fact["amount"]):
+                return 0, "橋接項目の金額が事実額を超えています"
+            if fact["posting_date"] > month_end:
+                return 0, "橋接項目の事実日が対象月末より後です"
+            if item["direction"] != "LEDGER_ONLY":
+                return 0, "橋接項目の方向が台帳事実と一致しません"
+            return (-amount if fact["direction"] == "IN" else amount), None
+        if fact_type == "BANK_TRANSACTION":
+            if int(fact["fund_account_id"]) != int(account["id"]):
+                return 0, "橋接項目の事実が対象口座に属していません"
+            if amount > int(fact["amount"]):
+                return 0, "橋接項目の金額が事実額を超えています"
+            if fact["transaction_date"] > month_end:
+                return 0, "橋接項目の事実日が対象月末より後です"
+            if fact["status"] == "EXCLUDED" \
+                    or fact["dedup_status"] == "CONFIRMED_DUPLICATE":
+                return 0, "橋接項目の銀行取引に証拠資格がありません"
+            if item["direction"] != "BANK_ONLY":
+                return 0, "橋接項目の方向が銀行事実と一致しません"
+            return (amount if fact["direction"] == "IN" else -amount), None
+        # TRANSFER: only an in-transit leg is a timing difference.
+        if int(fact["from_account_id"]) != int(account["id"]) \
+                and int(fact["to_account_id"]) != int(account["id"]):
+            return 0, "橋接項目の振替が対象口座に関係していません"
+        if amount > int(fact["amount"]):
+            return 0, "橋接項目の金額が事実額を超えています"
+        if fact["status"] != "IN_TRANSIT":
+            return 0, "橋接できる振替は在途（IN_TRANSIT）のもののみです"
+        return (amount if item["direction"] == "BANK_ONLY"
+                else -amount), None
+
+    def validate_bridge_items(db, account, row, items):
+        """Shared M-20 bridge validation for approve + confirm:
+        required fields, positive integer amounts, per-revision fact
+        uniqueness, and the real-fact re-derivation of every signed
+        amount. Returns (bridge_signed, blockers)."""
+        blockers = []
+        seen_facts = set()
+        bridge_signed = 0
+        for item in items:
+            if not isinstance(item, dict):
+                invalid("bridge_items の形式が正しくありません")
+            for key in ("direction", "amount", "fact_ref_type",
+                        "fact_ref_id", "evidence_ref",
+                        "expected_resolution"):
+                if item.get(key) is None:
+                    blockers.append(
+                        f"橋接項目に必須項目 {key} がありません")
+            if item.get("direction") not in ("LEDGER_ONLY", "BANK_ONLY"):
+                blockers.append("橋接項目の方向が正しくありません")
+                continue
+            if not _is_int(item.get("amount")) or item["amount"] <= 0:
+                blockers.append("橋接項目の金額は正の整数です")
+                continue
+            fact_key = (item.get("fact_ref_type"),
+                        item.get("fact_ref_id"))
+            if fact_key in seen_facts:
+                blockers.append(
+                    "同一の資金事実が複数の橋接項目から参照されています")
+            seen_facts.add(fact_key)
+            signed, blocker = bridge_fact_signed(db, account, row, item)
+            if blocker is not None:
+                blockers.append(blocker)
+            else:
+                bridge_signed += signed
+        return bridge_signed, blockers
+
+    def reconciliation_approval_blockers(db, row, actor, bridge_items,
+                                         derived):
+        """M-19 (spec 2.4 / 13.2 / INV-08): a bridge-bearing
+        confirmation requires a REAL executive approval fact recorded
+        by the approve endpoint -- never a requester-supplied user id.
+        The approval binds revision, watermark, statement balance and
+        the exact bridge item set; any substantive change after
+        approval invalidates it."""
+        blockers = []
+        if row["approved_by"] is None or not row["approval_snapshot"]:
+            blockers.append("橋接を含む確定には executive の承認事実が"
+                            "必要です（承認端点での実操作が必要です）")
+            return blockers
+        snapshot = _json_of(row["approval_snapshot"], {}) or {}
+        if int(snapshot.get("revision") or -1) != int(row["revision"]):
+            blockers.append("承認後に照合 revision が変化しています"
+                            "（承認は失効しました）")
+        if snapshot.get("ledger_watermark") != watermark_of(derived):
+            blockers.append("承認後に台帳の水位標記が変化しています"
+                            "（承認は失効しました）")
+        if snapshot.get("statement_balance") != row["statement_balance"]:
+            blockers.append("承認後に月末銀行残高が変化しています"
+                            "（承認は失効しました）")
+        approved_bridge = snapshot.get("bridge_items") or []
+        if json.dumps(approved_bridge, sort_keys=True, default=str) \
+                != json.dumps(bridge_items, sort_keys=True, default=str):
+            blockers.append("承認後に橋接明細が変化しています"
+                            "（承認は失効しました）")
+        if int(row["approved_by"]) == actor.user_id:
+            blockers.append("橋接を含む確定の承認者は確定者と別人で"
+                            "なければなりません（executive 承認）")
+        approver = db.execute("SELECT role FROM users WHERE id=?",
+                              (int(row["approved_by"]),)).fetchone()
+        if approver is None or NORMALIZED_ROLES.get(
+                approver["role"], approver["role"]) != "executive":
+            blockers.append("橋接を含む確定の承認者は executive で"
+                            "なければなりません")
+        return blockers
+
     def current_reconciliation(db, account_id, month):
         return db.execute(
             """SELECT * FROM fund_account_reconciliations
@@ -1321,7 +1627,8 @@ def register_g103_routes(app, connect, require_actor, audit,
 
     def reconciliation_view(db, row):
         view = dict(row)
-        for key in ("ledger_watermark", "bridge_items", "balance_basis"):
+        for key in ("ledger_watermark", "bridge_items", "balance_basis",
+                    "approval_snapshot"):
             if isinstance(view.get(key), (str, bytes)):
                 view[key] = json.loads(view[key])
         derived = derived_balance(db, row["fund_account_id"],
@@ -1368,6 +1675,8 @@ def register_g103_routes(app, connect, require_actor, audit,
         month = _check_month(values["period_month"], "period_month")
 
         def operation(db):
+            # M-09: period lock before the account entity lock.
+            lock_periods(db, [month], scope="reconciliation")
             account = get(db, "fund_accounts",
                           values["fund_account_id"], lock=True)
             if account["is_simulated"]:
@@ -1415,7 +1724,11 @@ def register_g103_routes(app, connect, require_actor, audit,
                             else json.loads(current["bridge_items"] or "[]")),
                         "difference_amount":
                             (statement - derived["ledger_balance"])
-                            if statement is not None else 0})
+                            if statement is not None else 0,
+                        # M-19: regeneration is a substantive change;
+                        # any earlier executive approval is void.
+                        "approved_by": None, "approved_at": None,
+                        "approval_snapshot": None})
                 row_id = current["id"]
             else:
                 row_id = insert(db, actor, "fund_account_reconciliations",
@@ -1445,14 +1758,92 @@ def register_g103_routes(app, connect, require_actor, audit,
 
         return write(operation)
 
-    @router.post("/reconciliations/{row_id}/confirm")
-    def confirm_reconciliation(row_id: int, payload: dict,
-                               actor=Depends(finance)):
-        values = body_of(payload, ("bridge_items",
-                                   "executive_confirmed_by"))
+    @router.post("/reconciliations/{row_id}/approve")
+    def approve_reconciliation(row_id: int, payload: dict,
+                               actor=Depends(executive)):
+        """M-19: the executive approval FACT for a bridge-bearing
+        reconciliation. Only a real executive call creates it; it binds
+        revision, watermark, statement balance and the exact bridge
+        items. The confirmer (hq_finance) can never create it by
+        naming an executive in the confirm payload."""
+        values = body_of(payload, ("bridge_items",),
+                         required=("bridge_items",))
         bridge_items = values.get("bridge_items") or []
 
         def operation(db):
+            peek = get(db, "fund_account_reconciliations", row_id)
+            lock_periods(db, [peek["period_month"]],
+                         scope="reconciliation")
+            row = get(db, "fund_account_reconciliations", row_id,
+                      lock=True)
+            if row["status"] != "DRAFT":
+                conflict(f"状態 {row['status']} では承認できません")
+            account = get(db, "fund_accounts", row["fund_account_id"],
+                          lock=True)
+            derived = derived_balance(db, account["id"],
+                                      row["period_month"])
+            stored = row["ledger_watermark"]
+            if isinstance(stored, (str, bytes)):
+                stored = json.loads(stored)
+            blockers = []
+            if watermark_of(derived) != stored:
+                blockers.append("台帳の水位標記が生成時から変化しています"
+                                "（再生成が必要です）")
+            if row["statement_balance"] is None:
+                blockers.append("月末銀行残高が決定規則①②のいずれでも"
+                                "確定できません")
+            if not isinstance(bridge_items, list) or not bridge_items:
+                invalid("bridge_items を 1 件以上指定してください")
+            bridge_signed, item_blockers =                 validate_bridge_items(db, account, row, bridge_items)
+            blockers.extend(item_blockers)
+            if row["statement_balance"] is not None and not item_blockers:
+                difference = int(row["statement_balance"]) \
+                    - derived["ledger_balance"] - bridge_signed
+                if difference != 0:
+                    blockers.append(
+                        f"未説明残差が {difference} 円あります"
+                        "（残差≠0では承認できません）")
+            if blockers:
+                blocked(blockers)
+            snapshot = {
+                "revision": int(row["revision"]),
+                "ledger_watermark": watermark_of(derived),
+                "statement_balance": row["statement_balance"],
+                "bridge_items": bridge_items,
+                "bridge_signed": bridge_signed,
+                "approved_by": actor.user_id}
+            update(db, actor, "fund_account_reconciliations", row,
+                   {"approved_by": actor.user_id,
+                    "approved_at": datetime.utcnow(),
+                    "approval_snapshot": json.dumps(
+                        snapshot, ensure_ascii=False),
+                    "bridge_items": json.dumps(bridge_items,
+                                               ensure_ascii=False)})
+            audit103(db, actor, "g103.reconciliations.approve",
+                     "fund_account_reconciliations", row_id,
+                     approval_ref=f"executive:{actor.user_id}",
+                     note="照合承認事実（revision・水位・橋接明細・金額に"
+                          "結合。承認後の実質変更で失効）")
+            return reconciliation_view(
+                db, get(db, "fund_account_reconciliations", row_id))
+
+        return write(operation)
+
+    @router.post("/reconciliations/{row_id}/confirm")
+    def confirm_reconciliation(row_id: int, payload: dict,
+                               actor=Depends(finance)):
+        # M-19: executive_confirmed_by is NOT an accepted field any
+        # more -- body_of rejects it as an unknown field (422). A
+        # requester can no longer deputize an executive by naming one.
+        values = body_of(payload, ("bridge_items",))
+        bridge_items = values.get("bridge_items")
+
+        def operation(db):
+            # M-09: period lock on the reconciliation's period month
+            # BEFORE the reconciliation / account entity locks.
+            peek = get(db, "fund_account_reconciliations", row_id)
+            lock_periods(db, [peek["period_month"]],
+                         scope="reconciliation")
             row = get(db, "fund_account_reconciliations", row_id,
                       lock=True)
             if row["status"] != "DRAFT":
@@ -1471,48 +1862,15 @@ def register_g103_routes(app, connect, require_actor, audit,
             if row["statement_balance"] is None:
                 blockers.append("月末銀行残高が決定規則①②のいずれでも"
                                 "確定できません")
-            if not isinstance(bridge_items, list):
+            items = bridge_items
+            if items is None:
+                items = _json_of(row["bridge_items"], []) or []
+            if not isinstance(items, list):
                 invalid("bridge_items は配列で指定してください")
-            seen_facts = set()
-            bridge_signed = 0
-            for item in bridge_items:
-                if not isinstance(item, dict):
-                    invalid("bridge_items の形式が正しくありません")
-                for key in ("direction", "amount", "fact_ref_type",
-                            "fact_ref_id", "evidence_ref",
-                            "expected_resolution"):
-                    if item.get(key) is None:
-                        blockers.append(
-                            f"橋接項目に必須項目 {key} がありません")
-                if item.get("direction") not in ("LEDGER_ONLY",
-                                                 "BANK_ONLY"):
-                    blockers.append("橋接項目の方向が正しくありません")
-                    continue
-                if not _is_int(item.get("amount")) or item["amount"] <= 0:
-                    blockers.append("橋接項目の金額は正の整数です")
-                    continue
-                fact_key = (item.get("fact_ref_type"),
-                            item.get("fact_ref_id"))
-                if fact_key in seen_facts:
-                    blockers.append(
-                        "同一の資金事実が複数の橋接項目から参照されています")
-                seen_facts.add(fact_key)
-                table = {"LEDGER_ENTRY": "fund_ledger_entries",
-                         "BANK_TRANSACTION": "bank_transactions",
-                         "TRANSFER": "fund_transfer_instructions"}.get(
-                             item.get("fact_ref_type"))
-                if table is None:
-                    blockers.append("橋接項目の事実種別が正しくありません")
-                    continue
-                fact = db.execute(
-                    f"SELECT id FROM {table} WHERE tenant_id=? AND id=?",
-                    (TENANT_ID, item["fact_ref_id"])).fetchone()
-                if fact is None:
-                    blockers.append(
-                        f"橋接項目の事実 {item['fact_ref_type']}:"
-                        f"{item['fact_ref_id']} が存在しません")
-                bridge_signed += item["amount"] if \
-                    item["direction"] == "BANK_ONLY" else -item["amount"]
+            bridge_signed, item_blockers =                 validate_bridge_items(db, account, row, items)
+            blockers.extend(item_blockers)
+            # M-20: unidentified / unqualified anomalies are INDEPENDENT
+            # blockers; they can never be netted away by bridge amounts.
             anomalies = db.execute(
                 """SELECT COUNT(*) AS n FROM bank_transactions
                    WHERE tenant_id=? AND fund_account_id=?
@@ -1524,6 +1882,41 @@ def register_g103_routes(app, connect, require_actor, audit,
                 blockers.append(
                     f"性質未明の未処理銀行取引が {anomalies} 件あります"
                     "（橋接では説明できず、独立の阻断事由です）")
+            bridged_bank_ids = {int(i["fact_ref_id"]) for i in items
+                                if isinstance(i, dict)
+                                and i.get("fact_ref_type")
+                                == "BANK_TRANSACTION"}
+            # An unmatched OUT is an UNIDENTIFIED one: classified
+            # transfer legs (nature INTERNAL_TRANSFER, linked from
+            # fund_transfer_instructions) are timing items, not
+            # anomalies, and are excluded here.
+            unmatched_out = db.execute(
+                """SELECT id FROM bank_transactions
+                   WHERE tenant_id=? AND fund_account_id=?
+                     AND direction='OUT' AND status IN ('IMPORTED','HELD')
+                     AND (nature_kind IS NULL
+                          OR nature_kind IN ('UNCLASSIFIED',
+                                             'UNIDENTIFIED'))
+                     AND id NOT IN (
+                         SELECT out_bank_transaction_id
+                         FROM fund_transfer_instructions
+                         WHERE tenant_id=?
+                           AND out_bank_transaction_id IS NOT NULL)
+                     AND id NOT IN (
+                         SELECT in_bank_transaction_id
+                         FROM fund_transfer_instructions
+                         WHERE tenant_id=?
+                           AND in_bank_transaction_id IS NOT NULL)
+                     AND transaction_date>=? AND transaction_date<=?""",
+                (TENANT_ID, account["id"], TENANT_ID, TENANT_ID,
+                 row["period_month"],
+                 _month_end(row["period_month"]))).fetchall()
+            unmatched_out = [t for t in unmatched_out
+                             if int(t["id"]) not in bridged_bank_ids]
+            if unmatched_out:
+                blockers.append(
+                    f"未突合 OUT が {len(unmatched_out)} 件あります"
+                    "（橋接で相殺できず、独立の阻断事由です）")
             difference = None
             if row["statement_balance"] is not None:
                 difference = int(row["statement_balance"]) \
@@ -1532,22 +1925,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                     blockers.append(
                         f"未説明残差が {difference} 円あります"
                         "（残差≠0では確定できません）")
-            if bridge_items:
-                confirmer = values.get("executive_confirmed_by")
-                if not _is_int(confirmer):
-                    blockers.append("橋接を含む確定には executive の確認が"
-                                    "必要です")
-                elif confirmer == actor.user_id:
-                    blockers.append("橋接を含む確定の確認者は確定者と"
-                                    "別人でなければなりません")
-                else:
-                    user = db.execute(
-                        "SELECT role FROM users WHERE id=?",
-                        (confirmer,)).fetchone()
-                    if user is None or NORMALIZED_ROLES.get(
-                            user["role"], user["role"]) != "executive":
-                        blockers.append("橋接を含む確定の確認者は "
-                                        "executive でなければなりません")
+            if items:
+                blockers.extend(reconciliation_approval_blockers(
+                    db, row, actor, items, derived))
             if blockers:
                 with connect() as audit_db:
                     audit103(audit_db, actor,
@@ -1560,13 +1940,13 @@ def register_g103_routes(app, connect, require_actor, audit,
             update(db, actor, "fund_account_reconciliations", row,
                    {"status": "CONFIRMED", "confirmed_by": actor.user_id,
                     "confirmed_at": datetime.utcnow(),
-                    "bridge_items": json.dumps(bridge_items,
+                    "bridge_items": json.dumps(items,
                                                ensure_ascii=False),
                     "difference_amount": difference})
             audit103(db, actor, "g103.reconciliations.confirm",
                      "fund_account_reconciliations", row_id,
-                     approval_ref=f"executive:{values['executive_confirmed_by']}"
-                     if bridge_items else None)
+                     approval_ref=f"executive:{row['approved_by']}"
+                     if items else None)
             return reconciliation_view(
                 db, get(db, "fund_account_reconciliations", row_id))
 
@@ -1639,6 +2019,72 @@ def register_g103_routes(app, connect, require_actor, audit,
                 FROM payment_allocations
                 WHERE tenant_id=? AND {key}=?""",
             (TENANT_ID, row_id)).fetchone()["total"])
+
+    def refund_occupation(db, payment_id):
+        """M-23/M-33 (RW-3) unified disposition gate: tenant refunds in
+        APPROVED (occupation is taken at the approval action) or
+        EXECUTED status consume the SAME payment remainder as
+        allocations. Allocations, refund approval and refund execution
+        all measure the remainder through this one occupation figure,
+        so the two sides can no longer each spend the full remainder.
+        RW-4 (M-07/M-40) reuses this helper for further disposition
+        kinds."""
+        row = db.execute(
+            """SELECT COALESCE(SUM(amount),0) AS total
+               FROM tenant_refund_records WHERE tenant_id=?
+                 AND source_payment_id=? AND status IN
+                   ('APPROVED','EXECUTED')""",
+            (TENANT_ID, payment_id)).fetchone()
+        return int(row["total"])
+
+    def _verified_opening_fact(db, txn):
+        """M-21 (RW-3): a historical (<= cutoff) transaction counts as
+        evidence for an already-booked opening fact ONLY when its
+        nature_fact_ref resolves to a real opening fact whose amount
+        AND account agree with the transaction. A string prefix such
+        as 'OPENING...' proves nothing by itself. Accepted identities:
+        OPENING_BALANCE:<entry_id> / LEDGER:<entry_id> pointing at an
+        OPENING_BALANCE ledger entry, and OPENING_PAYMENT:<payment_id>
+        pointing at an OPENING payment."""
+        ref = txn["nature_fact_ref"] or ""
+        match = re.fullmatch(r"(?:OPENING_BALANCE|LEDGER):([0-9]+)", ref)
+        if match:
+            entry = db.execute(
+                """SELECT * FROM fund_ledger_entries WHERE tenant_id=?
+                   AND id=? AND source_type='OPENING_BALANCE'
+                   AND direction='IN'""",
+                (TENANT_ID, int(match.group(1)))).fetchone()
+            if entry is not None and \
+                    int(entry["amount"]) == int(txn["amount"]) and \
+                    entry["fund_account_id"] == txn["fund_account_id"]:
+                return entry
+            return None
+        match = re.fullmatch(r"OPENING_PAYMENT:([0-9]+)", ref)
+        if match:
+            payment = db.execute(
+                """SELECT * FROM payments WHERE tenant_id=? AND id=?
+                   AND source_type='OPENING'""",
+                (TENANT_ID, int(match.group(1)))).fetchone()
+            if payment is not None and \
+                    int(payment["amount"]) == int(txn["amount"]) and \
+                    payment["fund_account_id"] == txn["fund_account_id"]:
+                return payment
+            return None
+        return None
+
+    def _cutoff_guard(db, txn):
+        """M-21 (RW-3) shared cutoff guard for every first-cash
+        registration entrance: True when this IN transaction is at or
+        before the migration cutoff and carries NO verified opening
+        fact -- it must be HELD / evidence-only, never booked as new
+        cash, whatever entrance (convert, isolate, refund, transfer)
+        presents it."""
+        if txn["direction"] != "IN":
+            return False
+        cutoff = migration_cutoff(db)
+        if cutoff is None or txn["transaction_date"] > cutoff:
+            return False
+        return _verified_opening_fact(db, txn) is None
 
     def effective_attribution(db, payment_id):
         return db.execute(
@@ -2698,6 +3144,12 @@ def register_g103_routes(app, connect, require_actor, audit,
             invalid("nature_kind が正しくありません")
 
         def operation(db):
+            # M-09: period lock on the transaction month first
+            # (preview read -> period lock -> locked re-read, the
+            # same protocol as isolate/convert).
+            preview = get(db, "bank_transactions", row_id)
+            lock_periods(db, [_month_of(preview["transaction_date"])],
+                         scope="bank_transaction")
             txn = get(db, "bank_transactions", row_id, lock=True)
             status = txn["status"]
             if values["nature_kind"] == "UNCLASSIFIED":
@@ -2744,6 +3196,19 @@ def register_g103_routes(app, connect, require_actor, audit,
                 invalid("IN 行のみ隔離入账できます")
             if _cash_entry_for_txn(db, row_id) is not None:
                 return txn_view(db, txn)
+            # M-21 (RW-3): isolation booking is a first-cash entrance
+            # and shares the account cutoff guard with convert. The
+            # qualification is re-checked on the LOCKED row (B2-7: no
+            # stale pre-read may drive the HELD write); the HELD
+            # marking is committed by returning the sentinel through
+            # write() instead of raising inside the transaction.
+            if _cutoff_guard(db, txn):
+                update(db, actor, "bank_transactions", txn,
+                       {"status": "HELD"})
+                audit103(db, actor, "g103.bank_transactions.isolate",
+                         "bank_transactions", row_id,
+                         result="HELD_CUTOFF")
+                return {"__held_cutoff__": row_id}
             ledger103(db, actor, account_id=txn["fund_account_id"],
                       contract_id=None, category="UNIDENTIFIED",
                       entry_type="RECEIPT", direction="IN",
@@ -2761,7 +3226,11 @@ def register_g103_routes(app, connect, require_actor, audit,
                      "bank_transactions", row_id)
             return txn_view(db, get(db, "bank_transactions", row_id))
 
-        return write(operation)
+        result = write(operation)
+        if isinstance(result, dict) and result.get("__held_cutoff__"):
+            blocked(["期初 cutoff 以前の取引で期初事実と突合できない"
+                     "ため、隔離入账でも新規現金を作らず HELD とします"])
+        return result
 
     def _payments_of_txn(db, txn_id):
         return db.execute(
@@ -2783,24 +3252,6 @@ def register_g103_routes(app, connect, require_actor, audit,
                 _month_of(preview["transaction_date"])
             lock_periods(db, [accounting])
             cutoff = migration_cutoff(db)
-            if cutoff is not None and \
-                    preview["transaction_date"] <= cutoff and \
-                    preview["direction"] == "IN" and \
-                    not (preview["nature_fact_ref"] or "").startswith(
-                        "OPENING"):
-                # The HELD marking is a durable fact and must survive
-                # the rejection: commit it on a separate connection
-                # before raising the blockers (the request transaction
-                # rolls back on exceptions). This runs before the
-                # transaction row lock is taken, so the side connection
-                # cannot deadlock against this request.
-                with connect() as held_db:
-                    held_txn = get(held_db, "bank_transactions", row_id)
-                    update(held_db, actor, "bank_transactions", held_txn,
-                           {"status": "HELD"})
-                    held_db.commit()
-                blocked(["期初 cutoff 以前の取引で期初事実と突合"
-                         "できないため、新規現金を作らず HELD とします"])
             txn = get(db, "bank_transactions", row_id, lock=True)
             existing = [p for p in _payments_of_txn(db, row_id)
                         if p["status"] != "REVERSED"]
@@ -2808,6 +3259,19 @@ def register_g103_routes(app, connect, require_actor, audit,
                 return {"payment": existing[-1], "idempotent": True}
             if txn["direction"] != "IN":
                 invalid("IN 行のみ入金化できます")
+            # M-21 (RW-3) + B2-7: the cutoff qualification is decided
+            # on the LOCKED row's latest facts, never on the pre-lock
+            # preview. A historical transaction without a verified
+            # opening fact is marked HELD in THIS transaction and the
+            # rejection is raised only after write() commits the
+            # marking (sentinel return, the g102 post pattern).
+            if _cutoff_guard(db, txn):
+                update(db, actor, "bank_transactions", txn,
+                       {"status": "HELD"})
+                audit103(db, actor, "g103.bank_transactions.convert",
+                         "bank_transactions", row_id,
+                         result="HELD_CUTOFF")
+                return {"__held_cutoff__": row_id}
             if _txn_file_status(db, row_id) != "CONFIRMED":
                 blocked(["ファイルが CONFIRMED でないため入金化できません"])
             if txn["nature_kind"] not in PAYMENT_WHITELIST:
@@ -2824,7 +3288,12 @@ def register_g103_routes(app, connect, require_actor, audit,
                 return {"payment": existing[-1], "idempotent": True}
             evidence_only = False
             if cutoff is not None and txn["transaction_date"] <= cutoff:
-                if (txn["nature_fact_ref"] or "").startswith("OPENING"):
+                # M-21 (RW-3): evidence-only treatment requires a
+                # VERIFIED opening fact (real identity: amount and
+                # account agree) -- the old 'OPENING' string-prefix
+                # test let any labelled row mint a payment against
+                # unbooked historical cash.
+                if _verified_opening_fact(db, txn) is not None:
                     evidence_only = True
             fact_ref = txn["nature_fact_ref"] or ""
             if fact_ref.startswith("LEDGER:"):
@@ -2893,7 +3362,11 @@ def register_g103_routes(app, connect, require_actor, audit,
             return {"payment": get(db, "payments", payment_id),
                     "idempotent": False}
 
-        return write(operation)
+        result = write(operation)
+        if isinstance(result, dict) and result.get("__held_cutoff__"):
+            blocked(["期初 cutoff 以前の取引で期初事実と突合"
+                     "できないため、新規現金を作らず HELD とします"])
+        return result
 
     @router.post("/bank-transactions/{row_id}/cancel-conversion")
     def cancel_conversion(row_id: int, payload: dict,
@@ -2940,7 +3413,10 @@ def register_g103_routes(app, connect, require_actor, audit,
             _cid = (_attr["management_contract_id"] if _attr else None) \
                 or payment["management_contract_id"]
             if _cid:
-                invalidate_skipped103(db, actor, int(_cid), month)
+                # M-08: the payment returns to the contract-wide
+                # unallocated pool -- evidence for EVERY month.
+                invalidate_skipped103(db, actor, int(_cid), month,
+                                      scope="contract")
             audit103(db, actor, "g103.bank_transactions.cancel_conversion",
                      "bank_transactions", row_id, note=values["reason"])
             return {"payment_id": payment["id"], "reversed": True}
@@ -2992,6 +3468,10 @@ def register_g103_routes(app, connect, require_actor, audit,
             invalid("fact_type が正しくありません")
 
         def operation(db):
+            # M-09: period lock on the transaction month first.
+            preview = get(db, "bank_transactions", row_id)
+            lock_periods(db, [_month_of(preview["transaction_date"])],
+                         scope="bank_transaction")
             txn = get(db, "bank_transactions", row_id, lock=True)
             if txn["direction"] != "OUT":
                 invalid("OUT 行のみ突合できます")
@@ -3107,6 +3587,16 @@ def register_g103_routes(app, connect, require_actor, audit,
                     to_category=to_cat, posting=_today_jst(),
                     source_type="payment_attribution", source_id=attr_id,
                     group=f"attr:{attr_id}", accounting_month=accounting)
+        # M-08 (RW-5 sweep): an attribution changes the contract-wide
+        # unallocated-payment evidence (disposition_evidence counts a
+        # contract's UNALLOCATED payments across all months), so both
+        # the old and the new contract's CONFIRMED SKIPPED rows are
+        # invalidated in this transaction, over the whole contract.
+        for _cid in {old["management_contract_id"] if old else None,
+                     new_contract}:
+            if _cid:
+                invalidate_skipped103(db, actor, int(_cid), accounting,
+                                      scope="contract")
         return attr_id
 
     def _normalize_name(name):
@@ -3226,31 +3716,66 @@ def register_g103_routes(app, connect, require_actor, audit,
         carries a management_contract_id cache but no attribution fact.
         Idempotent: payments with any attribution row are skipped."""
         def operation(db):
-            rows = db.execute(
-                """SELECT p.* FROM payments p WHERE p.tenant_id=?
+            # M-22 (RW-3): the candidate scan only NOMINATES payments.
+            # Every payment is then locked individually and its
+            # migration eligibility, current attribution state and
+            # cache are re-verified under the payment row lock -- the
+            # unique key alone cannot prove the cache the migration
+            # relied on is still the effective attribution. Boundary:
+            # payments whose received month is already PREPARED /
+            # CLOSED / REOPEN_REQUESTED are closed historical facts
+            # and are never rewritten through this endpoint.
+            ids = [row["id"] for row in db.execute(
+                """SELECT p.id FROM payments p WHERE p.tenant_id=?
                    AND p.management_contract_id IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM payment_attributions a
                        WHERE a.tenant_id=p.tenant_id
                          AND a.payment_id=p.id)""",
-                (TENANT_ID,)).fetchall()
-            created = 0
-            for payment in rows:
+                (TENANT_ID,)).fetchall()]
+            created = skipped = 0
+            for payment_id in ids:
+                payment = get(db, "payments", payment_id, lock=True)
+                if payment["management_contract_id"] is None or \
+                        payment["status"] == "REVERSED":
+                    skipped += 1
+                    continue
+                if db.execute(
+                        """SELECT 1 FROM payment_attributions
+                           WHERE tenant_id=? AND payment_id=? LIMIT 1""",
+                        (TENANT_ID, payment_id)).fetchone():
+                    skipped += 1
+                    continue
+                month = _month_of(payment["received_date"])
+                period = db.execute(
+                    """SELECT status FROM month_closes WHERE period=?
+                       ORDER BY snapshot_version DESC""",
+                    (month.strftime("%Y-%m"),)).fetchone()
+                if period is not None and period["status"] in (
+                        "PREPARED", "CLOSED", "REOPEN_REQUESTED"):
+                    skipped += 1
+                    continue
+                seq = db.execute(
+                    """SELECT COALESCE(MAX(attribution_seq),0) AS n
+                       FROM payment_attributions
+                       WHERE tenant_id=? AND payment_id=?""",
+                    (TENANT_ID, payment_id)).fetchone()["n"]
                 insert(db, actor, "payment_attributions", dict(
-                    payment_id=payment["id"], attribution_seq=1,
+                    payment_id=payment["id"],
+                    attribution_seq=int(seq) + 1,
                     management_contract_id=payment["management_contract_id"],
                     attributed_by=actor.user_id, basis_kind="OPENING",
                     basis_detail=json.dumps(
                         {"migration": "service-layer",
                          "source": "payments.management_contract_id"}),
-                    accounting_month=_month_of(payment["received_date"]),
+                    accounting_month=month,
                     occurred_at=datetime.utcnow(), status="EFFECTIVE",
                     supersedes_id=None,
-                    idempotency_key=f"attr:{payment['id']}:1"))
+                    idempotency_key=f"attr:{payment['id']}:{int(seq) + 1}"))
                 created += 1
             audit103(db, actor, "g103.attributions.sync_opening",
                      "payment_attributions", None,
-                     note=f"created:{created}")
-            return {"created": created}
+                     note=f"created:{created} skipped:{skipped}")
+            return {"created": created, "skipped": skipped}
 
         return write(operation)
 
@@ -3292,11 +3817,32 @@ def register_g103_routes(app, connect, require_actor, audit,
     # with INV-11 recomputed on both sides inside the transaction.
     # ------------------------------------------------------------------
     def allocate_core(db, actor, payment_id, charge_id, amount, *,
-                      basis, allocated_by=None):
+                      basis, allocated_by=None, request_key=None):
         today = _today_jst()
         lock_periods(db, [_month_of(today)])
         payment = get(db, "payments", payment_id, lock=True)
         charge = get(db, "rent_charges", charge_id, lock=True)
+        if request_key:
+            # M-23 (RW-3): request-level idempotency. A network retry
+            # of the SAME request (same key, same payment/charge/
+            # amount) returns the original allocation instead of
+            # minting a second allocation fact; the same key with a
+            # different body is a conflict. Legitimate follow-up
+            # allocations simply carry a new request key. The seq key
+            # below remains only as the internal serial identity for
+            # keyless internal callers (auto-run / candidate approve,
+            # whose own basis checks are re-verified before calling).
+            existing = db.execute(
+                """SELECT * FROM payment_allocations WHERE tenant_id=?
+                   AND idempotency_key=?""",
+                (TENANT_ID, f"req:{request_key}")).fetchone()
+            if existing is not None:
+                if existing["payment_id"] == payment_id and \
+                        existing["charge_id"] == charge_id and \
+                        int(existing["amount"]) == amount and \
+                        existing["reversal_of_id"] is None:
+                    return existing
+                conflict("冪等キーが異なる消込内容で再使用されました")
         if payment["status"] == "REVERSED":
             invalid("取消済みの入金は消込できません")
         if charge["status"] == "CANCELLED":
@@ -3311,20 +3857,27 @@ def register_g103_routes(app, connect, require_actor, audit,
             blocked(["帰属先契约と請款の契约が一致しません"])
         if not _is_int(amount) or amount <= 0:
             invalid("amount は正の整数で指定してください")
-        paid = alloc_net(db, "payment_id", payment_id) + amount
+        # M-23 (RW-3) unified gate: allocations and tenant-refund
+        # occupations (APPROVED/EXECUTED) draw on ONE payment
+        # remainder, measured here under the payment row lock.
+        occupied = refund_occupation(db, payment_id)
+        paid = alloc_net(db, "payment_id", payment_id) + occupied + amount
         if paid > int(payment["amount"]):
-            blocked([f"消込累計 {paid} が入金額 {payment['amount']} を"
-                     "超えます（INV-11）"])
+            blocked([f"消込・返還の統一累計 {paid} が入金額 "
+                     f"{payment['amount']} を超えます（INV-11）"])
         collected = alloc_net(db, "charge_id", charge_id) + amount
         if collected > int(charge["amount"]):
             blocked([f"消込累計 {collected} が請款額 {charge['amount']} を"
                      "超えます（INV-11）"])
-        seq = db.execute(
-            "SELECT COUNT(*) AS n FROM payment_allocations "
-            "WHERE tenant_id=? AND payment_id=? AND charge_id=? "
-            "AND reversal_of_id IS NULL",
-            (TENANT_ID, payment_id, charge_id)).fetchone()["n"]
-        key = f"g103alloc:{payment_id}:{charge_id}:{seq}:{amount}"
+        if request_key:
+            key = f"req:{request_key}"
+        else:
+            seq = db.execute(
+                "SELECT COUNT(*) AS n FROM payment_allocations "
+                "WHERE tenant_id=? AND payment_id=? AND charge_id=? "
+                "AND reversal_of_id IS NULL",
+                (TENANT_ID, payment_id, charge_id)).fetchone()["n"]
+            key = f"g103alloc:{payment_id}:{charge_id}:{seq}:{amount}"
         allocation_id = insert(db, actor, "payment_allocations", dict(
             payment_id=payment_id, charge_id=charge_id,
             allocation_date=today, amount=amount,
@@ -3355,12 +3908,16 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/payments/{row_id}/allocations", status_code=201)
     def manual_allocate(row_id: int, payload: dict,
                         actor=Depends(finance)):
-        values = body_of(payload, ("charge_id", "amount"),
+        values = body_of(payload, ("charge_id", "amount",
+                                   "idempotency_key"),
                          required=("charge_id", "amount"))
+        if values.get("idempotency_key") is not None:
+            _check_str(values["idempotency_key"], "idempotency_key", 100)
 
         def operation(db):
             return allocate_core(db, actor, row_id, values["charge_id"],
-                                 values["amount"], basis="MANUAL")
+                                 values["amount"], basis="MANUAL",
+                                 request_key=values.get("idempotency_key"))
 
         return write(operation)
 
@@ -3753,14 +4310,16 @@ def register_g103_routes(app, connect, require_actor, audit,
     # the dedicated tenant refund register (tenant_refund_records).
     # ------------------------------------------------------------------
     def refund_remainder(db, payment, exclude_refund_id=None):
-        refunds = db.execute(
-            """SELECT COALESCE(SUM(amount),0) AS total
-               FROM tenant_refund_records WHERE tenant_id=?
-                 AND source_payment_id=? AND status IN
-                   ('APPROVED','EXECUTED')
-                 AND (? IS NULL OR id<>?)""",
-            (TENANT_ID, payment["id"], exclude_refund_id,
-             exclude_refund_id)).fetchone()["total"]
+        if exclude_refund_id is None:
+            refunds = refund_occupation(db, payment["id"])
+        else:
+            refunds = db.execute(
+                """SELECT COALESCE(SUM(amount),0) AS total
+                   FROM tenant_refund_records WHERE tenant_id=?
+                     AND source_payment_id=? AND status IN
+                       ('APPROVED','EXECUTED') AND id<>?""",
+                (TENANT_ID, payment["id"],
+                 exclude_refund_id)).fetchone()["total"]
         return int(payment["amount"]) - \
             alloc_net(db, "payment_id", payment["id"]) - int(refunds)
 
@@ -3798,45 +4357,117 @@ def register_g103_routes(app, connect, require_actor, audit,
 
     @router.post("/tenant-refunds", status_code=201)
     def create_refund(payload: dict, actor=Depends(finance)):
+        # M-33 (RW-3): creation is a DRAFT by the drafter ONLY. There
+        # is no approved_by input any more (the field is rejected as
+        # unknown): approval is a separate, real executive action on
+        # /tenant-refunds/{id}/approve that binds the payment source,
+        # the amount, the full pre-refund snapshot and the drafter.
         values = body_of(payload, ("source_payment_id", "amount",
-                                   "payee_snapshot", "approved_by"),
+                                   "payee_snapshot", "idempotency_key"),
                          required=("source_payment_id", "amount",
-                                   "payee_snapshot", "approved_by"))
+                                   "payee_snapshot"))
         if not _is_int(values["amount"]) or values["amount"] <= 0:
             invalid("amount は正の整数で指定してください")
-        if values["approved_by"] == actor.user_id:
-            invalid("承認者は起票者と別人でなければなりません")
+        if not isinstance(values["payee_snapshot"], dict):
+            invalid("payee_snapshot はオブジェクトで指定してください")
+        if values.get("idempotency_key") is not None:
+            _check_str(values["idempotency_key"], "idempotency_key", 100)
 
         def operation(db):
-            approver = db.execute(
-                "SELECT role FROM users WHERE id=?",
-                (values["approved_by"],)).fetchone()
-            if approver is None or NORMALIZED_ROLES.get(
-                    approver["role"], approver["role"]) != "executive":
-                blocked(["承認者は executive でなければなりません"])
             payment = get(db, "payments", values["source_payment_id"],
                           lock=True)
+            if values.get("idempotency_key"):
+                existing = db.execute(
+                    """SELECT * FROM tenant_refund_records
+                       WHERE tenant_id=? AND idempotency_key=?""",
+                    (TENANT_ID,
+                     f"req:{values['idempotency_key']}")).fetchone()
+                if existing is not None:
+                    same = (
+                        existing["source_payment_id"] == payment["id"]
+                        and int(existing["amount"]) == values["amount"]
+                        and existing["payee_snapshot"]
+                        == json.dumps(values["payee_snapshot"],
+                                      ensure_ascii=False))
+                    if not same:
+                        conflict("冪等キーが異なる返還内容で"
+                                 "再使用されました")
+                    return existing
             remainder = refund_remainder(db, payment)
             if values["amount"] > remainder:
                 blocked([f"有効返還累計が未消込・前受残額 {remainder} 円を"
                          "超えます"])
-            count = db.execute(
-                """SELECT COUNT(*) AS n FROM tenant_refund_records
-                   WHERE tenant_id=? AND source_payment_id=?""",
-                (TENANT_ID, payment["id"])).fetchone()["n"]
-            key = f"trefund:{payment['id']}:{int(count) + 1}:" \
-                  f"{values['amount']}"
+            if values.get("idempotency_key"):
+                key = f"req:{values['idempotency_key']}"
+            else:
+                count = db.execute(
+                    """SELECT COUNT(*) AS n FROM tenant_refund_records
+                       WHERE tenant_id=? AND source_payment_id=?""",
+                    (TENANT_ID, payment["id"])).fetchone()["n"]
+                key = f"trefund:{payment['id']}:{int(count) + 1}:" \
+                      f"{values['amount']}"
             row_id = insert(db, actor, "tenant_refund_records", dict(
                 source_payment_id=payment["id"], amount=values["amount"],
                 payee_snapshot=json.dumps(values["payee_snapshot"],
                                           ensure_ascii=False),
-                approved_by=values["approved_by"], evidence_ref=None,
-                ledger_entry_id=None, status="APPROVED",
+                approved_by=None, evidence_ref=None,
+                ledger_entry_id=None, status="DRAFT",
                 idempotency_key=key))
             audit103(db, actor, "g103.tenant_refunds.create",
                      "tenant_refund_records", row_id,
-                     approval_ref=f"executive:{values['approved_by']}",
                      idempotency_key=key)
+            return get(db, "tenant_refund_records", row_id)
+
+        return write(operation)
+
+    @router.post("/tenant-refunds/{row_id}/approve")
+    def approve_refund(row_id: int, payload: dict,
+                       actor=Depends(executive)):
+        """M-33 (RW-3): the REAL executive approval action. The
+        approver is the authenticated actor performing this call --
+        never a user id supplied by the drafter. Approval binds the
+        payment source, the amount, the complete pre-refund snapshot
+        (payee snapshot + payment amount + allocated net + refundable
+        remainder at approval time) and the drafter, and takes the
+        occupation in the unified M-23 gate."""
+        body_of(payload, ())
+
+        def operation(db):
+            record = get(db, "tenant_refund_records", row_id, lock=True)
+            if record["status"] != "DRAFT":
+                conflict(f"状態 {record['status']} では承認できません")
+            if record["created_by"] == actor.user_id:
+                blocked(["返還の承認は起票者以外の executive が"
+                         "行ってください"])
+            payment = get(db, "payments", record["source_payment_id"],
+                          lock=True)
+            remainder = refund_remainder(db, payment,
+                                         exclude_refund_id=row_id)
+            if int(record["amount"]) > remainder:
+                blocked([f"承認時点の未消込・前受残額 {remainder} 円を"
+                         "超える返還は承認できません（統一額度）"])
+            payee = record["payee_snapshot"]
+            if isinstance(payee, (str, bytes)):
+                payee = json.loads(payee or "{}")
+            snapshot = {
+                "source_payment_id": int(record["source_payment_id"]),
+                "amount": int(record["amount"]),
+                "payee_snapshot": payee,
+                "drafter": record["created_by"],
+                "payment_amount": int(payment["amount"]),
+                "allocated_net": alloc_net(db, "payment_id",
+                                           payment["id"]),
+                "refundable_remainder_before": remainder,
+            }
+            update(db, actor, "tenant_refund_records", record,
+                   {"status": "APPROVED", "approved_by": actor.user_id,
+                    "approved_at": datetime.utcnow(),
+                    "approval_snapshot": json.dumps(
+                        snapshot, ensure_ascii=False)})
+            audit103(db, actor, "g103.tenant_refunds.approve",
+                     "tenant_refund_records", row_id,
+                     approval_ref=f"executive:{actor.user_id}",
+                     idempotency_key=record["idempotency_key"])
             return get(db, "tenant_refund_records", row_id)
 
         return write(operation)
@@ -3853,6 +4484,19 @@ def register_g103_routes(app, connect, require_actor, audit,
             record = get(db, "tenant_refund_records", row_id, lock=True)
             if record["status"] != "APPROVED":
                 conflict(f"状態 {record['status']} では実行できません")
+            # M-33 (RW-3): execution requires the real approval fact
+            # bound at approve time (approver + snapshot agreeing with
+            # this record's payment source and amount).
+            snapshot = record["approval_snapshot"]
+            if isinstance(snapshot, (str, bytes)):
+                snapshot = json.loads(snapshot or "null")
+            if record["approved_by"] is None or not isinstance(
+                    snapshot, dict) or \
+                    snapshot.get("source_payment_id") != \
+                    record["source_payment_id"] or \
+                    snapshot.get("amount") != int(record["amount"]):
+                blocked(["承認事実（承認者・承認時スナップショット）が"
+                         "確認できないため実行できません"])
             payment = get(db, "payments", record["source_payment_id"],
                           lock=True)
             evidence = get(db, "bank_transactions",
@@ -3899,7 +4543,7 @@ def register_g103_routes(app, connect, require_actor, audit,
 
         def operation(db):
             record = get(db, "tenant_refund_records", row_id, lock=True)
-            if record["status"] != "APPROVED":
+            if record["status"] not in ("DRAFT", "APPROVED"):
                 conflict(f"状態 {record['status']} では取消できません")
             update(db, actor, "tenant_refund_records", record,
                    {"status": "CANCELLED"})
@@ -4164,6 +4808,15 @@ def register_g103_routes(app, connect, require_actor, audit,
     # LAST segment's plan version, applied once (frozen 6.2 R4-02).
     # ------------------------------------------------------------------
     def fee_segments(db, contract_id, month):
+        """M-27 (RW-5): segments are the contract terms versions'
+        half-open intervals clipped to the month, and each segment's
+        fee plan truth is the FROZEN one -- the plan snapshot embedded
+        in that terms version's snapshot, or (when no embedded
+        snapshot exists) the exact fee_plans version row the snapshot
+        references by id. The plan is NEVER re-resolved by searching
+        ACTIVE versions of a plan_code: a later activation must not
+        rewrite the price of an already-frozen segment. The tiling is
+        validated to be complete and non-overlapping."""
         next_month = (month.replace(day=28) + _timedelta(days=4)).replace(day=1)
         versions = db.execute(
             """SELECT * FROM contract_terms_versions WHERE tenant_id=?
@@ -4173,50 +4826,69 @@ def register_g103_routes(app, connect, require_actor, audit,
             (TENANT_ID, contract_id, next_month, month)).fetchall()
         if not versions:
             return None, "条項バージョン V1 が欠落しています（計算不可）"
-        cursor = month
-        for version in versions:
-            if version["effective_from"] > cursor:
-                break
-            end = version["effective_to"] or next_month
-            if end > cursor:
-                cursor = end
-        if cursor < next_month:
-            return None, "条項バージョンが対象月の一部しか覆っていません"
         segments = []
         for version in versions:
+            seg_from = max(month, version["effective_from"])
+            seg_to = min(next_month, version["effective_to"] or next_month)
+            if seg_from >= seg_to:
+                continue
             snap = _json_of(version["terms_snapshot"], {}) or {}
             plan_id = snap.get("fee_plan_id")
             if plan_id is None:
                 return None, "条項スナップショットに fee_plan_id がありません"
-            plan = db.execute(
-                "SELECT * FROM fee_plans WHERE tenant_id=? AND id=?",
-                (TENANT_ID, plan_id)).fetchone()
-            if plan is None:
-                return None, "条項スナップショットの fee_plan が存在しません"
-            plans = db.execute(
-                """SELECT * FROM fee_plans WHERE tenant_id=?
-                   AND plan_code=? AND status='ACTIVE'
-                   AND effective_from<? AND (effective_to IS NULL OR effective_to>?)
-                   ORDER BY effective_from, plan_version""",
-                (TENANT_ID, plan["plan_code"], next_month, month)).fetchall()
-            if not plans:
-                plans = [plan]
-            for plan_row in plans:
-                seg_from = max(month, version["effective_from"],
-                               plan_row["effective_from"])
-                seg_to = min(next_month, version["effective_to"] or next_month,
-                             plan_row["effective_to"] or next_month)
-                if seg_from >= seg_to:
-                    continue
-                segments.append({
-                    "from": seg_from, "to": seg_to,
-                    "days": (seg_to - seg_from).days,
-                    "terms_version": int(version["terms_version"]),
-                    "terms_row": version, "plan": plan_row,
-                    "plan_snapshot": _json_of(plan_row.get("included_charge_types"), [])})
-        segments.sort(key=lambda s: (s["from"], s["plan"]["plan_version"]))
+            embedded = snap.get("fee_plan_snapshot")
+            if isinstance(embedded, dict) and embedded.get("rate") is not None:
+                plan = {
+                    "id": int(plan_id),
+                    "plan_code": embedded.get("plan_code"),
+                    "plan_version": int(embedded.get("plan_version")
+                                        or snap.get("fee_plan_version") or 0),
+                    "rate": str(embedded["rate"]),
+                    "calculation_basis": embedded.get("calculation_basis")
+                    or "CONTRACT_RENT",
+                    "included_charge_types":
+                        embedded.get("included_charge_types") or [],
+                    "tax_inclusive": bool(embedded.get("tax_inclusive")),
+                    "tax_rate": str(embedded.get("tax_rate") or "0"),
+                    "vacancy_exempt": bool(embedded.get("vacancy_exempt")),
+                    "rounding_rule": embedded.get("rounding_rule") or "FLOOR",
+                    "minimum_fee": int(embedded.get("minimum_fee") or 0),
+                    "source": "TERMS_SNAPSHOT"}
+            else:
+                row = db.execute(
+                    "SELECT * FROM fee_plans WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, plan_id)).fetchone()
+                if row is None:
+                    return None, "条項スナップショットの fee_plan が存在しません"
+                plan = {
+                    "id": int(row["id"]), "plan_code": row["plan_code"],
+                    "plan_version": int(row["plan_version"]),
+                    "rate": str(row["rate"]),
+                    "calculation_basis": row["calculation_basis"],
+                    "included_charge_types":
+                        _json_of(row["included_charge_types"], []) or [],
+                    "tax_inclusive": bool(row["tax_inclusive"]),
+                    "tax_rate": str(row["tax_rate"]),
+                    "vacancy_exempt": bool(row["vacancy_exempt"]),
+                    "rounding_rule": row["rounding_rule"],
+                    "minimum_fee": int(row["minimum_fee"]),
+                    "source": "FROZEN_PLAN_ROW"}
+            segments.append({
+                "from": seg_from, "to": seg_to,
+                "days": (seg_to - seg_from).days,
+                "terms_version": int(version["terms_version"]),
+                "terms_row": version, "plan": plan})
+        segments.sort(key=lambda seg: (seg["from"], seg["terms_version"]))
         if not segments:
             return None, "有効な管理費プランが対象月に存在しません"
+        cursor = month
+        for seg in segments:
+            if seg["from"] != cursor:
+                return None, ("条項バージョンの分段が対象月を完全かつ"
+                              "重複なく覆っていません")
+            cursor = seg["to"]
+        if cursor != next_month:
+            return None, "条項バージョンが対象月の一部しか覆っていません"
         return segments, None
 
     def compute_fee_f(db, contract_id, month):
@@ -4245,53 +4917,101 @@ def register_g103_routes(app, connect, require_actor, audit,
                 else -abs(int(alloc["amount"]))
             alloc_net_by_charge[alloc["charge_id"]] = \
                 alloc_net_by_charge.get(alloc["charge_id"], 0) + signed
-        basis_type = None
+        def _round_by_rule(frac, rule):
+            n, d = frac.numerator, frac.denominator
+            if rule == "CEIL":
+                return -((-n) // d)
+            if rule == "ROUND":
+                if n >= 0:
+                    return (2 * n + d) // (2 * d)
+                return -((2 * (-n) + d) // (2 * d))
+            return n // d
+
+        month_end = _month_end103(month)
         seg_details = []
         groups = {}
-        fee_base = 0
+        fee_base_total = _Fraction(0)
         for seg in segments:
             plan = seg["plan"]
-            included = _json_of(plan["included_charge_types"], []) or []
-            if basis_type is None:
-                basis_type = plan["calculation_basis"]
-            seg_base = 0
+            included = plan["included_charge_types"] or []
+            # M-27: basis_type is taken PER SEGMENT from that
+            # segment's frozen plan -- never inherited from segment 1.
+            seg_basis_type = plan["calculation_basis"]
+            seg_base = _Fraction(0)
             charge_ids, alloc_ids, lease_ids = [], [], []
             for charge in charges:
                 if charge["type_charge_code"] not in included:
                     continue
-                if basis_type == "CONTRACT_RENT":
-                    base = int(charge["amount"]) * seg["days"] // days_in_month
+                # M-27: the segment base uses each source fact's REAL
+                # applicable interval -- the overlap of the charge's
+                # own service interval with this segment, over the
+                # charge's full service length. A whole-month charge
+                # reduces to days/days_in_month exactly as before;
+                # a part-month charge is never smeared across the
+                # whole month by day-count比例 of the monthly total.
+                svc_from = charge["service_from"] or month
+                svc_to = charge["service_to"] or month_end
+                if svc_to < month or svc_from > month_end:
+                    svc_from, svc_to = month, month_end
+                svc_days = (svc_to - svc_from).days + 1
+                if svc_days <= 0:
+                    continue
+                ov_from = max(svc_from, seg["from"])
+                ov_to = min(svc_to + _timedelta(days=1), seg["to"])
+                ov_days = (ov_to - ov_from).days
+                if ov_days <= 0:
+                    continue
+                if seg_basis_type == "CONTRACT_RENT":
+                    base = _Fraction(int(charge["amount"]) * ov_days,
+                                     svc_days)
                 else:
                     total_alloc = alloc_net_by_charge.get(charge["id"], 0)
-                    base = total_alloc * seg["days"] // days_in_month
+                    base = _Fraction(total_alloc * ov_days, svc_days)
                     alloc_ids.extend(
-                        a["id"] for a in allocations if a["charge_id"] == charge["id"])
+                        a["id"] for a in allocations
+                        if a["charge_id"] == charge["id"])
                 seg_base += base
                 charge_ids.append(charge["id"])
                 lease_ids.append(charge["lease_id"])
-            rate = _Fraction(str(plan["rate"]))
-            key = (str(plan["rate"]), int(plan["plan_version"]))
-            group = groups.setdefault(key, {"rate": str(plan["rate"]),
-                                            "fee_plan_version": int(plan["plan_version"]),
-                                            "base": 0})
+            # M-27: grouping carries the segment's own basis_type and
+            # rounding_rule; each group is rounded by ITS frozen rule.
+            key = (seg_basis_type, str(plan["rate"]),
+                   int(plan["plan_version"]), plan["rounding_rule"])
+            group = groups.setdefault(key, {
+                "basis_type": seg_basis_type, "rate": str(plan["rate"]),
+                "fee_plan_version": int(plan["plan_version"]),
+                "rounding_rule": plan["rounding_rule"], "base": _Fraction(0)})
             group["base"] += seg_base
-            fee_base += seg_base
+            fee_base_total += seg_base
             seg_details.append({
                 "from": seg["from"].isoformat(), "to": seg["to"].isoformat(),
                 "days": seg["days"], "terms_version": seg["terms_version"],
                 "fee_plan_id": int(plan["id"]),
                 "fee_plan_version": int(plan["plan_version"]),
-                "rate": str(plan["rate"]), "base": seg_base,
+                "plan_source": plan["source"],
+                "basis_type": seg_basis_type,
+                "rate": str(plan["rate"]), "base": int(seg_base),
+                "base_exact": f"{seg_base.numerator}/{seg_base.denominator}",
                 "lease_ids": sorted(set(lease_ids)),
                 "charge_ids": sorted(set(charge_ids)),
                 "allocation_ids": sorted(set(alloc_ids))})
+        fee_base = int(fee_base_total)
+        basis_type = segments[0]["plan"]["calculation_basis"]
         rounded_fee = 0
         group_details = []
-        for (rate_text, plan_version), group in sorted(groups.items()):
-            rate = _Fraction(rate_text)
-            seg_fee = (group["base"] * rate.numerator) // rate.denominator
+        for key in sorted(groups):
+            group = groups[key]
+            rate = _Fraction(group["rate"])
+            seg_fee = _round_by_rule(group["base"] * rate,
+                                     group["rounding_rule"])
             rounded_fee += seg_fee
-            group_details.append({**group, "group_fee": seg_fee})
+            group_details.append({
+                "basis_type": group["basis_type"], "rate": group["rate"],
+                "fee_plan_version": group["fee_plan_version"],
+                "rounding_rule": group["rounding_rule"],
+                "base": int(group["base"]),
+                "base_exact": f"{group['base'].numerator}/{group['base'].denominator}",
+                "group_fee": seg_fee})
         last_plan = segments[-1]["plan"]
         minimum_fee = int(last_plan["minimum_fee"])
         if bool(last_plan["vacancy_exempt"]) and fee_base == 0:
@@ -4308,7 +5028,9 @@ def register_g103_routes(app, connect, require_actor, audit,
             tax = (plan_fee * tax_rate.numerator) // tax_rate.denominator
             fee = plan_fee + tax
         basis_detail = {
-            "basis_type": basis_type, "segments": seg_details,
+            "basis_type": basis_type,
+            "basis_types_by_segment": [d["basis_type"] for d in seg_details],
+            "segments": seg_details,
             "groups": group_details, "fee_base": fee_base,
             "rounded_fee": rounded_fee, "minimum_applied": minimum_applied,
             "monthly_rule_fee_plan_version": int(last_plan["plan_version"]),
@@ -4695,6 +5417,16 @@ def register_g103_routes(app, connect, require_actor, audit,
             root = get(db, "management_fee_accruals",
                        int(credit["root_accrual_id"]))
             account = get(db, "fund_accounts", int(row["fund_account_id"]))
+            # M-40: cash repayment confirmation binds a REAL bank OUT
+            # fact (account + amount); approval alone moves no money.
+            bank_fact_for_ref(
+                db, values["evidence_ref"], direction="OUT",
+                account_id=int(row["fund_account_id"]),
+                amount=int(row["amount"]))
+            if bank_evidence_consumed(db, values["evidence_ref"],
+                                       exclude_repayment_id=row_id):
+                invalid("同一の銀行資金事実は既に別の現金事実に消費されて"
+                        "います（M-40）")
             today = _today_jst()
             today_month = _month_of(today)
             lock_periods(db, [today_month])
@@ -4980,9 +5712,40 @@ def register_g103_routes(app, connect, require_actor, audit,
             return base
 
         live = [f for f in fulfillments if f["fulfillment_type"] != "REVERSAL"]
+        # M-25 split anomaly: a TENANT_PAYMENT_ALLOCATED fact whose
+        # matched/pending split is missing (or whose reversal dropped
+        # the split) makes the whole quantity set NOT_CONSUMABLE --
+        # NULL split fields are never silently ignored.
+        split_anomaly = False
+        for f in live:
+            if f["fulfillment_type"] == "TENANT_PAYMENT_ALLOCATED" \
+                    and (f["matched_amount"] is None
+                         or f["pending_amount"] is None):
+                split_anomaly = True
+            for r in reversal_by_original.get(f["id"], ()):
+                if f["fulfillment_type"] == "TENANT_PAYMENT_ALLOCATED" \
+                        and r["matched_amount"] is None \
+                        and r["pending_amount"] is None:
+                    split_anomaly = True
+
+        def _settlement_finalized(f):
+            fact_row = db.execute(
+                """SELECT s.status FROM settlement_lines l
+                   JOIN owner_settlements s
+                     ON s.tenant_id=l.tenant_id AND s.id=l.settlement_id
+                   WHERE l.tenant_id=? AND l.id=?""",
+                (TENANT_ID, f["source_id"])).fetchone()
+            return fact_row is not None \
+                and fact_row["status"] == "FINALIZED"
+
+        # M-25: ADVANCE_RECOVERY is driven by the FINALIZED settlement
+        # fact set; finalized_settlement_ids is a filter input, not an
+        # output label. Unfiltered fulfillment aggregation is gone.
         recovered = sum(net_amount(f) for f in live
                         if f["fulfillment_type"] == "ADVANCE_RECOVERY"
-                        and f["source_kind"] != "ALLOCATION")
+                        and f["source_kind"] != "ALLOCATION"
+                        and (f["source_kind"] != "SETTLEMENT_LINE"
+                             or _settlement_finalized(f)))
         transfers_in = sum(net_amount(f) for f in live
                            if f["fulfillment_type"] == "ADVANCE_RECOVERY"
                            and f["source_kind"] == "ALLOCATION")
@@ -5042,11 +5805,14 @@ def register_g103_routes(app, connect, require_actor, audit,
             "C_confirmed": confirmed_c, "F_fulfilled": fulfilled,
             "U_unfulfilled": unfulfilled, "Q_reserved": reserved_q,
             "N_remaining": n_value, "Wt_pending": wt, "T_balance": t_balance,
-            "N_new": max(0, n_new_raw), "N_new_raw": n_new_raw,
+            "N_new": 0 if split_anomaly else max(0, n_new_raw),
+            "N_new_raw": n_new_raw,
             "P_principal": principal, "R_recovered_advance": recovered,
             "L_advance_open": advance_open,
             "D_advance": principal - recovered + advance_open + t_balance,
             "L_target": max(0, recovered - principal - t_balance),
+            "Split_anomaly": split_anomaly,
+            "NOT_CONSUMABLE": split_anomaly,
             "basis_fact_ids": {
                 "payment_ids": [int(p["id"]) for p in live_payments],
                 "refund_reversal_payment_ids": [
@@ -5055,6 +5821,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                 "fulfillment_ids": [int(f["id"]) for f in live],
                 "obligation_ids": [int(o["id"]) for o in obligations],
                 "finalized_settlement_ids": finalized_ids,
+                "split_anomaly": split_anomaly,
                 "netting_sources": ["REFUND_NETTED_PAYMENTS",
                                     "FINALIZED_SETTLEMENTS_ONLY"]}}
 
@@ -5065,6 +5832,12 @@ def register_g103_routes(app, connect, require_actor, audit,
         reduction FACTS (advance_obligation_reductions, newest first)
         for the excess. Fund ledger entries are never the source."""
         quantities = expense_quantities103(db, liability)
+        if quantities["NOT_CONSUMABLE"]:
+            # M-26: anomalous facts never drive a formal reduction;
+            # NOT_CONSUMABLE is the legitimate defence for REAL
+            # anomalies, never a DEFERRED excuse for normal business.
+            invalid("split 異常のある費用は L_target 調整できません"
+                    "（NOT_CONSUMABLE：異常事実は正式減額を駆動しません）")
         l_target = quantities["L_target"]
         current_l = quantities["L_advance_open"]
         if current_l < l_target:
@@ -5102,7 +5875,12 @@ def register_g103_routes(app, connect, require_actor, audit,
                     accounting_month=accounting_month,
                     source_kind="L_TARGET_ADJUSTMENT",
                     source_id=liability["id"],
-                    reason="L_target 差額法による非現金義務減額（独立事実鎖）",
+                    reason=("L_target 差額法による非現金義務減額"
+                            "（独立事実鎖）"
+                            f" 会計期間 {accounting_month}・駆動事実 "
+                            f"payments={quantities['basis_fact_ids']['payment_ids']} "
+                            f"fulfillments={quantities['basis_fact_ids']['fulfillment_ids']} "
+                            f"settlements={quantities['basis_fact_ids']['finalized_settlement_ids']}"),
                     idempotency_key=f"advred:{obligation['id']}:{existing + take}"))
                 excess -= take
             if excess > 0:
@@ -5232,6 +6010,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                 or not _is_int(values["tax_amount"]) or values["tax_amount"] < 0:
             invalid("金額は 0 以上の整数で入力してください")
         def operation(db):
+            # M-09: period lock (incurred month = current month)
+            # before any entity write; SKIPPED invalidation below
+            # runs inside the same locked transaction.
+            lock_periods(db, [_month_of(_today_jst())], scope="expense")
             get(db, "management_contracts", int(values["management_contract_id"]))
             row_id = insert(db, actor, "expense_items", dict(
                 work_order_id=values.get("work_order_id"),
@@ -5248,9 +6030,12 @@ def register_g103_routes(app, connect, require_actor, audit,
                 branch_terms_version_id=None, status="CONFIRMED",
                 cancellation_reason=None, migration_batch_id=None))
             audit103(db, actor, "g103.expenses.create", "expense_items", row_id)
+            # M-08: expense quantities in disposition_evidence are
+            # computed contract-wide (all confirmed liabilities), so
+            # the invalidation range is the whole contract.
             invalidate_skipped103(
                 db, actor, int(values["management_contract_id"]),
-                _month_of(_today_jst()))
+                _month_of(_today_jst()), scope="contract")
             return get(db, "expense_items", row_id)
         return write(operation)
 
@@ -5261,6 +6046,11 @@ def register_g103_routes(app, connect, require_actor, audit,
         if not isinstance(rows_in, list) or not rows_in:
             invalid("liabilities を 1 件以上指定してください")
         def operation(db):
+            # M-09: period lock on the item's incurred month BEFORE
+            # the item entity lock.
+            peek = get(db, "expense_items", item_id)
+            lock_periods(db, [peek["incurred_month"]
+                              or _month_of(_today_jst())], scope="expense")
             item = get(db, "expense_items", item_id, lock=True)
             if item["status"] not in ("DRAFT", "CONFIRMED"):
                 conflict(f"状態 {item['status']} では責任分配を変更できません")
@@ -5269,6 +6059,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                        WHERE tenant_id=? AND expense_item_id=?""",
                     (TENANT_ID, item_id)).fetchone()["n"]:
                 conflict("付款事実のある費用の責任分配は変更できません")
+            if expense_formally_confirmed(item):
+                # M-24: after formal confirmation the liability split
+                # may not be deleted/rebuilt directly; corrections go
+                # through the frozen correction + impact-check path.
+                blocked(["正式確定済みの費用の責任分配は直接削除・再構築"
+                         "できません。凍結更正＋影響検査の経路で処理して"
+                         "ください（M-24）"])
             db.execute(
                 "DELETE FROM expense_liabilities WHERE tenant_id=? AND expense_item_id=?",
                 (TENANT_ID, item_id))
@@ -5320,6 +6117,11 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/expenses/{item_id}/confirm")
     def confirm_expense(item_id: int, actor=Depends(manager_role)):
         def operation(db):
+            # M-09: period lock on the item's incurred month BEFORE
+            # the item entity lock.
+            peek = get(db, "expense_items", item_id)
+            lock_periods(db, [peek["incurred_month"]
+                              or _month_of(_today_jst())], scope="expense")
             item = get(db, "expense_items", item_id, lock=True)
             if item["status"] not in ("DRAFT", "CONFIRMED"):
                 conflict(f"状態 {item['status']} では確定できません")
@@ -5491,6 +6293,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                             actor=Depends(finance)):
         values = body_of(payload, ("charge_id",), required=("charge_id",))
         def operation(db):
+            # M-09: period lock before entity locks.
+            lock_periods(db, [_month_of(_today_jst())], scope="expense")
             liability = get(db, "expense_liabilities", liability_id, lock=True)
             charge = get(db, "rent_charges", int(values["charge_id"]))
             row_id = insert(db, actor, "liability_fulfillments", dict(
@@ -5514,6 +6318,8 @@ def register_g103_routes(app, connect, require_actor, audit,
         if not _is_int(values["amount"]) or values["amount"] <= 0:
             invalid("amount は正の整数で入力してください")
         def operation(db):
+            # M-09: period lock before entity locks.
+            lock_periods(db, [_month_of(_today_jst())], scope="expense")
             liability = get(db, "expense_liabilities", liability_id, lock=True)
             get(db, "payment_allocations", int(values["allocation_id"]))
             quantities = expense_quantities103(db, liability)
@@ -5630,16 +6436,23 @@ def register_g103_routes(app, connect, require_actor, audit,
                 "computed_version_hash": instruction_hash(db, instruction, lines)}
 
     def validate_instruction_line(db, line, *, exclude_instruction_id=None,
-                                  own_other_amount=0, payer_source=None):
+                                  own_other_amount=0, own_source_amount=0,
+                                  payer_source=None):
         """Authorization-path checks for one line (drafting / approval /
         execution all funnel here). Occupation of OTHER instructions is
         netted out; the caller passes the same-instruction same-liability
         total separately. Returns the liability row."""
         liability = get(db, "expense_liabilities", int(line["liability_id"]))
         item = get(db, "expense_items", int(liability["expense_item_id"]))
-        if item["status"] != "CONFIRMED":
-            invalid("確定済み費用の責任のみ指示できます")
+        if not expense_formally_confirmed(item):
+            # M-24: DRAFT (CONFIRMED + confirmed_at NULL) is not a
+            # formal confirmation and satisfies no consumer.
+            invalid("確定済み費用の責任のみ指示できます"
+                    "（正式確定＝CONFIRMED＋confirmed_at 必須：M-24）")
         quantities = expense_quantities103(db, liability)
+        if quantities["NOT_CONSUMABLE"]:
+            invalid("費用数量に split 異常があり消費できません"
+                    "（Split_anomaly / NOT_CONSUMABLE：M-25）")
         if quantities["N_new_raw"] < 0:
             invalid("費用数量に異常があります（N_new が負）")
         occupation = instruction_occupation(
@@ -5652,26 +6465,53 @@ def register_g103_routes(app, connect, require_actor, audit,
         if kind == "RESERVATION_Q":
             if not line.get("reservation_id"):
                 invalid("RESERVATION_Q 行には reservation_id が必須です")
+            # M-07: the Q source must BELONG to this liability -- a
+            # sufficient balance on another liability's reservation is
+            # not authorization.
+            reservation = get(db, "expense_reservations",
+                              int(line["reservation_id"]))
+            if int(reservation["liability_id"]) != int(liability["id"]):
+                invalid("保留 Q の来源が対象責任に属していません（M-07）")
             remainder = reservation_q_remainder(db, int(line["reservation_id"])) \
                 - instruction_occupation(db, reservation_id=int(line["reservation_id"]),
-                                         exclude_instruction_id=exclude_instruction_id)
+                                         exclude_instruction_id=exclude_instruction_id) \
+                - own_source_amount
             if int(line["amount"]) > remainder:
                 invalid(f"保留残額 Q を超えています（残額 {remainder} 円）")
         elif kind == "WT_PENDING":
             if not line.get("source_allocation_id"):
                 invalid("WT_PENDING 行には source_allocation_id が必須です")
+            # M-07: the Wt source must be THIS liability's own
+            # TENANT_PAYMENT_ALLOCATED pending fact.
+            source_fulfillment = get(db, "liability_fulfillments",
+                                     int(line["source_allocation_id"]))
+            if int(source_fulfillment["liability_id"]) != int(liability["id"]) \
+                    or source_fulfillment["fulfillment_type"] \
+                    != "TENANT_PAYMENT_ALLOCATED" \
+                    or source_fulfillment["pending_amount"] is None:
+                invalid("W_t の来源が対象責任の pending 事実ではありません"
+                        "（M-07）")
             remainder = wt_pending_remainder(db, int(line["source_allocation_id"])) \
                 - instruction_occupation(
                     db, allocation_fulfillment_id=int(line["source_allocation_id"]),
-                    exclude_instruction_id=exclude_instruction_id)
+                    exclude_instruction_id=exclude_instruction_id) \
+                - own_source_amount
             if int(line["amount"]) > remainder:
                 invalid(f"W_t の有効 pending 残額を超えています（残額 {remainder} 円）")
         elif kind == "T_QUOTA":
             if not line.get("source_refund_id"):
                 invalid("T_QUOTA 行には source_refund_id が必須です")
+            # M-07: the T source row must be THIS liability's own
+            # refund row carrying a t_quota.
+            source_row = get(db, "expense_payments",
+                             int(line["source_refund_id"]))
+            if int(source_row["liability_id"] or 0) != int(liability["id"]) \
+                    or source_row["t_quota_amount"] is None:
+                invalid("T の来源が対象責任の退款行ではありません（M-07）")
             remainder = t_row_remainder(db, int(line["source_refund_id"])) \
                 - instruction_occupation(db, refund_row_id=int(line["source_refund_id"]),
-                                         exclude_instruction_id=exclude_instruction_id)
+                                         exclude_instruction_id=exclude_instruction_id) \
+                - own_source_amount
             if int(line["amount"]) > remainder:
                 invalid(f"t_quota 残額を超えています（残額 {remainder} 円・原始額度基準）")
         elif kind == "FRESH_FUNDS":
@@ -5734,7 +6574,21 @@ def register_g103_routes(app, connect, require_actor, audit,
                 own_other = sum(int(other["amount"]) for other in lines_in
                                 if other is not line
                                 and other.get("liability_id") == line.get("liability_id"))
+                # M-07: lines of THIS instruction sharing one source
+                # consume it cumulatively, not once per line.
+                own_source = sum(
+                    int(other["amount"]) for other in lines_in
+                    if other is not line
+                    and (other.get("fund_source_kind"),
+                         other.get("reservation_id"),
+                         other.get("source_allocation_id"),
+                         other.get("source_refund_id"))
+                    == (line.get("fund_source_kind"),
+                        line.get("reservation_id"),
+                        line.get("source_allocation_id"),
+                        line.get("source_refund_id")))
                 validate_instruction_line(db, line, own_other_amount=own_other,
+                                          own_source_amount=own_source,
                                           payer_source=values["payer_fund_source"])
             line_ids = []
             for line in lines_in:
@@ -5808,7 +6662,17 @@ def register_g103_routes(app, connect, require_actor, audit,
                    WHERE tenant_id=? AND instruction_id=?""",
                 (TENANT_ID, row_id)).fetchall()
             for line in lines:
+                own_source = sum(
+                    int(o["amount"]) - int(o["executed_amount"])
+                    for o in lines
+                    if int(o["id"]) != int(line["id"])
+                    and (o["fund_source_kind"], o["reservation_id"],
+                         o["source_allocation_id"], o["source_refund_id"])
+                    == (line["fund_source_kind"], line["reservation_id"],
+                        line["source_allocation_id"],
+                        line["source_refund_id"]))
                 validate_instruction_line(db, line, exclude_instruction_id=row_id,
+                                          own_source_amount=own_source,
                                           payer_source=instruction["payer_fund_source"])
             if instruction_hash(db, instruction, lines) != instruction["version_hash"]:
                 update(db, actor, "expense_payment_instructions", instruction,
@@ -5842,7 +6706,17 @@ def register_g103_routes(app, connect, require_actor, audit,
                 blocked(["承認対象の内容が提出後に変更されています。"
                          "承認は失効し DRAFT に戻しました（再提出・再承認必須）"])
             for line in lines:
+                own_source = sum(
+                    int(o["amount"]) - int(o["executed_amount"])
+                    for o in lines
+                    if int(o["id"]) != int(line["id"])
+                    and (o["fund_source_kind"], o["reservation_id"],
+                         o["source_allocation_id"], o["source_refund_id"])
+                    == (line["fund_source_kind"], line["reservation_id"],
+                        line["source_allocation_id"],
+                        line["source_refund_id"]))
                 validate_instruction_line(db, line, exclude_instruction_id=row_id,
+                                          own_source_amount=own_source,
                                           payer_source=instruction["payer_fund_source"])
             check_account_balance_for(db, instruction)
             update(db, actor, "expense_payment_instructions", instruction,
@@ -5917,17 +6791,45 @@ def register_g103_routes(app, connect, require_actor, audit,
     def execute_instruction_line(row_id: int, line_id: int, payload: dict,
                                  actor=Depends(finance)):
         values = body_of(payload, ("amount", "paid_date", "bank_evidence_ref"),
-                         required=("amount", "paid_date"))
+                         required=("amount", "paid_date",
+                                   "bank_evidence_ref"))
         if not _is_int(values["amount"]) or values["amount"] <= 0:
             invalid("amount は正の整数で入力してください")
         def operation(db):
+            # M-09 unified lock order: the paid month's period lock
+            # precedes every entity lock in this operation.
+            lock_periods(db, [_month_of(_check_date(
+                values["paid_date"], "paid_date"))])
             instruction = get(db, "expense_payment_instructions", row_id, lock=True)
-            if instruction["status"] not in ("APPROVED", "PARTIALLY_EXECUTED"):
-                blocked(["承認済みの指示のみ実行できます"
-                         "（承認前の実行ボタンは存在しません：EX-12）"])
             line = get(db, "expense_payment_instruction_lines", line_id, lock=True)
             if int(line["instruction_id"]) != row_id:
                 invalid("行が対象の指示に属していません")
+            if line["bank_evidence_ref"] == values["bank_evidence_ref"] \
+                    and line["status"] == "EXECUTED" \
+                    and int(line["executed_amount"]) == int(values["amount"]):
+                # M-40 idempotency: repeating the SAME bank fact for
+                # the SAME completed execution returns the existing
+                # cash fact; it never creates a second one, however
+                # the cumulative executed amount is presented.
+                existing = db.execute(
+                    """SELECT * FROM expense_payments WHERE tenant_id=?
+                         AND idempotency_key=?""",
+                    (TENANT_ID,
+                     f"instrpay:{line_id}:{int(line['executed_amount'])}")
+                    ).fetchone()
+                if existing is not None:
+                    liability0 = get(db, "expense_liabilities",
+                                     int(line["liability_id"]))
+                    return {"payment_id": existing["id"],
+                            "ledger_entry_id":
+                                existing["fund_ledger_entry_id"],
+                            "line_status": "EXECUTED",
+                            "idempotent": True,
+                            "quantities": expense_quantities103(
+                                db, liability0)}
+            if instruction["status"] not in ("APPROVED", "PARTIALLY_EXECUTED"):
+                blocked(["承認済みの指示のみ実行できます"
+                         "（承認前の実行ボタンは存在しません：EX-12）"])
             if line["status"] not in ("PENDING", "SUBMITTED_TO_BANK",
                                       "PARTIALLY_EXECUTED"):
                 conflict(f"行状態 {line['status']} では実行できません")
@@ -5937,6 +6839,19 @@ def register_g103_routes(app, connect, require_actor, audit,
                 blocked([f"未執行授権残額（{remainder} 円）を超える実行は"
                          "授権経路では拒否します。実際に銀行で支払われた場合は"
                          "異常実績入口で事実登記してください（EX-16）"])
+            # M-40: a normal cash execution MUST bind a real bank
+            # payment fact (amount / direction / account / date /
+            # instruction account / unique fact identity). Approval is
+            # authorization only and is never itself evidence.
+            bank_fact_for_ref(
+                db, values["bank_evidence_ref"], direction="OUT",
+                account_id=int(instruction["fund_account_id"]),
+                amount=amount,
+                on_date=_check_date(values["paid_date"], "paid_date"))
+            if bank_evidence_consumed(db, values["bank_evidence_ref"],
+                                       exclude_line_id=line_id):
+                invalid("同一の銀行資金事実は既に別の現金事実に消費されて"
+                        "います（M-40）")
             liability = get(db, "expense_liabilities",
                             int(line["liability_id"]), lock=True)
             item = get(db, "expense_items", int(liability["expense_item_id"]))
@@ -5949,7 +6864,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                         "有効額のみで数えます）")
             paid_date = _check_date(values["paid_date"], "paid_date")
             paid_month = _month_of(paid_date)
-            lock_periods(db, [paid_month])
+            # (period lock for paid_month taken at operation top, M-09)
             group_id = instruction["payment_group_id"] or \
                 f"PG-{instruction['instruction_code']}"
             if instruction["payment_group_id"] is None:
@@ -5981,6 +6896,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                 reversal_of_id=None, withdrawal_refund_id=withdrawal_ref,
                 t_quota_amount=None, t_consumed_amount=t_consumed,
                 accounting_month=paid_month,
+                bank_evidence_ref=values["bank_evidence_ref"],
                 idempotency_key=f"instrpay:{line_id}:{int(line['executed_amount']) + amount}",
                 migration_batch_id=None))
             fulfillment_type = "SETTLEMENT_PAYMENT" if \
@@ -6079,13 +6995,33 @@ def register_g103_routes(app, connect, require_actor, audit,
                                    "fund_account_id", "payee_party_id",
                                    "evidence_ref"))
         def operation(db):
+            # M-09 unified lock order: period lock first.
+            lock_periods(db, [_month_of(_check_date(
+                values["paid_date"], "paid_date"))])
             liability = get(db, "expense_liabilities",
                             int(values["liability_id"]), lock=True)
             item = get(db, "expense_items", int(liability["expense_item_id"]))
             account = get(db, "fund_accounts", int(values["fund_account_id"]))
             paid_date = _check_date(values["paid_date"], "paid_date")
             paid_month = _month_of(paid_date)
-            lock_periods(db, [paid_month])
+            # (period lock for paid_month taken at operation top, M-09)
+            # M-40: the abnormal channel also binds a REAL bank fact;
+            # a free-text reference is not a bank fact identity.
+            bank_fact_for_ref(
+                db, values["evidence_ref"], direction="OUT",
+                account_id=int(values["fund_account_id"]),
+                amount=int(values["amount"]), on_date=paid_date)
+            if bank_evidence_consumed(db, values["evidence_ref"]):
+                conflict("同一の銀行資金事実は既に別の現金事実に消費されて"
+                         "います（M-40）")
+            # M-25: split the abnormal actual into its legal part
+            # (within the unfulfilled liability) and the isolated
+            # excess; the whole amount is recorded as cash truth, but
+            # the two parts are never merged into one F figure.
+            _quantities_ab = expense_quantities103(db, liability)
+            legal_amount = min(int(values["amount"]),
+                               max(0, _quantities_ab["U_unfulfilled"]))
+            excess_amount = int(values["amount"]) - legal_amount
             entry_id = ledger103(
                 db, actor, account_id=account["id"],
                 contract_id=int(item["management_contract_id"]),
@@ -6109,15 +7045,20 @@ def register_g103_routes(app, connect, require_actor, audit,
                 reversal_of_id=None, withdrawal_refund_id=None,
                 t_quota_amount=None, t_consumed_amount=None,
                 accounting_month=paid_month,
+                bank_evidence_ref=values["evidence_ref"],
                 idempotency_key=f"abnormal:{entry_id}",
                 migration_batch_id=None))
             audit103(db, actor, "g103.payment_executions.abnormal",
                      "expense_payments", payment_id,
                      ref=f"LEDGER:{entry_id}",
                      note="異常実績：有効 F に算入せず異常資金事実として隔離、"
-                          "照合異常キュー（§3.7）で処置")
+                          "照合異常キュー（§3.7）で処置"
+                          f"（M-25 分離：合法部分 {legal_amount} 円／"
+                          f"超額隔離 {excess_amount} 円）")
             return {"payment_id": payment_id, "ledger_entry_id": entry_id,
                     "abnormal": True, "isolated_from_F": True,
+                    "legal_amount": legal_amount,
+                    "excess_amount": excess_amount,
                     "queue": "OUT_UNMATCHED_RECONCILIATION"}
         return write(operation)
 
@@ -6139,12 +7080,24 @@ def register_g103_routes(app, connect, require_actor, audit,
                                    "payee_party_id", "evidence_ref",
                                    "idempotency_key"))
         def operation(db):
+            # M-09: period lock on the paid month BEFORE entity locks.
+            lock_periods(db, [_month_of(_check_date(
+                values["paid_date"], "paid_date"))], scope="expense_payment")
             liability = get(db, "expense_liabilities",
                             int(values["liability_id"]), lock=True)
             item = get(db, "expense_items", int(liability["expense_item_id"]))
             quantities = expense_quantities103(db, liability)
             if quantities["F_fulfilled"] + int(values["amount"]) > quantities["C_confirmed"]:
                 invalid("F≤C を満たしません（INV-11）")
+            # M-40: a direct-party payment creates no bank cash of
+            # ours, but its evidence identity is single-use -- the same
+            # evidence may not fund a second payment fact.
+            if db.execute(
+                    """SELECT id FROM expense_payments WHERE tenant_id=?
+                         AND bank_evidence_ref=?""",
+                    (TENANT_ID, values["evidence_ref"])).fetchone():
+                conflict("同一の証拠参照は既に別の直接付款事実に消費されて"
+                         "います（M-40）")
             paid_date = _check_date(values["paid_date"], "paid_date")
             payment_id = insert(db, actor, "expense_payments", dict(
                 expense_item_id=item["id"], liability_id=liability["id"],
@@ -6157,6 +7110,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                 reversal_of_id=None, withdrawal_refund_id=None,
                 t_quota_amount=None, t_consumed_amount=None,
                 accounting_month=_month_of(paid_date),
+                bank_evidence_ref=values["evidence_ref"],
                 idempotency_key=values["idempotency_key"],
                 migration_batch_id=None))
             insert(db, actor, "liability_fulfillments", dict(
@@ -6208,6 +7162,28 @@ def register_g103_routes(app, connect, require_actor, audit,
                 if values.get("accounting_month") else _month_of(_today_jst())
             accounting_month = _next_open_month(db, requested_month)
             lock_periods(db, [accounting_month])
+            # M-40: when this endpoint books the refund cash itself
+            # (non-DIRECT_PARTY original with a fund account), the
+            # refund must bind a real bank IN fact for the original
+            # account and amount; the fact identity is single-use.
+            if original["payer_fund_source"] != "DIRECT_PARTY" \
+                    and original["fund_account_id"]:
+                if not values.get("bank_txn_id"):
+                    blocked(["費用退款の現金事実には実在する銀行入金証拠"
+                             "（bank_txn_id）が必須です（M-40）"])
+                bank_fact_for_ref(
+                    db, f"banktxn:{int(values['bank_txn_id'])}",
+                    direction="IN",
+                    account_id=int(original["fund_account_id"]),
+                    amount=int(values["amount"]))
+                if db.execute(
+                        """SELECT id FROM expense_payments
+                           WHERE tenant_id=? AND bank_evidence_ref=?""",
+                        (TENANT_ID,
+                         f"banktxn:{int(values['bank_txn_id'])}")
+                        ).fetchone():
+                    conflict("同一の銀行資金事実は既に別の現金事実に"
+                             "消費されています（M-40）")
             quantities_before = expense_quantities103(db, liability)
             t_quota = None
             if values["refund_kind"] == "PAYMENT_WITHDRAWAL" \
@@ -6228,6 +7204,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                 reversal_of_id=original["id"], withdrawal_refund_id=None,
                 t_quota_amount=t_quota, t_consumed_amount=None,
                 accounting_month=accounting_month,
+                bank_evidence_ref=(
+                    f"banktxn:{int(values['bank_txn_id'])}"
+                    if values.get("bank_txn_id")
+                    else values.get("evidence_ref")),
                 idempotency_key=values["idempotency_key"],
                 migration_batch_id=None))
             entry_id = None
@@ -6282,8 +7262,10 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/advance-obligations/{row_id}/repay", status_code=201)
     def repay_advance_obligation(row_id: int, payload: dict,
                                  actor=Depends(executive)):
-        values = body_of(payload, ("amount", "fund_account_id", "initiated_by"),
-                         required=("amount", "fund_account_id", "initiated_by"))
+        values = body_of(payload, ("amount", "fund_account_id", "initiated_by",
+                                   "bank_evidence_ref"),
+                         required=("amount", "fund_account_id", "initiated_by",
+                                   "bank_evidence_ref"))
         if int(values["initiated_by"]) == actor.user_id:
             invalid("返還義務の発起人と承認者は同一人物ではいけません")
         def operation(db):
@@ -6297,6 +7279,15 @@ def register_g103_routes(app, connect, require_actor, audit,
             if int(values["amount"]) > open_amount:
                 invalid("未清償の返還義務額を超える返還はできません")
             account = get(db, "fund_accounts", int(values["fund_account_id"]))
+            # M-40: advance repayment is a cash fact and binds a real
+            # bank OUT fact for the repayment account and amount.
+            bank_fact_for_ref(
+                db, values["bank_evidence_ref"], direction="OUT",
+                account_id=int(values["fund_account_id"]),
+                amount=int(values["amount"]))
+            if bank_evidence_consumed(db, values["bank_evidence_ref"]):
+                invalid("同一の銀行資金事実は既に別の現金事実に消費されて"
+                        "います（M-40）")
             today = _today_jst()
             today_month = _month_of(today)
             lock_periods(db, [today_month])
@@ -6378,7 +7369,15 @@ def register_g103_routes(app, connect, require_actor, audit,
     # Section 7: settlement execution on the frozen model
     # ------------------------------------------------------------------
     def settlement_content_hash(settlement, lines):
+        # M-37: the approval hash binds the FULL frozen source-fact
+        # set (inputs, adjustment sources, choices), not only payable
+        # and line shapes.
+        _snapshot = _json_of(settlement["calculation_snapshot"], {}) or {}
         canonical = {
+            "inputs": _snapshot.get("inputs") or {},
+            "adjustment_inputs": _snapshot.get("adjustment_inputs") or [],
+            "expense_choices": _snapshot.get("expense_choices") or {},
+            "fee_choices": _snapshot.get("fee_choices") or {},
             "payable": int(settlement["payable_amount"]),
             "lines": [{"line_type": l["line_type"],
                        "source_type": l["source_type"],
@@ -6456,6 +7455,10 @@ def register_g103_routes(app, connect, require_actor, audit,
         choices = expense_choices or {}
         for liability in liabilities:
             quantities = expense_quantities103(db, liability)
+            if quantities["NOT_CONSUMABLE"]:
+                # M-25/M-26: anomalous quantity sets are never consumed
+                # by a settlement draft.
+                continue
             choice = choices.get(str(liability["id"])) or choices.get(liability["id"])
             if choice:
                 kind = choice.get("kind") or choice.get("classification")
@@ -6468,6 +7471,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                 continue
             if amount <= 0:
                 continue
+            if kind not in ("ADVANCE_RECOVERY", "EXPENSE_RESERVATION"):
+                # M-37: expense classification is a closed enum.
+                invalid("費用 classification は ADVANCE_RECOVERY / "
+                        "EXPENSE_RESERVATION のみです（M-37）")
             if kind == "ADVANCE_RECOVERY" and amount > quantities["D_advance"]:
                 invalid("ADVANCE_RECOVERY は D を上限とします")
             if kind == "EXPENSE_RESERVATION" and amount > quantities["N_new"]:
@@ -6485,22 +7492,48 @@ def register_g103_routes(app, connect, require_actor, audit,
         adjustment_total = 0
         adjustment_lines = []
         credit_ids, obligation_ids = [], []
+        adjustment_cumulative = {}
         for adj in adjustment_inputs:
             source_kind = adj["source_kind"]
             source_id = int(adj["source_id"])
             amount = int(adj["amount"])
+            # M-37: repeated references to one source consume it
+            # CUMULATIVELY at draft time, not once per adjustment line.
+            key = (source_kind, source_id)
+            adjustment_cumulative[key] = \
+                adjustment_cumulative.get(key, 0) + amount
+            cumulative = adjustment_cumulative[key]
             if source_kind == "MANAGEMENT_FEE_CREDIT":
                 credit = get(db, "management_fee_credits", source_id, lock=True)
+                # M-37: the source must belong to THIS settlement's
+                # contract (via its root accrual).
+                credit_root = get(db, "management_fee_accruals",
+                                  int(credit["root_accrual_id"]))
+                if int(credit_root["management_contract_id"]) != contract_id:
+                    invalid("管理費 credit の来源が対象精算契约に属して"
+                            "いません（M-37）")
                 view = credit_view(db, credit)
-                if amount > view["open_amount"]:
+                if cumulative > view["open_amount"]:
                     invalid("credits の未清償額を超える抵扣はできません")
                 credit_ids.append(source_id)
             elif source_kind == "ADVANCE_REFUND_OBLIGATION":
                 obligation = get(db, "advance_refund_obligations", source_id)
+                # M-37: the obligation must belong to THIS settlement's
+                # contract (via its liability's expense item).
+                obligation_liability = get(
+                    db, "expense_liabilities",
+                    int(obligation["liability_id"]))
+                obligation_item = get(
+                    db, "expense_items",
+                    int(obligation_liability["expense_item_id"]))
+                if int(obligation_item["management_contract_id"]) \
+                        != contract_id:
+                    invalid("返還義務の来源が対象精算契约に属していません"
+                            "（M-37）")
                 open_amount = int(obligation["amount"]) \
                     - obligation_settled103(db, obligation) \
                     - obligation_reduction103(db, obligation)
-                if amount > open_amount:
+                if cumulative > open_amount:
                     invalid("返還義務の未清償額を超える抵扣はできません")
                 obligation_ids.append(source_id)
             elif source_kind != "PRIOR_CORRECTION":
@@ -6731,6 +7764,13 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/settlements/{row_id}/submit")
     def submit_settlement103(row_id: int, actor=Depends(finance)):
         def operation(db):
+            # M-09: period lock on the settlement's accounting month
+            # BEFORE the settlement entity lock (settlement progression
+            # is a section 1.1 period write).
+            peek = get(db, "owner_settlements", row_id)
+            lock_periods(db, [peek["accounting_month"]
+                              or peek["settlement_month"]],
+                         scope="settlement")
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "DRAFT":
                 conflict(f"状態 {settlement['status']} では提出できません")
@@ -6751,6 +7791,11 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/settlements/{row_id}/approve")
     def approve_settlement103(row_id: int, actor=Depends(require_roles("executive", "manager"))):
         def operation(db):
+            # M-09: period lock before the settlement entity lock.
+            peek = get(db, "owner_settlements", row_id)
+            lock_periods(db, [peek["accounting_month"]
+                              or peek["settlement_month"]],
+                         scope="settlement")
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "SUBMITTED":
                 conflict(f"状態 {settlement['status']} では承認できません")
@@ -6813,7 +7858,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                                 int(l["source_id"]), int(l["amount"]))
                                for l in recomputed["lines"])
             if new_shape != old_shape or \
-                    recomputed["totals"]["payable_amount"] != int(settlement["payable_amount"]):
+                    recomputed["totals"]["payable_amount"] != int(settlement["payable_amount"]) or \
+                    recomputed["snapshot"]["inputs"] != (snapshot.get("inputs") or {}):
                 snapshot["approval_invalidated"] = {
                     "reason": "承認後に来源事実が変化しました",
                     "at": datetime.utcnow().isoformat() + "Z"}
@@ -6901,6 +7947,31 @@ def register_g103_routes(app, connect, require_actor, audit,
                         if _family["B"] == 0 and _family["L"] == 0:
                             update(db, actor, "management_fee_accruals",
                                    _root, {"status": "SETTLED_FINAL"})
+                    elif line["source_type"] == "ADVANCE_REFUND_OBLIGATION":
+                        # M-37: complete fact-write branch for the
+                        # obligation offset -- lock the obligation,
+                        # re-verify the open amount in-transaction and
+                        # write the explicit offset fulfillment fact.
+                        # (The settled amount itself is sourced from
+                        # the FINALIZED settlement line in
+                        # obligation_settled103, so nothing is double
+                        # counted.)
+                        obligation = get(db, "advance_refund_obligations",
+                                         int(line["source_id"]), lock=True)
+                        open_amount = int(obligation["amount"]) \
+                            - obligation_settled103(db, obligation) \
+                            - obligation_reduction103(db, obligation)
+                        if int(line["amount"]) > open_amount:
+                            invalid("返還義務抵扣が未清償額を超えています")
+                        insert(db, actor, "liability_fulfillments", dict(
+                            liability_id=int(obligation["liability_id"]),
+                            fulfillment_type="OBLIGATION_SETTLEMENT_OFFSET",
+                            amount=int(line["amount"]),
+                            matched_amount=None, pending_amount=None,
+                            payment_id=None, source_kind="SETTLEMENT_LINE",
+                            source_id=int(line["id"]), reversal_of_id=None,
+                            accounting_month=month,
+                            idempotency_key=f"oblsettle:{line['id']}"))
             obligation_result = create_remittance_obligation103(
                 db, actor, settlement, contract)
             if obligation_result["pending"]:
@@ -7159,7 +8230,7 @@ def register_g103_routes(app, connect, require_actor, audit,
         return encoded + b" " * (width - len(encoded))
 
     # ---- section 8.1: obligation generation (real connection) ---------
-    def payout_account103(db):
+    def payout_account103(db, lock=False):
         rows = db.execute(
             """SELECT * FROM fund_accounts WHERE tenant_id=? AND status='ACTIVE'
                AND account_type='OWNER_FUNDS' ORDER BY is_default_payout DESC, id""",
@@ -7169,7 +8240,23 @@ def register_g103_routes(app, connect, require_actor, audit,
             if isinstance(caps, (str, bytes)):
                 caps = json.loads(caps)
             if caps and "CAN_PAYOUT" in caps:
-                return row
+                if not lock:
+                    return row
+                # M-38: re-read the chosen account under its row lock
+                # (the same lock the account-close path takes) and
+                # re-verify status / nature / payout capability on the
+                # locked row, so obligation generation cannot race a
+                # closure or a capability change.
+                fresh = get(db, "fund_accounts", int(row["id"]), lock=True)
+                if fresh["status"] != "ACTIVE" or \
+                        fresh["account_type"] != "OWNER_FUNDS":
+                    return None
+                fcaps = fresh.get("capabilities")
+                if isinstance(fcaps, (str, bytes)):
+                    fcaps = json.loads(fcaps)
+                if not fcaps or "CAN_PAYOUT" not in fcaps:
+                    return None
+                return fresh
         return None
 
     def create_remittance_obligation103(db, actor, settlement, contract):
@@ -7189,18 +8276,74 @@ def register_g103_routes(app, connect, require_actor, audit,
         if payable == 0:
             return {"pending": False,
                     "note": "payable=0 のため送金義務は生成しません（送金なし）"}
+        # M-38 (sections 8.1/8.2, EX-08): the payee is determined by
+        # the contract terms version applicable to the settlement
+        # month (a DESTINATION amendment records the new payee in the
+        # terms snapshot); the destination is THAT payee's ACTIVE
+        # version effective on the settlement month's last day --
+        # never simply the newest ACTIVE version, so a future-dated
+        # version cannot leak into an earlier month's obligation and
+        # a historical regeneration keeps its period's version.
+        raw_month = settlement["settlement_month"]
+        if isinstance(raw_month, str):
+            settle_month = _check_month(raw_month, "settlement_month")
+        else:
+            settle_month = raw_month.replace(day=1)
+        month_end = _month_end(settle_month)
+        payee_id = int(contract["payee_party_id"])
+        versions = db.execute(
+            """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+               AND contract_id=? AND version_status<>'SUPERSEDED'
+               AND effective_from<=?
+               ORDER BY effective_from DESC, terms_version DESC""",
+            (TENANT_ID, contract["id"], month_end)).fetchall()
+        for version in versions:
+            if version["effective_to"] is None or \
+                    version["effective_to"] > month_end:
+                snap_terms = _json_of(version["terms_snapshot"], {}) or {}
+                if snap_terms.get("payee_party_id"):
+                    payee_id = int(snap_terms["payee_party_id"])
+                break
+        # Same party-row lock destination create/confirm take: the
+        # selection below cannot race a destination change.
+        db.execute(
+            "SELECT id FROM parties WHERE tenant_id=? AND id=? FOR UPDATE",
+            (TENANT_ID, payee_id))
         dest = db.execute(
             """SELECT * FROM remittance_destinations WHERE tenant_id=?
                AND payee_party_id=? AND status='ACTIVE'
-               ORDER BY destination_version DESC LIMIT 1""",
-            (TENANT_ID, contract["payee_party_id"])).fetchone()
-        account = payout_account103(db)
-        if dest is None or account is None:
-            missing = []
-            if dest is None:
-                missing.append("送金先（ACTIVE な目的地バージョン）がありません")
-            if account is None:
-                missing.append("送金元口座（CAN_PAYOUT）がありません")
+               AND effective_from<=?
+               ORDER BY effective_from DESC, destination_version DESC
+               LIMIT 1""",
+            (TENANT_ID, payee_id, month_end)).fetchone()
+        account = payout_account103(db, lock=True)
+        missing = []
+        if dest is None:
+            missing.append("送金先（適用条項の payee に対する決算月に"
+                           "有効な ACTIVE な目的地バージョン）がありません")
+        if account is None:
+            missing.append("送金元口座（CAN_PAYOUT）がありません")
+        if account is not None and identity_duplicated(db, account):
+            missing.append("送金元口座に銀行口座の重複衝突が未解消です")
+        if account is not None and dest is not None:
+            # M-38 funds re-verification, in-transaction: the
+            # contract's section 9.2 eligible pool is recomputed NOW
+            # (it already nets finalized payables, expense holds and
+            # other obligations' occupancy). An UNVERIFIABLE
+            # obligation freezes new obligation generation (section
+            # 7.1 gate table), and a pool driven negative by holds
+            # created after generation cannot fund this payable.
+            avail = contract_available103(db, int(contract["id"]),
+                                          settle_month)
+            if avail["unverifiable_freeze"]:
+                missing.append(
+                    "当該契約に UNVERIFIABLE な送金義務があるため"
+                    "新規義務を生成できません（§7.1）")
+            elif avail["available"] < 0:
+                missing.append(
+                    f"当該契約の資格資金が不足しています"
+                    f"（Available {avail['available']} 円・§9.2）")
+        if missing:
             # B5 (section 7.2 strict): missing gate facts are BLOCKERS.
             # The finalize caller rolls the whole transaction back; the
             # pending stamp survives only on pre-B5 FINALIZED rows and
@@ -7239,6 +8382,11 @@ def register_g103_routes(app, connect, require_actor, audit,
         """Resolve a B3-era pending stamp: re-run section 8.1 generation
         for an already-FINALIZED settlement (idempotent)."""
         def operation(db):
+            # M-09: period lock before the settlement entity lock.
+            peek = get(db, "owner_settlements", row_id)
+            lock_periods(db, [peek["accounting_month"]
+                              or peek["settlement_month"]],
+                         scope="remittance")
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "FINALIZED":
                 conflict("FINALIZED 精算のみ義務生成できます")
@@ -7248,15 +8396,27 @@ def register_g103_routes(app, connect, require_actor, audit,
                 db, actor, settlement, contract)
             if result["pending"]:
                 blocked(result["blockers"])
-            snapshot = _json_of(settlement["calculation_snapshot"], {}) or {}
-            snapshot["remittance_obligation_pending"] = result["pending"]
-            if result.get("obligation_id"):
-                snapshot["remittance_obligation_id"] = result["obligation_id"]
-            if result.get("note"):
-                snapshot["remittance_obligation_note"] = result["note"]
-            update(db, actor, "owner_settlements", settlement,
-                   {"calculation_snapshot": json.dumps(
-                       snapshot, ensure_ascii=False)})
+            # M-38: a diagnostic regeneration for a settlement whose
+            # period is already CLOSED must not rewrite the closed
+            # settlement's calculation snapshot; the obligation fact
+            # itself is the record. Open periods keep the stamp.
+            period_key = str(settlement["settlement_month"])[:7]
+            close_row = db.execute(
+                """SELECT status FROM month_closes WHERE period=?
+                   ORDER BY snapshot_version DESC LIMIT 1""",
+                (period_key,)).fetchone()
+            if close_row is None or close_row["status"] != "CLOSED":
+                snapshot = _json_of(settlement["calculation_snapshot"],
+                                    {}) or {}
+                snapshot["remittance_obligation_pending"] = result["pending"]
+                if result.get("obligation_id"):
+                    snapshot["remittance_obligation_id"] = \
+                        result["obligation_id"]
+                if result.get("note"):
+                    snapshot["remittance_obligation_note"] = result["note"]
+                update(db, actor, "owner_settlements", settlement,
+                       {"calculation_snapshot": json.dumps(
+                           snapshot, ensure_ascii=False)})
             return {"settlement_id": row_id, **result}
         return write(operation)
 
@@ -7293,9 +8453,31 @@ def register_g103_routes(app, connect, require_actor, audit,
                    SELECT id FROM remittance_attempts WHERE tenant_id=?
                      AND obligation_id=?)""",
             (TENANT_ID, TENANT_ID, oid)).fetchone()["s"]
+        # M-06: P_d is formed ONLY by differences whose resolution is
+        # backed by an actual disposition fact (a row in
+        # remittance_difference_dispositions). A RESOLVED row without
+        # one is not P_d; it is reported separately as an anomaly and
+        # the conservation gate refuses to treat the obligation as
+        # settled.
         resolved_diffs = db.execute(
-            """SELECT COALESCE(SUM(amount),0) AS s FROM remittance_differences
-               WHERE tenant_id=? AND obligation_id=? AND status='RESOLVED'""",
+            """SELECT COALESCE(SUM(d.amount),0) AS s
+               FROM remittance_differences d
+               WHERE d.tenant_id=? AND d.obligation_id=?
+                 AND d.status='RESOLVED'
+                 AND EXISTS (SELECT 1 FROM
+                     remittance_difference_dispositions x
+                     WHERE x.tenant_id=d.tenant_id
+                       AND x.difference_id=d.id)""",
+            (TENANT_ID, oid)).fetchone()["s"]
+        unbacked_resolved = db.execute(
+            """SELECT COALESCE(SUM(d.amount),0) AS s
+               FROM remittance_differences d
+               WHERE d.tenant_id=? AND d.obligation_id=?
+                 AND d.status='RESOLVED'
+                 AND NOT EXISTS (SELECT 1 FROM
+                     remittance_difference_dispositions x
+                     WHERE x.tenant_id=d.tenant_id
+                       AND x.difference_id=d.id)""",
             (TENANT_ID, oid)).fetchone()["s"]
         open_diffs = db.execute(
             """SELECT COALESCE(SUM(amount),0) AS s FROM remittance_differences
@@ -7305,18 +8487,44 @@ def register_g103_routes(app, connect, require_actor, audit,
         for attempt in attempts:
             amount = int(attempt["attempt_amount"] or 0)
             alines = by_attempt.get(int(attempt["id"]), [])
-            results = [l["result"] for l in alines]
-            returned = [l for l in alines if l["result"] == "RETURNED"]
-            if returned:
+            current = attempt["result"]
+            if current == "RETURNED":
                 # Partial return cancels the attempt's success in full;
                 # the unreturned shortfall lives in dimension D via
                 # remittance_differences (created at return handling).
                 continue
-            if "SUCCEEDED" in results:
-                line = [l for l in alines if l["result"] == "SUCCEEDED"][-1]
-                fulfilled += int(line["actual_amount"])
-            elif "UNKNOWN" in results:
+            if current == "SUCCEEDED":
+                # Fulfilment is the attempt's established success
+                # amount; later evidence lines about OTHER cash facts
+                # of the same attempt (a second real debit) never
+                # rewrite it.
+                succ = [int(l["actual_amount"]) for l in alines
+                        if l["result"] == "SUCCEEDED"]
+                fulfilled += max(succ) if succ else amount
+            elif current == "UNKNOWN":
                 held += amount
+        # Section 8.7 attempt-level duplicate detection: one attempt's
+        # net cash out must never exceed its authorized amount, even
+        # when the obligation total is not exceeded.
+        attempt_amounts = {int(a["id"]): int(a["attempt_amount"] or 0)
+                           for a in attempts}
+        attempt_overrun = False
+        for crow in db.execute(
+                """SELECT source_id,
+                          SUM(CASE WHEN direction='OUT' THEN amount
+                              ELSE 0 END) AS out_s,
+                          SUM(CASE WHEN direction='IN' THEN amount
+                              ELSE 0 END) AS in_s
+                   FROM fund_ledger_entries WHERE tenant_id=?
+                     AND source_type IN ('remittance_attempt',
+                                         'remittance_return')
+                     AND source_id IN (SELECT id FROM remittance_attempts
+                                       WHERE tenant_id=? AND obligation_id=?)
+                   GROUP BY source_id""",
+                (TENANT_ID, TENANT_ID, oid)).fetchall():
+            if int(crow["out_s"]) - int(crow["in_s"]) > \
+                    attempt_amounts.get(int(crow["source_id"]), 0):
+                attempt_overrun = True
         dims = {
             "obligation_amount": total,
             "cash_out_total": int(cash_out), "cash_returned_total": int(cash_back),
@@ -7324,9 +8532,12 @@ def register_g103_routes(app, connect, require_actor, audit,
             "fulfilled": fulfilled, "held_unknown": held,
             "difference_open": int(open_diffs),
             "difference_resolved": int(resolved_diffs),
+            "difference_resolved_unbacked": int(unbacked_resolved),
+            "attempt_overrun": attempt_overrun,
         }
         dims["executable_remaining"] = (
-            total - fulfilled - held - int(open_diffs) - int(resolved_diffs))
+            total - fulfilled - held - int(open_diffs)
+            - int(resolved_diffs) - int(unbacked_resolved))
         dims["confirmed"] = (
             fulfilled + int(resolved_diffs) == total
             and held == 0 and int(open_diffs) == 0)
@@ -7345,7 +8556,8 @@ def register_g103_routes(app, connect, require_actor, audit,
         status = obligation["status"]
         if status == "CANCELLED":
             return dims
-        if dims["net_cash_out"] > dims["obligation_amount"]:
+        if dims["net_cash_out"] > dims["obligation_amount"] or \
+                dims.get("attempt_overrun"):
             if not obligation.get("frozen_at"):
                 fresh = get(db, "remittance_obligations", obligation["id"])
                 update(db, actor, "remittance_obligations", fresh,
@@ -7353,7 +8565,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                 audit103(db, actor, "g103.remittance_obligations.freeze",
                          "remittance_obligations", obligation["id"],
                          result="REJECTED",
-                         note="重複扣款検知: N_out が義務額を超過（§8.7）")
+                         note="重複扣款検知: 淨出帳が授権額を超過（§8.7）")
             return dims
         attempts = db.execute(
             """SELECT result FROM remittance_attempts WHERE tenant_id=?
@@ -7373,6 +8585,35 @@ def register_g103_routes(app, connect, require_actor, audit,
             fresh = get(db, "remittance_obligations", obligation["id"])
             update(db, actor, "remittance_obligations", fresh,
                    {"status": new_status})
+        return dims
+
+    def assert_conservation103(db, obligation, *,
+                               allow_duplicate_anomaly=False):
+        """M-06 / E-02: cash facts and fulfilment facts are computed
+        independently and MUST reconcile exactly:
+        N_out == F + H + D + P_d. Any break (including a difference
+        marked RESOLVED without a disposition fact) isolates the
+        obligation: the enclosing transaction is refused, never
+        papered over with a fabricated cash entry. The single
+        exception is a genuine duplicate-debit anomaly (section 8.7):
+        those real cash facts are recorded and the obligation is
+        frozen by refresh_obligation_status instead of the facts
+        being rolled back."""
+        dims = obligation_dimensions(db, obligation)
+        if dims["difference_resolved_unbacked"] > 0:
+            blocked([f"義務 {obligation['id']} に処置事実のない解消済"
+                     "差額があります（bearer の記入だけでは P_d に"
+                     "なりません・§8.6）"])
+        rhs = (dims["fulfilled"] + dims["held_unknown"]
+               + dims["difference_open"] + dims["difference_resolved"])
+        if dims["net_cash_out"] != rhs:
+            duplicate = (dims.get("attempt_overrun")
+                         or dims["net_cash_out"] > dims["obligation_amount"])
+            if not (allow_duplicate_anomaly and duplicate
+                    and obligation.get("frozen_at")):
+                blocked([f"義務 {obligation['id']} の守恒が成立しません："
+                         f"N_out={dims['net_cash_out']} ≠ "
+                         f"F+H+D+P_d={rhs}（異常として隔離・E-02）"])
         return dims
 
     @router.get("/remittance-obligations", dependencies=[Depends(account_read)])
@@ -7432,6 +8673,12 @@ def register_g103_routes(app, connect, require_actor, audit,
         if not isinstance(values["obligation_ids"], list) or \
                 not values["obligation_ids"]:
             invalid("obligation_ids は 1 件以上の配列で指定してください")
+        if any(not _is_int(oid) for oid in values["obligation_ids"]):
+            invalid("obligation_ids は整数の配列で指定してください")
+        if len(set(values["obligation_ids"])) != \
+                len(values["obligation_ids"]):
+            invalid("obligation_ids に重複があります（同一義務を一つの"
+                    "バッチに二重に組み入れることはできません・§8.3）")
         def operation(db):
             account = get(db, "fund_accounts",
                           int(values["fund_account_id"]), lock=True)
@@ -7662,32 +8909,66 @@ def register_g103_routes(app, connect, require_actor, audit,
             if batch["batch_status"] not in ("APPROVED", "GENERATED"):
                 conflict(f"状態 {batch['batch_status']} ではファイル生成"
                          "できません（承認済みが必要です）")
+            # M-39 / EX-21: generation re-verifies the FULL approved
+            # content hash. Anything that changed the approved lines
+            # since approval invalidates generation.
+            if batch["version_hash"] != batch_content_hash(db, batch):
+                conflict("承認内容ハッシュと現在の明細が一致しません"
+                         "（承認拘束違反・§8.3）")
             content, errs = build_zengin_file(db, batch)
             if errs:
                 blocked(errs)
             digest = hashlib.sha256(content).hexdigest()
-            if batch["batch_status"] == "GENERATED" and \
-                    batch["file_hash"] == digest and batch["file_id"]:
+            if batch["batch_status"] == "GENERATED":
+                if digest != batch["file_hash"] or not batch["file_id"]:
+                    # Never silently replace the batch's file
+                    # reference with different content.
+                    conflict("GENERATED 状態で異なるファイルハッシュが"
+                             "生成されました（ファイル参照の静默な"
+                             "差し替えは禁止・§8.3）。バッチを取消して"
+                             "新規作成してください")
+                stored = get(db, "stored_files", int(batch["file_id"]))
+                spath = _os.path.join(_storage_dir(),
+                                      stored["storage_key"])
+                if not _os.path.exists(spath):
+                    blocked(["生成済みファイルがストレージに存在しません"])
+                with open(spath, "rb") as handle:
+                    if hashlib.sha256(handle.read()).hexdigest() != digest:
+                        blocked(["生成済みファイルの実ハッシュが記録と"
+                                 "一致しません"])
                 return {"batch_id": row_id, "file_id": batch["file_id"],
                         "file_hash": digest, "idempotent": True}
+            # Failure convergence (M-39): write to a temp path, rename
+            # into place only after the DB rows exist in this
+            # transaction; on any failure remove the file again, so an
+            # unapproved file is never left reachable on disk.
             storage_key = f"zengin/{row_id}-{digest[:16]}.txt"
             path = _os.path.join(_storage_dir(), storage_key)
+            tmp_path = path + f".tmp-{_uuid_b4.uuid4().hex[:8]}"
             _os.makedirs(_os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as handle:
-                handle.write(content)
-            file_id = insert(db, actor, "stored_files", dict(
-                storage_key=storage_key,
-                original_name=f"{batch['batch_code']}.txt",
-                mime_type="text/plain", size_bytes=len(content),
-                sha256=digest, uploaded_by=actor.user_id, status="ACTIVE"))
-            insert(db, actor, "file_links", dict(
-                file_id=file_id, entity_type="REMITTANCE_BATCH",
-                entity_id=row_id, link_role="EVIDENCE",
-                visibility_class="INTERNAL", linked_by=actor.user_id))
-            update(db, actor, "remittance_batches", batch,
-                   {"batch_status": "GENERATED", "file_id": file_id,
-                    "file_hash": digest, "generated_by": actor.user_id,
-                    "generated_at": datetime.utcnow()})
+            try:
+                with open(tmp_path, "wb") as handle:
+                    handle.write(content)
+                file_id = insert(db, actor, "stored_files", dict(
+                    storage_key=storage_key,
+                    original_name=f"{batch['batch_code']}.txt",
+                    mime_type="text/plain", size_bytes=len(content),
+                    sha256=digest, uploaded_by=actor.user_id,
+                    status="ACTIVE"))
+                insert(db, actor, "file_links", dict(
+                    file_id=file_id, entity_type="REMITTANCE_BATCH",
+                    entity_id=row_id, link_role="EVIDENCE",
+                    visibility_class="INTERNAL", linked_by=actor.user_id))
+                update(db, actor, "remittance_batches", batch,
+                       {"batch_status": "GENERATED", "file_id": file_id,
+                        "file_hash": digest, "generated_by": actor.user_id,
+                        "generated_at": datetime.utcnow()})
+                _os.replace(tmp_path, path)
+            except Exception:
+                for stale in (tmp_path, path):
+                    if _os.path.exists(stale):
+                        _os.remove(stale)
+                raise
             audit103(db, actor, "g103.remittance_batches.generate_file",
                      "remittance_batches", row_id,
                      note=f"file_hash:{digest[:16]} rows:{batch['row_count']}")
@@ -7696,13 +8977,37 @@ def register_g103_routes(app, connect, require_actor, audit,
         return write(operation)
 
     @router.get("/remittance-batches/{row_id}/file")
-    def download_batch_file(row_id: int, actor=Depends(executive)):
-        """First delivery persists exposed_at/exposed_by BEFORE the file
-        is handed out (section 8.4 boundary, same lock as cancel)."""
+    def download_batch_file(row_id: int, request: Request,
+                            actor=Depends(executive)):
+        """M-39: the single bank-file download entrance. Executive
+        only, step-up required (consumed by this request), exposure
+        persisted BEFORE the file content is returned (section 8.4
+        boundary, same lock as cancel), and the actual file bytes are
+        hash-verified against the batch record before delivery. A
+        cancelled batch never delivers its file."""
+        if step_up_check is None or not step_up_check(request):
+            raise HTTPException(
+                403, "銀行ファイルのダウンロードにはステップアップ"
+                     "認証が必要です")
         def operation(db):
             batch = get(db, "remittance_batches", row_id, lock=True)
+            if batch["batch_status"] == "CANCELLED":
+                conflict("取消済みバッチのファイルは交付できません")
             if not batch["file_id"]:
                 conflict("ファイルが生成されていません")
+            stored = get(db, "stored_files", int(batch["file_id"]))
+            if stored["status"] != "ACTIVE":
+                conflict("ファイルは無効化されています")
+            path = _os.path.join(_storage_dir(), stored["storage_key"])
+            if not _os.path.exists(path):
+                blocked(["ファイルがストレージに存在しません"])
+            with open(path, "rb") as handle:
+                content = handle.read()
+            actual = hashlib.sha256(content).hexdigest()
+            if actual != batch["file_hash"] or \
+                    actual != stored["sha256"]:
+                blocked(["ファイルの実ハッシュがバッチ記録と一致し"
+                         "ません（交付を中止します）"])
             if not batch["exposed_at"]:
                 update(db, actor, "remittance_batches", batch,
                        {"exposed_at": datetime.utcnow(),
@@ -7710,19 +9015,14 @@ def register_g103_routes(app, connect, require_actor, audit,
             audit103(db, actor, "g103.remittance_batches.download",
                      "remittance_batches", row_id,
                      note=f"file_hash:{(batch['file_hash'] or '')[:16]}")
-            stored = get(db, "stored_files", int(batch["file_id"]))
+            import base64 as _b64
             return {"file_id": batch["file_id"],
                     "file_hash": batch["file_hash"],
                     "storage_key": stored["storage_key"],
                     "exposed_at": str(batch["exposed_at"] or
-                                       datetime.utcnow())}
-        result = write(operation)
-        path = _os.path.join(_storage_dir(), result["storage_key"])
-        with open(path, "rb") as handle:
-            content = handle.read()
-        import base64 as _b64
-        result["content_base64"] = _b64.b64encode(content).decode()
-        return result
+                                       datetime.utcnow()),
+                    "content_base64": _b64.b64encode(content).decode()}
+        return write(operation)
 
     @router.post("/remittance-batches/{row_id}/submit")
     def submit_batch(row_id: int, payload: dict, actor=Depends(finance)):
@@ -7731,6 +9031,21 @@ def register_g103_routes(app, connect, require_actor, audit,
             batch = get(db, "remittance_batches", row_id, lock=True)
             if batch["batch_status"] != "GENERATED":
                 conflict(f"状態 {batch['batch_status']} では提出登記できません")
+            # M-39: submission re-verifies the approved content hash
+            # and the actual file hash before anything is registered
+            # as submitted to the bank.
+            if batch["version_hash"] != batch_content_hash(db, batch):
+                conflict("承認内容ハッシュと現在の明細が一致しません"
+                         "（承認拘束違反・§8.3）")
+            stored = get(db, "stored_files", int(batch["file_id"]))
+            spath = _os.path.join(_storage_dir(), stored["storage_key"])
+            if not _os.path.exists(spath):
+                blocked(["ファイルがストレージに存在しません"])
+            with open(spath, "rb") as handle:
+                if hashlib.sha256(handle.read()).hexdigest() != \
+                        batch["file_hash"]:
+                    blocked(["ファイルの実ハッシュがバッチ記録と"
+                             "一致しません（提出登記を中止します）"])
             now = datetime.utcnow()
             update(db, actor, "remittance_batches", batch,
                    {"batch_status": "SUBMITTED", "submitted_at": now,
@@ -7772,8 +9087,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                                  int(line["obligation_id"]), lock=True)
                 update(db, actor, "remittance_obligations", obligation,
                        {"status": "OPEN"})
+            if batch["file_id"]:
+                stored = get(db, "stored_files", int(batch["file_id"]),
+                             lock=True)
+                update(db, actor, "stored_files", stored,
+                       {"status": "DELETED"})
             update(db, actor, "remittance_batches", batch,
-                   {"batch_status": "CANCELLED"})
+                   {"batch_status": "CANCELLED", "file_id": None})
             audit103(db, actor, "g103.remittance_batches.cancel",
                      "remittance_batches", row_id,
                      note=f"明細は DRAFT へ戻りました: {values['reason']}")
@@ -7880,11 +9200,22 @@ def register_g103_routes(app, connect, require_actor, audit,
 
     def apply_result_line(db, actor, attempt, result, actual_amount,
                           value_date, bank_reference, debit_confirmed,
-                          evidence_id):
+                          evidence_id, extra_debit=False):
         obligation = get(db, "remittance_obligations",
                          int(attempt["obligation_id"]), lock=True)
         if obligation.get("frozen_at"):
             blocked([f"義務 {obligation['id']} は凍結されています"])
+        if obligation["status"] == "CANCELLED":
+            blocked([f"義務 {obligation['id']} は取消済みのため結果を"
+                     "登記できません"])
+        # M-05: a real bank debit is identified by its bank fact
+        # identity (bank reference when the bank supplies one; the
+        # attempt-level fallback otherwise) -- NEVER by attempt id
+        # alone when a distinguishing reference exists. Several
+        # evidence lines may point at the same fact; a different
+        # reference is a different real debit of the same attempt.
+        fact_ref = (f"bankref:{bank_reference}" if bank_reference
+                    else f"attempt:{attempt['id']}")
         seq = db.execute(
             """SELECT COALESCE(MAX(line_seq),0) AS m FROM bank_evidence_lines
                WHERE tenant_id=? AND evidence_id=?""",
@@ -7895,7 +9226,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             result=result, actual_amount=int(actual_amount),
             bank_value_date=value_date,
             accounting_month=_month_of(_today_jst()),
-            bank_fund_fact_ref=f"attempt:{attempt['id']}"))
+            bank_fund_fact_ref=fact_ref))
         amount = int(attempt["attempt_amount"] or 0)
         account_id = obligation["fund_account_id"]
         contract_id = db.execute(
@@ -7906,19 +9237,67 @@ def register_g103_routes(app, connect, require_actor, audit,
             if contract_id else None
         if result in ("SUCCEEDED", "UNKNOWN") and debit_confirmed \
                 and account_id:
+            # One OUT per REAL debit fact (M-05): a line pointing at
+            # an already-booked fact updates evidence only; a line
+            # carrying a NEW fact books its own OUT at its actual
+            # amount, after which the section 8.7 overrun detection
+            # freezes the obligation.
+            fact_group = f"remit-debit:{attempt['id']}:{fact_ref}"
             existing = db.execute(
                 """SELECT id FROM fund_ledger_entries WHERE tenant_id=?
                    AND source_type='remittance_attempt' AND source_id=?
-                   AND direction='OUT'""",
-                (TENANT_ID, attempt["id"])).fetchone()
+                   AND direction='OUT' AND transaction_group_id=?""",
+                (TENANT_ID, attempt["id"], fact_group)).fetchone()
+            if existing is None and bank_reference:
+                # A referenced line may merely ANNOTATE the debit that
+                # an earlier unreferenced line already booked under
+                # the attempt-level fallback identity: same fact, no
+                # second OUT.
+                existing = db.execute(
+                    """SELECT id FROM fund_ledger_entries WHERE tenant_id=?
+                       AND source_type='remittance_attempt' AND source_id=?
+                       AND direction='OUT' AND transaction_group_id=?""",
+                    (TENANT_ID, attempt["id"],
+                     f"remit-debit:{attempt['id']}:attempt:{attempt['id']}")
+                    ).fetchone()
             if existing is None:
+                first_debit = db.execute(
+                    """SELECT id FROM fund_ledger_entries WHERE tenant_id=?
+                       AND source_type='remittance_attempt' AND source_id=?
+                       AND direction='OUT'""",
+                    (TENANT_ID, attempt["id"])).fetchone() is None
                 ledger103(db, actor, account_id=int(account_id),
                           contract_id=contract_id, category="OWNER_RENT",
                           entry_type="REMITTANCE", direction="OUT",
-                          amount=amount, posting=value_date or _today_jst(),
+                          amount=amount if first_debit
+                          else int(actual_amount),
+                          posting=value_date or _today_jst(),
                           source_type="remittance_attempt",
                           source_id=int(attempt["id"]),
-                          group=f"remit-debit:{attempt['id']}",
+                          group=fact_group,
+                          accounting_month=_month_of(_today_jst()))
+        if result == "NOT_EXECUTED" and attempt["result"] == "UNKNOWN" \
+                and account_id:
+            # Section 8.7 qualification: certain not-executed evidence
+            # settles an UNKNOWN attempt to FAILED. A debit booked
+            # while UNKNOWN is reversed by the bank on that same
+            # evidence, so the cash fact is reversed too (booked as a
+            # return of the same attempt) and conservation holds.
+            prior_out = db.execute(
+                """SELECT COALESCE(SUM(amount),0) AS s
+                   FROM fund_ledger_entries WHERE tenant_id=?
+                     AND source_type='remittance_attempt' AND source_id=?
+                     AND direction='OUT'""",
+                (TENANT_ID, attempt["id"])).fetchone()["s"]
+            if int(prior_out) > 0:
+                ledger103(db, actor, account_id=int(account_id),
+                          contract_id=contract_id, category="OWNER_RENT",
+                          entry_type="REMITTANCE_RETURN", direction="IN",
+                          amount=int(prior_out),
+                          posting=value_date or _today_jst(),
+                          source_type="remittance_return",
+                          source_id=int(attempt["id"]),
+                          group=f"remit-reversal:{line_id}",
                           accounting_month=_month_of(_today_jst()))
         if result == "RETURNED" and account_id:
             arrived = int(actual_amount)
@@ -7940,7 +9319,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                     attempt_id=int(attempt["id"]), amount=shortfall,
                     kind="RETURN_SHORTFALL", status="OPEN",
                     evidence_ref=f"evidence_line:{line_id}"))
-        if result == "SUCCEEDED" and int(actual_amount) < amount:
+        if result == "SUCCEEDED" and not extra_debit \
+                and int(actual_amount) < amount:
             insert(db, actor, "remittance_differences", dict(
                 obligation_id=int(obligation["id"]),
                 attempt_id=int(attempt["id"]),
@@ -7974,15 +9354,31 @@ def register_g103_routes(app, connect, require_actor, audit,
                 code = record["customer_code1"]
                 if not code.startswith("A") or not code[1:].isdigit():
                     blocked([f"顧客コード1 {code} から試行を特定できません"])
+                mapped = RESULT_MARK_MAP.get(record["result_mark"],
+                                             "UNKNOWN")
                 raw_lines.append({
                     "attempt_id": int(code[1:]),
-                    "result": RESULT_MARK_MAP.get(record["result_mark"],
-                                                  "UNKNOWN"),
-                    "actual_amount": record["amount"],
+                    "result": mapped,
+                    "actual_amount": 0 if mapped == "NOT_EXECUTED"
+                    else record["amount"],
                     "debit_confirmed": record["result_mark"] in ("1", "9")})
         if not isinstance(raw_lines, list) or not raw_lines:
             invalid("lines は 1 件以上の配列で指定してください")
         def operation(db):
+            # M-09: period locks FIRST (actual accounting months =
+            # today's accounting month plus each line's bank value
+            # month), before any attempt/entity row is locked.
+            lock_months = {_month_of(_today_jst())}
+            for raw in raw_lines:
+                if raw.get("bank_value_date"):
+                    lock_months.add(_month_of(_check_date(
+                        raw["bank_value_date"], "bank_value_date")))
+            lock_periods(db, sorted(lock_months),
+                         scope="remittance_result")
+            if values.get("file_id") is not None:
+                if not _is_int(values["file_id"]):
+                    invalid("file_id が正しくありません")
+                get(db, "stored_files", int(values["file_id"]))
             evidence_id = insert(db, actor, "bank_evidences", dict(
                 evidence_type=values["evidence_type"],
                 file_id=values.get("file_id"),
@@ -7992,30 +9388,117 @@ def register_g103_routes(app, connect, require_actor, audit,
                 amount=None, evidence_date=None, notes=None))
             applied = []
             for raw in raw_lines:
+                if not isinstance(raw, dict) or \
+                        not _is_int(raw.get("attempt_id")):
+                    invalid("lines の attempt_id は整数で指定してください")
                 attempt = get(db, "remittance_attempts",
                               int(raw["attempt_id"]), lock=True)
-                if attempt["result"] is not None and not (
-                        attempt["result"] == "UNKNOWN"
-                        and raw["result"] != "UNKNOWN") and not (
-                        attempt["result"] == "SUCCEEDED"
-                        and raw["result"] == "RETURNED"):
-                    blocked([f"試行 {attempt['id']} には既に結果が登記されて"
-                             "います（証拠行の自動上書きはしません・§8.5。"
-                             "UNKNOWN の定性のみ最終証拠で可能です）"])
-                result = raw["result"]
+                result = raw.get("result")
                 if result not in ("SUCCEEDED", "NOT_EXECUTED", "RETURNED",
                                   "UNKNOWN"):
                     invalid(f"result {result} が正しくありません")
+                # M-05: strict types -- a coerced flag or a string
+                # amount is not bank evidence.
+                if raw.get("actual_amount") is not None and \
+                        not _is_int(raw["actual_amount"]):
+                    invalid("actual_amount は整数で指定してください")
+                if raw.get("debit_confirmed") is not None and \
+                        type(raw["debit_confirmed"]) is not bool:
+                    invalid("debit_confirmed は真偽値で指定してください")
+                actual_amount = raw.get("actual_amount")
+                if actual_amount is None:
+                    actual_amount = int(attempt["attempt_amount"] or 0)
+                debit_confirmed = raw.get("debit_confirmed")
+                if debit_confirmed is None:
+                    debit_confirmed = result == "SUCCEEDED"
+                attempt_amount = int(attempt["attempt_amount"] or 0)
+                if actual_amount < 0:
+                    invalid("actual_amount は 0 以上で指定してください")
+                if result == "SUCCEEDED":
+                    if not debit_confirmed:
+                        blocked(["SUCCEEDED には出帳が確認された最終成功"
+                                 "証拠が必要です（出帳未確認では履行を"
+                                 "登記できません・§8.5）"])
+                    if actual_amount <= 0 or \
+                            actual_amount > attempt_amount:
+                        invalid("SUCCEEDED の actual_amount は試行額の"
+                                "範囲内（1 以上）で指定してください")
+                elif result == "NOT_EXECUTED":
+                    if debit_confirmed or actual_amount != 0:
+                        blocked(["NOT_EXECUTED は出帳なし"
+                                 "（actual_amount=0）の証拠でのみ"
+                                 "登記できます"])
+                elif result == "UNKNOWN":
+                    if not debit_confirmed:
+                        blocked(["UNKNOWN は出帳確認済みの結果不明として"
+                                 "のみ登記できます（§8.7）"])
+                    if actual_amount <= 0 or \
+                            actual_amount > attempt_amount:
+                        invalid("UNKNOWN の actual_amount は試行額の"
+                                "範囲内で指定してください")
+                elif result == "RETURNED":
+                    if actual_amount <= 0 or \
+                            actual_amount > attempt_amount:
+                        invalid("RETURNED の actual_amount は試行額の"
+                                "範囲内で指定してください")
+                if values["evidence_type"] == "MANUAL_CONFIRMATION" \
+                        and not raw.get("bank_reference") \
+                        and not values.get("file_id"):
+                    blocked(["手動確認の証拠には銀行参照"
+                             "（bank_reference）または証拠ファイルが"
+                             "必要です"])
+                # Transition matrix (section 8.5): evidence never
+                # silently overwrites an established result.
+                extra_debit = False
+                current = attempt["result"]
+                if current is not None:
+                    if current == "UNKNOWN" and result != "UNKNOWN":
+                        # R1c / M-05: qualifying an UNKNOWN attempt is
+                        # a real executive act on final evidence --
+                        # never a finance-side or automatic step.
+                        if role_of(actor) != "executive":
+                            blocked(["UNKNOWN の定性は executive が最終"
+                                     "証拠に基づいて行います（finance の"
+                                     "登記や自動定性はしません・§8.7）"])
+                        if not raw.get("bank_reference") \
+                                and not values.get("file_id") \
+                                and not values.get("content_base64"):
+                            blocked(["UNKNOWN の定性には銀行参照等の"
+                                     "最終証拠が必要です"])
+                    elif current == "SUCCEEDED" and result == "RETURNED":
+                        pass
+                    elif current == "SUCCEEDED" \
+                            and result in ("SUCCEEDED", "UNKNOWN") \
+                            and debit_confirmed \
+                            and raw.get("bank_reference"):
+                        # A further line for a settled attempt is
+                        # admissible only as evidence of a NEW real
+                        # debit fact (distinct bank reference); the
+                        # same fact re-reported is refused.
+                        fact_ref = f"bankref:{raw['bank_reference']}"
+                        prior = db.execute(
+                            """SELECT id FROM bank_evidence_lines
+                               WHERE tenant_id=? AND attempt_id=?
+                                 AND bank_fund_fact_ref=?""",
+                            (TENANT_ID, attempt["id"],
+                             fact_ref)).fetchone()
+                        if prior is not None:
+                            blocked([f"試行 {attempt['id']} の同一資金事実は"
+                                     "既に登記されています（証拠の自動"
+                                     "上書きはしません・§8.5）"])
+                        extra_debit = True
+                    else:
+                        blocked([f"試行 {attempt['id']} には既に結果が登記されて"
+                                 "います（証拠行の自動上書きはしません・§8.5。"
+                                 "UNKNOWN の定性のみ最終証拠で可能です）"])
                 value_date = _check_date(raw["bank_value_date"],
                                          "bank_value_date") \
                     if raw.get("bank_value_date") else _today_jst()
                 applied.append(apply_result_line(
-                    db, actor, attempt, result,
-                    int(raw.get("actual_amount",
-                                attempt["attempt_amount"] or 0)),
+                    db, actor, attempt, result, actual_amount,
                     value_date, raw.get("bank_reference"),
-                    bool(raw.get("debit_confirmed", result == "SUCCEEDED")),
-                    evidence_id))
+                    debit_confirmed, evidence_id,
+                    extra_debit=extra_debit))
             # batch status derives from its lines (never a blanket state)
             batch_ids = {int(get(db, "remittance_attempts",
                                  a["attempt_id"])["batch_id"])
@@ -8031,6 +9514,16 @@ def register_g103_routes(app, connect, require_actor, audit,
                     state = batch["batch_status"]
                 update(db, actor, "remittance_batches", batch,
                        {"batch_status": state})
+            # M-06: every touched obligation must reconcile exactly
+            # (N_out == F + H + D + P_d) before this import commits;
+            # a break rolls the whole import back as an anomaly.
+            touched = {int(get(db, "remittance_attempts",
+                               a["attempt_id"])["obligation_id"])
+                       for a in applied}
+            for oid_ in touched:
+                assert_conservation103(
+                    db, get(db, "remittance_obligations", oid_, lock=True),
+                    allow_duplicate_anomaly=True)
             audit103(db, actor, "g103.remittance_results.import",
                      "bank_evidences", evidence_id,
                      note=f"lines:{len(applied)}")
@@ -8060,21 +9553,88 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/remittance-differences/{row_id}/resolve")
     def resolve_difference(row_id: int, payload: dict,
                            actor=Depends(executive)):
-        values = body_of(payload, ("bearer", "note"),
-                         required=("bearer", "note"))
+        values = body_of(payload, ("bearer", "note", "disposition_kind",
+                                   "evidence_file_id",
+                                   "supplementary_settlement_id"),
+                         required=("bearer", "note", "disposition_kind"))
         if values["bearer"] not in ("COMPANY", "OWNER", "BANK_FEE"):
             invalid("bearer は COMPANY / OWNER / BANK_FEE のいずれかです")
+        if values["disposition_kind"] not in (
+                "COMPANY_ABSORPTION", "BANK_FEE_WAIVER", "OWNER_WAIVER",
+                "SUPPLEMENTARY_SETTLEMENT"):
+            invalid("disposition_kind が正しくありません")
         def operation(db):
+            # M-09: period lock on the difference's actual accounting
+            # month (its settlement's accounting month) BEFORE the
+            # difference / obligation entity locks.
+            peek = get(db, "remittance_differences", row_id)
+            peek_ob = get(db, "remittance_obligations",
+                          int(peek["obligation_id"]))
+            peek_st = db.execute(
+                """SELECT accounting_month, settlement_month
+                   FROM owner_settlements WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, peek_ob["settlement_id"])).fetchone()
+            lock_periods(
+                db, [(peek_st["accounting_month"]
+                       or peek_st["settlement_month"]) if peek_st
+                     else _month_of(_today_jst())],
+                scope="remittance_difference")
             row = get(db, "remittance_differences", row_id, lock=True)
             if row["status"] != "OPEN":
                 conflict("既に処置済みの差額です")
+            obligation = get(db, "remittance_obligations",
+                             int(row["obligation_id"]), lock=True)
+            # M-06 (R1c): filling in a bearer alone is NOT a lawful
+            # disposition. The resolve must form an actual disposition
+            # fact that discharges the difference: an evidence-backed
+            # absorption / waiver, or a FINALIZED supplementary
+            # settlement of the same contract that carries it.
+            evidence_file_id = values.get("evidence_file_id")
+            supplementary_id = values.get("supplementary_settlement_id")
+            if values["disposition_kind"] == "SUPPLEMENTARY_SETTLEMENT":
+                if not _is_int(supplementary_id):
+                    invalid("SUPPLEMENTARY_SETTLEMENT には"
+                            "supplementary_settlement_id が必要です")
+                supp = get(db, "owner_settlements",
+                           int(supplementary_id), lock=True)
+                origin = db.execute(
+                    """SELECT management_contract_id FROM owner_settlements
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, obligation["settlement_id"])).fetchone()
+                if supp["status"] != "FINALIZED" or origin is None or \
+                        int(supp["management_contract_id"]) != \
+                        int(origin["management_contract_id"]) or \
+                        int(supp["id"]) == int(obligation["settlement_id"]):
+                    blocked(["補充精算は同一契約の FINALIZED 精算で、"
+                             "当該義務の精算そのものではないことが"
+                             "必要です"])
+            else:
+                if not _is_int(evidence_file_id):
+                    invalid("処置には証拠ファイル（evidence_file_id）が"
+                            "必要です")
+                get(db, "stored_files", int(evidence_file_id))
+            disposition_id = insert(
+                db, actor, "remittance_difference_dispositions", dict(
+                    difference_id=row_id,
+                    obligation_id=int(row["obligation_id"]),
+                    disposition_kind=values["disposition_kind"],
+                    bearer=values["bearer"], amount=int(row["amount"]),
+                    evidence_file_id=evidence_file_id
+                    if values["disposition_kind"] !=
+                    "SUPPLEMENTARY_SETTLEMENT" else None,
+                    supplementary_settlement_id=supplementary_id
+                    if values["disposition_kind"] ==
+                    "SUPPLEMENTARY_SETTLEMENT" else None,
+                    note=values["note"]))
             update(db, actor, "remittance_differences", row,
                    {"status": "RESOLVED", "bearer": values["bearer"],
                     "resolution_note": values["note"],
                     "resolved_by": actor.user_id,
-                    "resolved_at": datetime.utcnow()})
-            obligation = get(db, "remittance_obligations",
-                             int(row["obligation_id"]), lock=True)
+                    "resolved_at": datetime.utcnow(),
+                    "evidence_ref": f"disposition:{disposition_id}"})
+            # A resolve moves D to P_d by the SAME amount, so it
+            # cannot break a conservation identity that held; the
+            # gate itself lives on the result-import path.
             dims = refresh_obligation_status(db, actor, obligation)
             audit103(db, actor, "g103.remittance_differences.resolve",
                      "remittance_differences", row_id,
@@ -8093,12 +9653,30 @@ def register_g103_routes(app, connect, require_actor, audit,
                          required=("amount", "transfer_date"))
         transfer_date = _check_date(values["transfer_date"], "transfer_date")
         def operation(db):
+            # M-09: period lock (transfer month) before entity locks.
+            lock_periods(db, [_month_of(transfer_date)],
+                         scope="remittance_resend")
             obligation = get(db, "remittance_obligations", row_id, lock=True)
             if obligation.get("frozen_at"):
                 blocked(["凍結中の義務は再送できません"])
             if obligation["status"] == "UNKNOWN":
                 blocked(["結果不明（UNKNOWN）の義務は再送できません"
                          "（最終証拠による定性が必要です）"])
+            if obligation["status"] not in ("OPEN", "FAILED"):
+                blocked([f"状態 {obligation['status']} の義務は再送できません"])
+            # M-03 (section 8.3/8.7): resend shares the SAME
+            # unresolved-attempt guard as the ordinary batch path --
+            # while any attempt of this obligation has no result, no
+            # new attempt may be created through any entrance. The
+            # check runs under the obligation row lock taken above,
+            # so concurrent resends cannot both pass (M-04).
+            open_attempt = db.execute(
+                """SELECT id FROM remittance_attempts WHERE tenant_id=?
+                   AND obligation_id=? AND result IS NULL""",
+                (TENANT_ID, row_id)).fetchone()
+            if open_attempt is not None:
+                blocked(["未結果の試行が存在する間は再送できません"
+                         "（未結果試行ガード・§8.3）"])
             dims = obligation_dimensions(db, obligation)
             if not _is_int(values["amount"]) or values["amount"] <= 0:
                 invalid("amount は正の整数で指定してください")
@@ -8195,53 +9773,250 @@ def register_g103_routes(app, connect, require_actor, audit,
                 dependencies=[Depends(account_read)])
     def annual_summary(management_contract_id: int, year: int):
         with connect() as db:
-            contract = get(db, "management_contracts",
-                           management_contract_id)
-            rows = db.execute(
-                """SELECT * FROM owner_settlements WHERE tenant_id=?
-                   AND management_contract_id=? AND settlement_month>=?
-                   AND settlement_month<? ORDER BY settlement_month""",
-                (TENANT_ID, management_contract_id,
-                 date(year, 1, 1), date(year + 1, 1, 1))).fetchall()
-            months = []
-            drafts = []
-            for row in rows:
-                if row["status"] != "FINALIZED":
-                    drafts.append({"settlement_id": int(row["id"]),
-                                   "period_month": str(row["settlement_month"]),
-                                   "status": row["status"],
-                                   "label": "未確定"})
-                    continue
-                facts = settlement_report_facts(db, row)
-                dims = facts["remittance"]["dimensions"] \
-                    if facts["remittance"] else None
-                months.append({
-                    "period_month": facts["period_month"],
-                    "collected_amount": facts["collected_amount"],
-                    "management_fee_amount": facts["management_fee_amount"],
-                    "expense_amount": facts["expense_amount"],
-                    "adjustment_amount": facts["adjustment_amount"],
-                    "payable_amount": facts["payable_amount"],
-                    "bank_debit_amount": dims["cash_out_total"] if dims else 0,
-                    "confirmed_amount": dims["fulfilled"] if dims else 0,
-                    "returned_amount": dims["cash_returned_total"] if dims else 0,
-                    "unremitted_remaining": (
-                        facts["payable_amount"] - dims["fulfilled"]
-                        - dims["difference_resolved"]) if dims
-                    else facts["payable_amount"]})
-            totals = {}
+            return annual_summary_data(db, management_contract_id, year)
+
+    def annual_summary_data(db, management_contract_id, year):
+        """M-28 (RW-5): the annual report keeps TWO independent
+        attribution axes and never mixes them. (1) Settlement-
+        determined amounts (collected / fee / expense / adjustment /
+        payable / unremitted remaining) are counted in the year the
+        SETTLEMENT belongs to; OPENING settlements are excluded from
+        income/expense entirely, and a SUPPLEMENTARY settlement is
+        counted exactly once, in its own settlement year. (2) Cash
+        amounts (bank debit / confirmed / returned / unknown) are
+        counted in the year of the ACTUAL bank_value_date of the
+        evidence line, queried independently of any settlement year:
+        last year's settlement paid this year is this year's cash and
+        last year's payable. The five amount dimensions stay separate
+        and the statistics as-of instant is explicit."""
+        contract = get(db, "management_contracts", management_contract_id)
+        rows = db.execute(
+            """SELECT * FROM owner_settlements WHERE tenant_id=?
+               AND management_contract_id=? AND settlement_month>=?
+               AND settlement_month<? ORDER BY settlement_month, id""",
+            (TENANT_ID, management_contract_id,
+             date(year, 1, 1), date(year + 1, 1, 1))).fetchall()
+        months = {}
+        drafts = []
+        opening_excluded = []
+
+        def month_entry(month_text):
+            return months.setdefault(month_text, {
+                "period_month": month_text, "collected_amount": 0,
+                "management_fee_amount": 0, "expense_amount": 0,
+                "adjustment_amount": 0, "payable_amount": 0,
+                "bank_debit_amount": 0, "confirmed_amount": 0,
+                "returned_amount": 0, "unknown_amount": 0,
+                "unremitted_remaining": 0})
+
+        for row in rows:
+            if row["status"] != "FINALIZED":
+                drafts.append({"settlement_id": int(row["id"]),
+                               "period_month": str(row["settlement_month"]),
+                               "status": row["status"],
+                               "label": "未確定"})
+                continue
+            if row["settlement_kind"] == "OPENING":
+                opening_excluded.append(int(row["id"]))
+                continue
+            facts = settlement_report_facts(db, row)
+            dims = facts["remittance"]["dimensions"] \
+                if facts["remittance"] else None
+            entry = month_entry(facts["period_month"])
             for key in ("collected_amount", "management_fee_amount",
                         "expense_amount", "adjustment_amount",
-                        "payable_amount", "bank_debit_amount",
-                        "confirmed_amount", "returned_amount",
-                        "unremitted_remaining"):
-                totals[key] = sum(int(m[key] or 0) for m in months)
-            return {"report_type": "ANNUAL_SUMMARY",
-                    "management_contract_id": management_contract_id,
-                    "year": year, "months": months, "totals": totals,
-                    "unconfirmed": drafts,
-                    "note": "未送金の payable を受領済として表示しません；"
-                            "統計基準日は生成時点"}
+                        "payable_amount"):
+                entry[key] += int(facts[key] or 0)
+            entry["unremitted_remaining"] += (
+                facts["payable_amount"] - dims["fulfilled"]
+                - dims["difference_resolved"]) if dims \
+                else facts["payable_amount"]
+        cash = {"bank_debit_amount": 0, "confirmed_amount": 0,
+                "returned_amount": 0, "unknown_amount": 0}
+        for line in db.execute(
+                """SELECT l.* FROM bank_evidence_lines l
+                   JOIN remittance_attempts a
+                     ON a.tenant_id=l.tenant_id AND a.id=l.attempt_id
+                   JOIN remittance_obligations o
+                     ON o.tenant_id=a.tenant_id AND o.id=a.obligation_id
+                   JOIN owner_settlements st
+                     ON st.tenant_id=o.tenant_id AND st.id=o.settlement_id
+                   WHERE l.tenant_id=? AND st.management_contract_id=?
+                     AND l.bank_value_date>=? AND l.bank_value_date<?
+                   ORDER BY l.bank_value_date, l.id""",
+                (TENANT_ID, management_contract_id,
+                 date(year, 1, 1), date(year + 1, 1, 1))).fetchall():
+            amount = int(line["actual_amount"])
+            entry = month_entry(str(line["bank_value_date"])[:7] + "-01")
+            if line["result"] == "SUCCEEDED":
+                cash["bank_debit_amount"] += amount
+                cash["confirmed_amount"] += amount
+                entry["bank_debit_amount"] += amount
+                entry["confirmed_amount"] += amount
+            elif line["result"] == "UNKNOWN":
+                # Cash that left but is unconfirmed: visible as its
+                # own dimension, never inside confirmed (section 9.3).
+                cash["bank_debit_amount"] += amount
+                cash["unknown_amount"] += amount
+                entry["bank_debit_amount"] += amount
+                entry["unknown_amount"] += amount
+            elif line["result"] == "RETURNED":
+                cash["returned_amount"] += amount
+                entry["returned_amount"] += amount
+        month_list = [months[k] for k in sorted(months)]
+        totals = {}
+        for key in ("collected_amount", "management_fee_amount",
+                    "expense_amount", "adjustment_amount",
+                    "payable_amount", "unremitted_remaining"):
+            totals[key] = sum(int(m[key] or 0) for m in month_list)
+        totals.update({
+            "bank_debit_amount": cash["bank_debit_amount"],
+            "confirmed_amount": cash["confirmed_amount"],
+            "returned_amount": cash["returned_amount"],
+            "unknown_amount": cash["unknown_amount"]})
+        return {"report_type": "ANNUAL_SUMMARY",
+                "management_contract_id": management_contract_id,
+                "year": year, "months": month_list, "totals": totals,
+                "cash_year": cash,
+                "opening_excluded_settlement_ids": opening_excluded,
+                "unconfirmed": drafts,
+                "statistics_as_of": datetime.utcnow().isoformat() + "Z",
+                "note": "確定額は精算帰属年、現金は bank_value_date の年で"
+                        "独立集計します（M-28）。未送金の payable を受領済"
+                        "として表示しません；統計基準日は statistics_as_of"}
+
+    # ------------------------------------------------------------------
+    # Section 9 / M-29 (RW-5): minimal PDF report generation. The PDF
+    # is stored in stored_files and linked to its entity with
+    # link_role=REPORT; regeneration always creates a NEW file (the
+    # delivered version is never silently replaced) and the link list
+    # is the version history. This is deliberately NOT the G1-04
+    # six-entity document platform.
+    # ------------------------------------------------------------------
+    def store_report_pdf(db, actor, *, report_type, entity_type,
+                         entity_id, title, headers, rows, meta):
+        from backend.pdf_export import build_pdf_isolated
+        created = datetime.utcnow().isoformat() + "Z"
+        pdf = build_pdf_isolated(
+            headers, rows, "management_report", created,
+            f"user:{actor.user_id}", 30, context={"title": title})
+        digest = hashlib.sha256(pdf).hexdigest()
+        stamp = datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+        storage_key = (f"reports/{report_type.lower()}/"
+                       f"{entity_id}-{stamp}-"
+                       f"{_uuid_b4.uuid4().hex[:8]}.pdf")
+        path = _os.path.join(_storage_dir(), storage_key)
+        _os.makedirs(_os.path.dirname(path), exist_ok=True)
+        tmp_path = path + f".tmp-{_uuid_b4.uuid4().hex[:8]}"
+        try:
+            with open(tmp_path, "wb") as handle:
+                handle.write(pdf)
+            file_id = insert(db, actor, "stored_files", dict(
+                storage_key=storage_key,
+                original_name=f"{report_type}-{entity_id}-{stamp}.pdf",
+                mime_type="application/pdf", size_bytes=len(pdf),
+                sha256=digest, uploaded_by=actor.user_id, status="ACTIVE"))
+            insert(db, actor, "file_links", dict(
+                file_id=file_id, entity_type=entity_type,
+                entity_id=entity_id, link_role="REPORT",
+                visibility_class="INTERNAL", linked_by=actor.user_id))
+            _os.replace(tmp_path, path)
+        except Exception:
+            for stale in (tmp_path, path):
+                if _os.path.exists(stale):
+                    _os.remove(stale)
+            raise
+        audit103(db, actor, "g103.reports.generate", "stored_files",
+                 file_id,
+                 note=f"{report_type} entity:{entity_type}:{entity_id} "
+                      f"meta:{json.dumps(meta, ensure_ascii=False, default=str)[:500]}")
+        return {"file_id": file_id, "storage_key": storage_key,
+                "sha256": digest, "size_bytes": len(pdf),
+                "report_type": report_type, "generated_at": created,
+                "metadata": meta}
+
+    @router.post("/reports/remittance-statement/generate", status_code=201)
+    def generate_remittance_statement(payload: dict,
+                                      actor=Depends(finance)):
+        values = body_of(payload, ("settlement_id",),
+                         required=("settlement_id",))
+        def operation(db):
+            settlement = get(db, "owner_settlements",
+                             int(values["settlement_id"]))
+            if settlement["status"] != "FINALIZED":
+                blocked(["送金明細書は FINALIZED 精算からのみ生成します"])
+            facts = settlement_report_facts(db, settlement)
+            meta = {"report_kind": "確定",
+                    "source_settlement_ids": facts["source_settlement_ids"],
+                    "cutoff": facts["cutoff"],
+                    "generated_at": datetime.utcnow().isoformat() + "Z"}
+            rows = [
+                ["収納", facts["collected_amount"]],
+                ["管理費", facts["management_fee_amount"]],
+                ["費用", facts["expense_amount"]],
+                ["調整", facts["adjustment_amount"]],
+                ["送金確定額", facts["payable_amount"]],
+                ["対象月", facts["period_month"]],
+                ["出典精算ID", facts["settlement_id"]],
+                ["取数カットオフ", facts["cutoff"]]]
+            return store_report_pdf(
+                db, actor, report_type="REMITTANCE_STATEMENT",
+                entity_type="SETTLEMENT", entity_id=int(settlement["id"]),
+                title="送金明細書", headers=["項目", "金額・内容"],
+                rows=rows, meta=meta)
+        return write(operation)
+
+    @router.post("/reports/annual-summary/generate", status_code=201)
+    def generate_annual_summary(payload: dict, actor=Depends(finance)):
+        values = body_of(payload, ("management_contract_id", "year"),
+                         required=("management_contract_id", "year"))
+        def operation(db):
+            data = annual_summary_data(db, int(values["management_contract_id"]),
+                                       int(values["year"]))
+            meta = {"report_kind": "確定",
+                    "source_settlement_ids": [
+                        m["period_month"] for m in data["months"]],
+                    "statistics_as_of": data["statistics_as_of"],
+                    "generated_at": datetime.utcnow().isoformat() + "Z",
+                    "cash_basis": "bank_value_date",
+                    "settlement_basis": "settlement_month"}
+            rows = [[m["period_month"], m["collected_amount"],
+                     m["management_fee_amount"], m["expense_amount"],
+                     m["payable_amount"], m["bank_debit_amount"],
+                     m["confirmed_amount"], m["returned_amount"],
+                     m["unremitted_remaining"]] for m in data["months"]]
+            t = data["totals"]
+            rows.append(["年合計", t["collected_amount"],
+                         t["management_fee_amount"], t["expense_amount"],
+                         t["payable_amount"], t["bank_debit_amount"],
+                         t["confirmed_amount"], t["returned_amount"],
+                         t["unremitted_remaining"]])
+            return store_report_pdf(
+                db, actor, report_type="ANNUAL_SUMMARY",
+                entity_type="MANAGEMENT_CONTRACT",
+                entity_id=int(values["management_contract_id"]),
+                title="年間収支一覧",
+                headers=["月", "収納", "管理費", "費用", "精算確定額",
+                         "銀行出帳額", "確認成功額", "実返金額",
+                         "未送金残額"],
+                rows=rows, meta=meta)
+        return write(operation)
+
+    @router.get("/reports/files", dependencies=[Depends(account_read)])
+    def list_report_files(entity_type: str, entity_id: int):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT f.id AS file_id, f.storage_key, f.original_name,
+                          f.sha256, f.size_bytes, f.created_at,
+                          l.link_role FROM file_links l
+                   JOIN stored_files f ON f.tenant_id=l.tenant_id
+                     AND f.id=l.file_id
+                   WHERE l.tenant_id=? AND l.entity_type=?
+                     AND l.entity_id=? AND l.link_role='REPORT'
+                   ORDER BY f.id""",
+                (TENANT_ID, entity_type, entity_id)).fetchall()
+            return {"items": rows,
+                    "generated_at": datetime.utcnow().isoformat() + "Z"}
 
     # ---- section 10: month-close execution ------------------------------
     def _month_param(value):
@@ -8288,20 +10063,51 @@ def register_g103_routes(app, connect, require_actor, audit,
                     "根拠が崩れたため自動失効しました（再登記が必要です）")
         return blockers
 
-    def invalidate_skipped103(db, actor, contract_id, month):
-        """Section 10.2: a fact landing on a SKIPPED contract-month
-        invalidates the SKIPPED in the SAME transaction."""
-        rows = db.execute(
-            """SELECT * FROM contract_month_dispositions WHERE tenant_id=?
-               AND management_contract_id=? AND period_month=?
-               AND result='SKIPPED' AND status='CONFIRMED' FOR UPDATE""",
-            (TENANT_ID, contract_id, month)).fetchall()
+    def invalidate_skipped103(db, actor, contract_id, month, *,
+                              scope="month"):
+        """Section 10.2 / M-08 (RW-5): a fact landing invalidates the
+        SKIPPED dispositions whose EVIDENCE it changes, in the SAME
+        transaction. The G1-02 signed-off mechanism is restored in
+        full: (1) the COMMON contract row lock (the same lock
+        confirm_disposition and the rental-side fact triggers take)
+        is acquired first, so fact writes and SKIPPED confirmations
+        serialize on one guard in either order; (2) the CONFIRMED set
+        is re-read FOR UPDATE inside that lock; (3) the invalidation
+        range covers the fact's ACTUAL evidence range -- month-bound
+        facts (charges / allocations / fee accruals / meter charges
+        of one service month) invalidate that month only, while facts
+        whose disposition evidence is contract-wide (payments and
+        their attributions / conversions, expense quantities, which
+        disposition_evidence computes across ALL months) invalidate
+        EVERY CONFIRMED SKIPPED month of the contract. Invalidating
+        only the single month of a contract-wide fact would leave
+        other months consumable on stale evidence (the G1-02 round-7
+        counter-example)."""
+        db.execute(
+            """SELECT id FROM management_contracts WHERE tenant_id=?
+               AND id=? FOR UPDATE""", (TENANT_ID, contract_id)).fetchone()
+        if scope == "contract":
+            rows = db.execute(
+                """SELECT * FROM contract_month_dispositions
+                   WHERE tenant_id=? AND management_contract_id=?
+                     AND result='SKIPPED' AND status='CONFIRMED'
+                   ORDER BY period_month, revision FOR UPDATE""",
+                (TENANT_ID, contract_id)).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT * FROM contract_month_dispositions
+                   WHERE tenant_id=? AND management_contract_id=?
+                     AND period_month=? AND result='SKIPPED'
+                     AND status='CONFIRMED' FOR UPDATE""",
+                (TENANT_ID, contract_id, month)).fetchall()
         for row in rows:
             update(db, actor, "contract_month_dispositions", row,
                    {"status": "INVALIDATED"})
             audit103(db, actor, "g103.dispositions.skipped_invalidated",
                      "contract_month_dispositions", row["id"],
-                     note="影響事実と同一事務で自動失効（§10.2）")
+                     note=f"影響事実と同一事務で自動失効（§10.2・"
+                          f"範囲:{scope}）")
+        return [int(r["id"]) for r in rows]
 
     @router.get("/month-closes/{month}", dependencies=[Depends(account_read)])
     def get_month_close103(month: str):
@@ -8316,6 +10122,139 @@ def register_g103_routes(app, connect, require_actor, audit,
                     "origin_scope_ref": row["origin_scope_ref"],
                     "prepared_by": row["prepared_by"],
                     "closed_by": row["closed_by"]}
+
+    def month_contract_ids103(db, month_date):
+        """Contracts with financial facts in the month (settlements or
+        charges) -- the scope of the close premise checks."""
+        ids = {int(r["management_contract_id"]) for r in db.execute(
+            """SELECT DISTINCT management_contract_id
+               FROM owner_settlements WHERE tenant_id=?
+                 AND settlement_month=?""",
+            (TENANT_ID, month_date)).fetchall()}
+        ids |= {int(r["management_contract_id"]) for r in db.execute(
+            """SELECT DISTINCT management_contract_id
+               FROM rent_charges WHERE tenant_id=?
+                 AND service_month=?""",
+            (TENANT_ID, month_date)).fetchall()}
+        return sorted(ids)
+
+    def month_snapshot103(db, month_date, origin, origin_scope):
+        """M-30 (RW-5): the prepare snapshot is a COMPLETE financial
+        fact snapshot of the month -- settlements, charges, obligations
+        with dimensions, ledger balances, open fee credits, open
+        advance-refund obligations, dispositions, reconciliations and
+        UNVERIFIABLE obligations -- not just scope/period/origin."""
+        settlements = db.execute(
+            """SELECT id, management_contract_id, settlement_kind,
+                      status, payable_amount FROM owner_settlements
+               WHERE tenant_id=? AND settlement_month=? ORDER BY id""",
+            (TENANT_ID, month_date)).fetchall()
+        charges = db.execute(
+            """SELECT management_contract_id, COUNT(*) AS n,
+                      COALESCE(SUM(amount),0) AS total FROM rent_charges
+               WHERE tenant_id=? AND service_month=?
+                 AND status<>'CANCELLED'
+               GROUP BY management_contract_id ORDER BY 1""",
+            (TENANT_ID, month_date)).fetchall()
+        obligations = []
+        for row in db.execute(
+                """SELECT o.* FROM remittance_obligations o
+                   JOIN owner_settlements st
+                     ON st.tenant_id=o.tenant_id AND st.id=o.settlement_id
+                   WHERE o.tenant_id=? AND st.settlement_month=?
+                   ORDER BY o.id""", (TENANT_ID, month_date)).fetchall():
+            dims = obligation_dimensions(db, row)
+            obligations.append({
+                "id": int(row["id"]), "settlement_id": int(row["settlement_id"]),
+                "status": row["status"], "amount": int(row["amount"]),
+                "fulfilled": dims["fulfilled"],
+                "held_unknown": dims["held_unknown"],
+                "debit_evidence_status": row["debit_evidence_status"],
+                "frozen": row["frozen_at"] is not None})
+        balances = {}
+        for account in db.execute(
+                "SELECT id FROM fund_accounts WHERE tenant_id=?",
+                (TENANT_ID,)).fetchall():
+            balances[str(account["id"])] = derived_balance(
+                db, int(account["id"]))
+        credits_open = []
+        advance_open = []
+        for cid in month_contract_ids103(db, month_date):
+            for credit in db.execute(
+                    """SELECT c.* FROM management_fee_credits c
+                       JOIN management_fee_accruals a
+                         ON a.tenant_id=c.tenant_id
+                           AND a.id=c.root_accrual_id
+                       WHERE c.tenant_id=? AND a.management_contract_id=?
+                       ORDER BY c.id""", (TENANT_ID, cid)).fetchall():
+                view = credit_view(db, credit)
+                if view["open_amount"] > 0:
+                    credits_open.append({
+                        "credit_id": int(credit["id"]),
+                        "root_accrual_id": int(credit["root_accrual_id"]),
+                        "management_contract_id": cid,
+                        "open_amount": view["open_amount"]})
+            for obligation in db.execute(
+                    """SELECT o.* FROM advance_refund_obligations o
+                       JOIN expense_liabilities li
+                         ON li.tenant_id=o.tenant_id
+                           AND li.id=o.liability_id
+                       JOIN expense_items ei
+                         ON ei.tenant_id=li.tenant_id
+                           AND ei.id=li.expense_item_id
+                       WHERE o.tenant_id=? AND ei.management_contract_id=?
+                       ORDER BY o.id""", (TENANT_ID, cid)).fetchall():
+                open_amount = int(obligation["amount"]) \
+                    - obligation_settled103(db, obligation) \
+                    - obligation_reduction103(db, obligation)
+                if open_amount > 0:
+                    advance_open.append({
+                        "obligation_id": int(obligation["id"]),
+                        "management_contract_id": cid,
+                        "open_amount": open_amount})
+        dispositions = db.execute(
+            """SELECT result, status, COUNT(*) AS n
+               FROM contract_month_dispositions WHERE tenant_id=?
+                 AND period_month=? GROUP BY result, status""",
+            (TENANT_ID, month_date)).fetchall()
+        reconciliations = []
+        for account in db.execute(
+                "SELECT id FROM fund_accounts WHERE tenant_id=?",
+                (TENANT_ID,)).fetchall():
+            current = current_reconciliation(db, int(account["id"]),
+                                             month_date)
+            reconciliations.append({
+                "fund_account_id": int(account["id"]),
+                "status": current["status"] if current else None,
+                "revision": int(current["revision"]) if current else None})
+        return {
+            "scope": "g103", "period": month_date.strftime("%Y-%m"),
+            "origin": origin, "origin_scope_ref": origin_scope,
+            "origin_scope_tokens": sorted(_reopen_scope_tokens(
+                {"origin_scope_ref": origin_scope}))
+            if origin_scope else [],
+            "settlements": [
+                {"id": int(r["id"]),
+                 "management_contract_id": int(r["management_contract_id"]),
+                 "settlement_kind": r["settlement_kind"],
+                 "status": r["status"],
+                 "payable_amount": int(r["payable_amount"])}
+                for r in settlements],
+            "charges_by_contract": [
+                {"management_contract_id": int(r["management_contract_id"]),
+                 "count": int(r["n"]), "total": int(r["total"])}
+                for r in charges],
+            "obligations": obligations,
+            "ledger_balances": balances,
+            "fee_credits_open": credits_open,
+            "advance_refund_obligations_open": advance_open,
+            "dispositions": [
+                {"result": r["result"], "status": r["status"],
+                 "count": int(r["n"])} for r in dispositions],
+            "reconciliations": reconciliations,
+            "unverifiable_obligation_ids": [
+                o["id"] for o in obligations
+                if o["debit_evidence_status"] == "UNVERIFIABLE"]}
 
     @router.post("/month-closes/{month}/prepare", status_code=201)
     def prepare_month103(month: str, actor=Depends(finance)):
@@ -8332,12 +10271,23 @@ def register_g103_routes(app, connect, require_actor, audit,
             origin = current["status"] if current else "OPEN"
             if origin == "PREPARED":
                 conflict("既に PREPARED です")
+            # M-30 (RW-5): prepare is allowed ONLY from OPEN or
+            # REOPENED (frozen section 10.1/10.2). A CLOSED month can
+            # never be a prepare source -- it must go through the
+            # structured reopen procedure first. (The former behaviour
+            # also let the g103 entrance diverge from the frozen
+            # state machine; the close suite's CLOSED-origin
+            # expectations were corrected with this change, M-16.)
+            if origin not in ("OPEN", "REOPENED"):
+                conflict(f"状態 {origin} からは prepare できません"
+                         "（許容される来源は OPEN / REOPENED のみ・"
+                         "§10.1）")
             origin_scope = current["origin_scope_ref"] if current else None
-            if origin == "REOPENED" and current is not None:
-                origin_scope = current.get("reopen_reason") or origin_scope
+            # M-18: origin_scope_ref is the only scope source carried
+            # forward; reopen_reason free text must never become one.
             snapshot = json.dumps(
-                {"scope": "g103", "period": period, "origin": origin},
-                sort_keys=True)
+                month_snapshot103(db, month_date, origin, origin_scope),
+                sort_keys=True, ensure_ascii=False, default=str)
             digest = hashlib.sha256(snapshot.encode()).hexdigest()
             version = (current["snapshot_version"] + 1) if current else 1
             row_id = str(_uuid_b4.uuid4())
@@ -8377,15 +10327,24 @@ def register_g103_routes(app, connect, require_actor, audit,
                     role_of(actor) != "executive":
                 invalid("origin が REOPENED の取消には executive 承認が"
                         "必要です")
-            if origin == "OPEN" and current["snapshot_version"] == 1:
-                db.execute("DELETE FROM month_closes WHERE id=?",
-                           (current["id"],))
-                restored = "OPEN"
-            else:
-                db.execute(
-                    """UPDATE month_closes SET status=? WHERE id=?""",
-                    (origin, current["id"]))
-                restored = origin
+            # M-30 (RW-5): cancelling a prepare NEVER deletes the
+            # month-close record -- not even for a first OPEN-origin
+            # prepare. The snapshot is invalidated in place and the
+            # row (with its prepared_by / prepared_at history) is
+            # kept; the period returns exactly to its origin status.
+            snap = _json_of(current["snapshot_json"], {}) or {}
+            snap["snapshot_invalidated"] = True
+            snap["invalidated_reason"] = values["reason"]
+            db.execute(
+                """UPDATE month_closes SET status=?,
+                   snapshot_json=?, snapshot_sha256=? WHERE id=?""",
+                (origin, json.dumps(snap, ensure_ascii=False,
+                                    default=str),
+                 hashlib.sha256(json.dumps(
+                     snap, sort_keys=True, ensure_ascii=False,
+                     default=str).encode()).hexdigest(),
+                 current["id"]))
+            restored = origin
             audit103(db, actor, "g103.month_closes.cancel_prepare",
                      "month_closes", None, ref=current["id"],
                      note=f"復元先:{restored} 理由:{values['reason']}")
@@ -8472,6 +10431,31 @@ def register_g103_routes(app, connect, require_actor, audit,
             for row in unfulfilled:
                 blockers.append(
                     f"送金義務 {row['id']} が未履行です（警告ではなく阻断）")
+            # M-30 (RW-5): the remaining frozen close premises --
+            # unredeemed management-fee over-collection credits
+            # (recomputed L > 0), unsettled advance-refund obligation
+            # remainders, shared-gate anomalies (frozen obligations)
+            # and undecided UNVERIFIABLE obligations.
+            snap = month_snapshot103(db, month_date,
+                                     current["origin_period_status"],
+                                     current["origin_scope_ref"])
+            for entry in snap["fee_credits_open"]:
+                blockers.append(
+                    f"管理費超收義務 {entry['credit_id']} に未清償残額 "
+                    f"{entry['open_amount']} 円があります（L 復算）")
+            for entry in snap["advance_refund_obligations_open"]:
+                blockers.append(
+                    f"立替返還義務 {entry['obligation_id']} に未清償残額 "
+                    f"{entry['open_amount']} 円があります")
+            for entry in snap["obligations"]:
+                if entry["frozen"]:
+                    blockers.append(
+                        f"送金義務 {entry['id']} が共有ゲート異常により"
+                        "凍結中です")
+                if entry["debit_evidence_status"] == "UNVERIFIABLE":
+                    blockers.append(
+                        f"送金義務 {entry['id']} が UNVERIFIABLE のまま"
+                        "未定性です")
             blockers.extend(skipped_revalidate(db, month_date))
             if blockers:
                 blocked(blockers)
@@ -8669,7 +10653,12 @@ def register_g103_routes(app, connect, require_actor, audit,
             plan = tariff_for(db, int(meter["unit_id"]),
                               meter["meter_type"], month)
             group = f"MR-{_uuid_b4.uuid4().hex[:16]}"
-            billing_key = f"{lease['id']}:{meter['meter_type']}:{month}:{meter['id']}"
+            # M-11 (RW-5 / E-04): billing_unit_key is the billing-unit
+            # SERIES identity, derived deterministically from
+            # lease_id + meter_type + service_month only. meter_id is
+            # the physical reading-fact identity and never enters the
+            # series identity; the key is invariant across revisions.
+            billing_key = f"{lease['id']}:{meter['meter_type']}:{month}"
             row_id = insert(db, actor, "meter_readings", dict(
                 meter_id=int(meter["id"]), lease_id=int(lease["id"]),
                 meter_type=meter["meter_type"], reading_date=reading_date,
@@ -8695,6 +10684,9 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/meter-readings/{row_id}/confirm")
     def confirm_reading(row_id: int, actor=Depends(manager_role)):
         def operation(db):
+            # M-09: period lock on the service month first.
+            peek = get(db, "meter_readings", row_id)
+            lock_periods(db, [peek["service_month"]], scope="metering")
             row = get(db, "meter_readings", row_id, lock=True)
             if row["status"] != "DRAFT":
                 conflict(f"状態 {row['status']} では確定できません")
@@ -8710,6 +10702,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         values = body_of(payload, ("current_value", "previous_value"),
                          required=("current_value",))
         def operation(db):
+            # M-09: period lock on the service month first.
+            peek = get(db, "meter_readings", row_id)
+            lock_periods(db, [peek["service_month"]], scope="metering")
             row = get(db, "meter_readings", row_id, lock=True)
             if row["status"] in ("CONFIRMED", "CHARGED"):
                 conflict("確定済み reading の直接編集はできません"
@@ -8750,7 +10745,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                 Decimal(str(previous))
             lease_id = int(values.get("lease_id", row["lease_id"]))
             billing_key = f"{lease_id}:{row['meter_type']}:" \
-                          f"{row['service_month']}:{row['meter_id']}"
+                          f"{row['service_month']}"
             new_id = insert(db, actor, "meter_readings", dict(
                 meter_id=int(row["meter_id"]), lease_id=lease_id,
                 meter_type=row["meter_type"],
@@ -8830,40 +10825,93 @@ def register_g103_routes(app, connect, require_actor, audit,
             if blockers:
                 blocked(blockers)
             from decimal import Decimal
+            # M-11 (RW-5): the billing series is the COMPLETE current
+            # reading set of the billing unit (lease, meter_type,
+            # month). Its revision identity is a fingerprint of the
+            # whole set (per physical reading: group + revision +
+            # usage + meter). A max(revision) cannot express the set:
+            # revising the meter at revision 1 of a two-meter unit
+            # leaves max unchanged while usage changes. When the
+            # fingerprint changes, the old series charge is cancelled
+            # through the legal correction path (never rewritten) and
+            # a new charge is created under the new series reference.
             by_lease = {}
             for reading in readings:
                 by_lease.setdefault(int(reading["lease_id"]), []).append(
                     reading)
+            # M-12 (RW-5): basic-fee attribution is INDEPENDENT of the
+            # readings grouping. It follows the frozen E-03 order
+            # (month-end lease, else the month's last valid lease)
+            # even when that lease has no readings of its own -- the
+            # billing unit is then created carrying the basic fee
+            # with zero usage, instead of the fee silently vanishing
+            # because the lease never entered by_lease.
+            if int(basic_lease["id"]) not in by_lease:
+                by_lease[int(basic_lease["id"])] = []
             created = []
-            basic_charged = False
+            corrections = []
             for lease_id, rows in sorted(by_lease.items()):
                 usage = sum(Decimal(str(r["usage_amount"])) for r in rows)
                 variable = usage_charge_amount(plan, usage)
-                basic = 0
-                if int(basic_lease["id"]) == lease_id and not basic_charged:
-                    basic = int(plan["basic_fee_amount"])
-                    basic_charged = True
+                basic = int(plan["basic_fee_amount"]) \
+                    if int(basic_lease["id"]) == lease_id else 0
                 amount = round_yen(plan, variable + Decimal(basic))
-                lease = get(db, "leases", lease_id)
                 contract = contract_for_unit_at(db, int(unit["id"]), month)
                 if contract is None:
                     blocked(["対象ユニットの管理契约がありません"])
-                revision = max(int(r["revision"]) for r in rows)
+                reading_set = [
+                    {"reading_group_id": r["reading_group_id"],
+                     "revision": int(r["revision"]),
+                     "meter_id": int(r["meter_id"]),
+                     "usage": str(r["usage_amount"])}
+                    for r in sorted(rows, key=lambda r: (
+                        int(r["meter_id"]), int(r["revision"]),
+                        int(r["id"])))]
+                fingerprint = hashlib.sha256(
+                    "|".join(
+                        f"{d['reading_group_id']}:{d['revision']}:"
+                        f"{d['usage']}:{d['meter_id']}"
+                        for d in reading_set).encode()
+                ).hexdigest()[:16] if rows else "basiconly0000000"
                 reference = f"UM:{lease_id}:{values['meter_type']}:" \
-                            f"{month}:r{revision}"
+                            f"{month}:s{fingerprint}"
                 existing = db.execute(
                     """SELECT * FROM rent_charges WHERE tenant_id=?
                        AND source_type='UTILITY_METERING'
                        AND source_reference=?""",
                     (TENANT_ID, reference)).fetchone()
-                if existing is not None:
+                if existing is not None and \
+                        existing["status"] != "CANCELLED":
                     charge_id = int(existing["id"])
                 else:
+                    if existing is not None:
+                        reference = f"{reference}:c{int(existing['id'])}"
+                    stale = db.execute(
+                        """SELECT * FROM rent_charges WHERE tenant_id=?
+                           AND source_type='UTILITY_METERING'
+                           AND lease_id=? AND service_month=?
+                           AND status<>'CANCELLED'
+                           AND source_reference LIKE ?""",
+                        (TENANT_ID, lease_id, month,
+                         f"UM:{lease_id}:{values['meter_type']}:"
+                         f"{month}:%")).fetchall()
+                    for old_charge in stale:
+                        update(db, actor, "rent_charges", old_charge,
+                               {"status": "CANCELLED",
+                                "cancellation_reason":
+                                    "検針系列の改訂による更正取消"
+                                    "（§11.3・旧請求は書換えず取消）"})
+                        corrections.append({
+                            "cancelled_charge_id": int(old_charge["id"]),
+                            "superseded_reference":
+                                old_charge["source_reference"],
+                            "new_reference": reference})
                     charge_type = get(db, "charge_types",
                                       int(plan["charge_type_id"]))
                     charge_id = insert(db, actor, "rent_charges", dict(
                         charge_code=f"CH-UM-{lease_id}-"
-                                    f"{values['meter_type']}-{month}-r{revision}",
+                                    f"{month.strftime('%Y%m')}-"
+                                    f"s{fingerprint[:10]}",
                         lease_id=lease_id,
                         management_contract_id=int(contract["id"]),
                         charge_type_id=int(plan["charge_type_id"]),
@@ -8875,7 +10923,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                         beneficiary_snapshot=json.dumps(
                             {"source": "UTILITY_METERING",
                              "basic_fee": basic,
-                             "usage": str(usage)}, ensure_ascii=False),
+                             "usage": str(usage),
+                             "series_fingerprint": fingerprint,
+                             "reading_set": reading_set},
+                            ensure_ascii=False),
                         source_type="UTILITY_METERING",
                         source_reference=reference, status="UNPAID"))
                 for reading in rows:
@@ -8885,7 +10936,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                             "charge_amount": amount})
                 created.append({"lease_id": lease_id,
                                 "charge_id": charge_id, "amount": amount,
-                                "usage": str(usage), "basic_fee": basic})
+                                "usage": str(usage), "basic_fee": basic,
+                                "series_fingerprint": fingerprint})
             _basic_contract = contract_for_unit_at(db, int(unit["id"]), month)
             if _basic_contract is not None:
                 invalidate_skipped103(db, actor, int(_basic_contract["id"]),
@@ -8897,6 +10949,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             return {"unit_id": int(unit["id"]),
                     "meter_type": values["meter_type"],
                     "service_month": str(month), "charges": created,
+                    "corrections": corrections,
                     "basic_fee_attributed_lease_id": int(basic_lease["id"])}
         return write(operation)
 
@@ -8919,519 +10972,790 @@ def register_g103_routes(app, connect, require_actor, audit,
                     "generated_at": datetime.utcnow().isoformat() + "Z"}
 
     # ---- section 12.2: opening import (minimum path) --------------------
+    # ------------------------------------------------------------------
+    # Section 12.2 / M-32 (RW-5): opening import follows the existing
+    # migration lifecycle -- DRAFT registration with control totals
+    # recorded UP FRONT, full pre-validation, then ONE atomic POSTED
+    # by a second person. No per-row capture-and-continue: any blocker
+    # aborts the whole posting and nothing is booked. A POSTED batch
+    # is immutable (no appends, no rewrites); corrections exist only
+    # as CORRECTION rows. This is the minimum capability-verification
+    # path, NOT the G1-06 full migration tool.
+    # ------------------------------------------------------------------
+    OPENING_CATEGORIES = (
+        "OPENING_BALANCE", "OPENING_RECEIVABLE", "OPENING_OBLIGATION",
+        "OPENING_REMITTANCE_UNKNOWN", "OPENING_PAYMENT", "OPENING_DEPOSIT",
+        "OPENING_ADVANCE", "OPENING_FEE_ACCRUAL", "OPENING_PAYABLE",
+        "OPENING_PAYABLE_DEDUCTED", "UNRESOLVED")
+
+    def _opening_batch_view(db, batch):
+        rows = db.execute(
+            """SELECT * FROM migration_batch_items WHERE tenant_id=?
+               AND batch_id=? AND item_role='ROOT' ORDER BY id""",
+            (TENANT_ID, batch["id"])).fetchall()
+        return {"batch_id": int(batch["id"]),
+                "batch_code": batch["batch_code"],
+                "status": batch["status"],
+                "control_totals": _json_of(batch["control_totals"], {}),
+                "registered": [
+                    {"source_identity_key": r["source_identity_key"],
+                     "item_id": int(r["id"]),
+                     "object_category": r["object_category"],
+                     "amount": int(r["source_amount"]),
+                     "result": r["result"]} for r in rows]}
+
     @router.post("/opening-imports", status_code=201)
     def opening_import(payload: dict, actor=Depends(finance)):
-        values = body_of(payload, ("items", "batch_code"),
+        values = body_of(payload, ("items", "batch_code", "control_totals"),
                          required=("items",))
         if not isinstance(values["items"], list) or not values["items"]:
             invalid("items は 1 件以上の配列で指定してください")
+        control_totals = values.get("control_totals")
+        if not isinstance(control_totals, dict) or not control_totals \
+                or not _is_int(control_totals.get("count")) \
+                or not _is_int(control_totals.get("amount")):
+            invalid("制御合計（control_totals）は事前登記が必須です："
+                    "count と amount（整数）を含むオブジェクトで指定して"
+                    "ください（空の制御合計では登録できません・§12.2）")
+        seen = set()
+        for item in values["items"]:
+            if not isinstance(item, dict) or not item.get("source_identity_key") \
+                    or not item.get("object_category") \
+                    or not _is_int(item.get("amount")):
+                invalid("各 item には source_identity_key / "
+                        "object_category / amount（整数）が必須です")
+            if item["source_identity_key"] in seen:
+                invalid("同一バッチ内に重複した source_identity_key が"
+                        "あります")
+            seen.add(item["source_identity_key"])
         def operation(db):
             batch_code = values.get("batch_code") or \
                 f"OPEN-{_uuid_b4.uuid4().hex[:10]}"
             batch = db.execute(
                 """SELECT * FROM migration_batches WHERE tenant_id=?
                    AND batch_code=?""", (TENANT_ID, batch_code)).fetchone()
-            if batch is None:
-                batch_id = insert(db, actor, "migration_batches", dict(
-                    batch_code=batch_code, migration_kind="INITIAL_ONBOARDING",
-                    source_description="G1-03 §12.2 期初取込最小経路",
-                    cutoff_date=_today_jst(), first_open_month=_month_of(
-                        _today_jst()), status="POSTED",
-                    control_totals=json.dumps({})))
-            else:
-                batch_id = int(batch["id"])
-            posted, duplicates, blocked_items, unresolved = [], [], [], []
-
-            def opening_destination(item):
-                """Resolve the opening-registered payee (section 12.2):
-                an existing destination id, or the opening-registered
-                bank values carried by the item itself. Returns
-                (destination row, frozen snapshot dict)."""
-                if item.get("payee_destination_id"):
-                    dest = get(db, "remittance_destinations",
-                               int(item["payee_destination_id"]))
-                elif item.get("payee_party_id") and \
-                        item.get("bank_account_number"):
-                    version = db.execute(
-                        """SELECT COALESCE(MAX(destination_version),0) AS n
-                           FROM remittance_destinations
-                           WHERE tenant_id=? AND payee_party_id=?""",
-                        (TENANT_ID, int(item["payee_party_id"]))
-                        ).fetchone()["n"]
-                    dest_id = insert(db, actor, "remittance_destinations",
-                                     dict(
-                        payee_party_id=int(item["payee_party_id"]),
-                        destination_version=int(version) + 1,
-                        bank_code=item.get("bank_code"),
-                        branch_code=item.get("branch_code"),
-                        bank_account_type=item.get("bank_account_type")
-                        or "ORDINARY",
-                        bank_account_number=item["bank_account_number"],
-                        bank_account_holder=item.get("bank_account_holder"),
-                        status="ACTIVE",
-                        effective_from=_check_month(
-                            item["settlement_month"], "settlement_month")
-                        if item.get("settlement_month") else _today_jst(),
-                        confirmed_by=actor.user_id))
-                    dest = get(db, "remittance_destinations", dest_id)
-                else:
-                    invalid("期初送金先の登記値（payee_destination_id、"
-                            "または payee_party_id＋bank_account_number）"
-                            "が不足しています")
-                snapshot = {
-                    "payee_party_id": int(dest["payee_party_id"]),
-                    "destination_version": int(dest["destination_version"]),
-                    "bank_code": dest["bank_code"],
-                    "branch_code": dest["branch_code"],
-                    "bank_account_type": dest["bank_account_type"],
-                    "bank_account_number": dest["bank_account_number"],
-                    "bank_account_holder": dest["bank_account_holder"],
-                    "bank_name_kana": dest.get("bank_name_kana"),
-                    "branch_name_kana": dest.get("branch_name_kana"),
-                    "fund_account_id": item.get("fund_account_id"),
-                    "source": "OPENING_IMPORT"}
-                return dest, snapshot
-
-            def opening_settlement(item, key, note):
-                """The OPENING settlement shell shared by the settled-
-                not-remitted and in-flight-unknown opening rows."""
-                month = _check_month(item["settlement_month"],
-                                     "settlement_month")
-                return insert(db, actor, "owner_settlements", dict(
-                    settlement_code=f"STL-OPEN-"
-                                    f"{_uuid_b4.uuid4().hex[:8]}",
-                    management_contract_id=int(
-                        item["management_contract_id"]),
-                    settlement_month=month, cutoff_date=_today_jst(),
-                    opening_available_balance=0, collected_income=0,
-                    management_fee=0, approved_expenses=0,
-                    adjustment_amount=0,
-                    payable_amount=int(item["amount"]),
-                    closing_available_balance=0,
-                    outstanding_expense_balance=0,
-                    calculation_snapshot=json.dumps(
-                        {"source": "OPENING_IMPORT",
-                         "settlement_kind": "OPENING",
-                         "migration_note": note,
-                         "source_batch_code": batch_code,
-                         "source_batch_id": batch_id,
-                         "source_identity_key": key},
-                        ensure_ascii=False),
-                    status="FINALIZED", settlement_kind="OPENING",
-                    migration_batch_id=batch_id))
+            if batch is not None:
+                if batch["status"] == "POSTED":
+                    conflict("POSTED 済みバッチへの追加・改写はできません"
+                             "（更正は CORRECTION 行でのみ・§12.2）")
+                return _opening_batch_view(db, batch)
+            batch_id = insert(db, actor, "migration_batches", dict(
+                batch_code=batch_code, migration_kind="INITIAL_ONBOARDING",
+                source_description="G1-03 §12.2 期初取込最小経路",
+                cutoff_date=_today_jst(), first_open_month=_month_of(
+                    _today_jst()), status="DRAFT",
+                control_totals=json.dumps(control_totals)))
+            duplicates = []
             for item in values["items"]:
-                key = item.get("source_identity_key")
-                category = item.get("object_category")
-                amount = item.get("amount")
-                if not key or not category or not _is_int(amount):
-                    blocked_items.append(
-                        {"item": item, "reason": "source_identity_key / "
-                         "object_category / amount が不足しています"})
-                    continue
+                key = item["source_identity_key"]
                 existing = db.execute(
                     """SELECT * FROM migration_batch_items WHERE tenant_id=?
                        AND root_identity_key=?""",
                     (TENANT_ID, key)).fetchone()
                 if existing is not None:
-                    duplicates.append({"source_identity_key": key,
-                                       "existing_item_id": int(existing["id"]),
-                                       "note": "同一キーは既存を返し二重計上"
-                                               "しません"})
+                    duplicates.append(
+                        {"source_identity_key": key,
+                         "existing_item_id": int(existing["id"]),
+                         "note": "同一キーは既存を返し二重計上しません"})
                     continue
-                target_type, target_id = None, None
-                extra, pending_reservation = {}, None
-                try:
-                    if category == "OPENING_BALANCE":
-                        account = get(db, "fund_accounts",
-                                      int(item["fund_account_id"]), lock=True)
-                        target_id = ledger103(
-                            db, actor, account_id=int(account["id"]),
-                            contract_id=item.get("management_contract_id"),
-                            category="OWNER_RENT"
-                            if account["account_type"] == "OWNER_FUNDS"
-                            else "COMPANY_FUNDS",
-                            entry_type="OPENING_BALANCE", direction="IN",
-                            amount=amount, posting=_today_jst(),
-                            source_type="OPENING_BALANCE",
-                            source_id=0, group=f"opening:{key}",
-                            accounting_month=_month_of(_today_jst()))
-                        target_type = "fund_ledger_entries"
-                    elif category == "OPENING_RECEIVABLE":
-                        lease = get(db, "leases", int(item["lease_id"]))
-                        charge_type = get(db, "charge_types",
-                                          int(item["charge_type_id"]))
-                        month = _check_month(item["service_month"],
-                                             "service_month")
-                        target_id = insert(db, actor, "rent_charges", dict(
-                            charge_code=f"CH-OPEN-{_uuid_b4.uuid4().hex[:10]}",
-                            lease_id=int(lease["id"]),
-                            management_contract_id=int(
-                                item["management_contract_id"]),
-                            charge_type_id=int(charge_type["id"]),
-                            service_month=month, service_from=month,
-                            service_to=_month_end(month),
-                            due_date=_month_end(month), amount=amount,
-                            tax_category=charge_type["tax_category"],
-                            tax_amount=0,
-                            beneficiary_snapshot=json.dumps(
-                                {"source": "OPENING"}),
-                            source_type="OPENING_RECEIVABLE",
-                            source_reference=f"opening:{key}",
-                            status="UNPAID"))
-                        target_type = "rent_charges"
-                    elif category == "OPENING_OBLIGATION":
-                        # Section 12.2 matrix row "settled, not yet
-                        # remitted" (B5): OPENING settlement FINALIZED
-                        # with the migration note + source batch/item
-                        # reference in its snapshot, plus an OPEN
-                        # remittance obligation for the payable. NO
-                        # cash entry is booked -- the cash side lives
-                        # only in OPENING_BALANCE.
-                        dest, snap = opening_destination(item)
-                        settlement_id = opening_settlement(
-                            item, key,
-                            "期初移行：已精算未送金（§12.2）。"
-                            "精算は FINALIZED として承接し、送金義務のみ"
-                            "を生成します。現金は再着地しません")
-                        oid = insert(db, actor, "remittance_obligations",
-                                     dict(
-                            settlement_id=settlement_id,
-                            payee_destination_id=int(dest["id"]),
-                            destination_snapshot=json.dumps(
-                                snap, ensure_ascii=False),
-                            amount=amount, status="OPEN",
-                            fund_account_id=item.get("fund_account_id"),
-                            idempotency_key=f"remit-obligation:"
-                                            f"{settlement_id}",
-                            migration_batch_id=batch_id))
-                        target_type, target_id = ("owner_settlements",
-                                                  settlement_id)
-                        extra = {"obligation_id": oid,
-                                 "obligation_status": "OPEN",
-                                 "settlement_kind": "OPENING"}
-                    elif category == "OPENING_REMITTANCE_UNKNOWN":
-                        # Section 12.2 matrix row "in-flight, not yet
-                        # confirmed": obligation UNKNOWN + frozen, with
-                        # the debit evidence status classified from the
-                        # opening record (never uniformly UNKNOWN).
-                        evidence_status = item.get(
-                            "debit_evidence_status") or "UNVERIFIABLE"
-                        if evidence_status not in (
-                                "DEBIT_CONFIRMED", "DEBIT_NOT_CONFIRMED",
-                                "UNVERIFIABLE"):
-                            invalid("debit_evidence_status が正しく"
-                                    "ありません")
-                        dest, snap = opening_destination(item)
-                        settlement_id = opening_settlement(
-                            item, key,
-                            "期初移行：送金処理中未確認款（§12.2）。"
-                            "義務は UNKNOWN として凍結します")
-                        oid = insert(db, actor, "remittance_obligations",
-                                     dict(
-                            settlement_id=settlement_id,
-                            payee_destination_id=int(dest["id"]),
-                            destination_snapshot=json.dumps(
-                                snap, ensure_ascii=False),
-                            amount=amount, status="UNKNOWN",
-                            debit_evidence_status=evidence_status,
-                            fund_account_id=item.get("fund_account_id"),
-                            idempotency_key=f"remit-obligation:"
-                                            f"{settlement_id}",
-                            frozen_at=datetime.utcnow(),
-                            migration_batch_id=batch_id))
-                        if item.get("attempt_amount") or \
-                                item.get("bank_debit_date"):
-                            insert(db, actor, "remittance_attempts", dict(
-                                obligation_id=oid, attempt_seq=1,
-                                attempt_amount=int(
-                                    item.get("attempt_amount") or amount),
-                                bank_debit_date=_check_date(
-                                    item["bank_debit_date"],
-                                    "bank_debit_date")
-                                if item.get("bank_debit_date") else None,
-                                accounting_month=_month_of(_today_jst())))
-                        target_type, target_id = ("owner_settlements",
-                                                  settlement_id)
-                        extra = {"obligation_id": oid,
-                                 "obligation_status": "UNKNOWN",
-                                 "debit_evidence_status": evidence_status}
-                    elif category == "OPENING_PAYMENT":
-                        # Unallocated opening receipts: the payment
-                        # fact only; cash is NOT re-booked (it is part
-                        # of the opening balance breakdown).
-                        account = get(db, "fund_accounts",
-                                      int(item["fund_account_id"]),
-                                      lock=True)
-                        target_id = insert(db, actor, "payments", dict(
-                            payment_code=f"BP-OPEN-"
-                                         f"{_uuid_b4.uuid4().hex[:8]}",
-                            received_date=_check_date(
-                                item["received_date"], "received_date")
-                            if item.get("received_date") else _today_jst(),
-                            amount=amount,
-                            payer_name=item.get("payer_name") or "",
-                            payer_party_id=item.get("payer_party_id"),
-                            payment_source="BANK_TRANSFER",
-                            fund_account_id=int(account["id"]),
-                            management_contract_id=item.get(
-                                "management_contract_id"),
-                            external_reference=item.get(
-                                "external_reference"),
-                            idempotency_key=f"opening:{key}",
-                            status="UNALLOCATED", source_type="OPENING",
-                            notes=json.dumps(
-                                {"source": "OPENING_IMPORT",
-                                 "source_identity_key": key},
-                                ensure_ascii=False),
-                            migration_batch_id=batch_id))
-                        target_type = "payments"
-                    elif category == "OPENING_DEPOSIT":
-                        # Deposits held: the deposit fact only (the
-                        # cash attribution is inside OPENING_BALANCE).
-                        target_id = insert(db, actor, "deposits", dict(
-                            lease_id=int(item["lease_id"]),
-                            management_contract_id=int(
-                                item["management_contract_id"]),
-                            custodian_type=item.get("custodian_type")
-                            or "COMPANY",
-                            agreed_amount=amount, received_amount=amount,
-                            refunded_amount=0, transferred_amount=0,
-                            status="HELD"))
-                        target_type = "deposits"
-                    elif category == "OPENING_ADVANCE":
-                        # Unrecovered advances: dual amounts kept
-                        # independent (historical paid vs opening
-                        # receivable); NO new ledger entry.
-                        hist = int(item.get("historical_paid_amount")
-                                   or amount)
-                        recv = int(item.get(
-                            "opening_receivable_amount") or amount)
-                        contract = get(db, "management_contracts",
-                                       int(item["management_contract_id"]))
-                        exp_item = insert(db, actor, "expense_items", dict(
-                            source_type="MANUAL",
-                            source_reference=f"opening:{key}",
-                            management_contract_id=int(contract["id"]),
-                            description=item.get("description")
-                            or "期初未回收立替",
-                            amount=hist, tax_amount=0,
-                            incurred_month=_month_of(_today_jst()),
-                            incurred_date=_today_jst(),
-                            confirmed_at=datetime.utcnow(),
-                            confirmed_by=actor.user_id, status="CONFIRMED",
-                            migration_batch_id=batch_id))
-                        liab = insert(db, actor, "expense_liabilities",
-                                      dict(
-                            expense_item_id=exp_item,
-                            cost_bearer_type="OWNER", amount=hist,
-                            tax_amount=0))
-                        target_id = insert(db, actor, "expense_payments",
-                                           dict(
-                            expense_item_id=exp_item, liability_id=liab,
-                            paid_date=_today_jst(), paid_amount=hist,
-                            payer_fund_source=item.get(
-                                "payer_fund_source") or "COMPANY_FUNDS",
-                            fund_account_id=item.get("fund_account_id"),
-                            payee_party_id=int(
-                                item.get("payee_party_id")
-                                or contract["payee_party_id"]),
-                            entry_kind="OPENING_TAKEN_OVER",
-                            historical_paid_amount=hist,
-                            opening_receivable_amount=recv,
-                            idempotency_key=f"opening:{key}",
-                            accounting_month=_month_of(_today_jst()),
-                            migration_batch_id=batch_id))
-                        target_type = "expense_payments"
-                        extra = {"historical_paid_amount": hist,
-                                 "opening_receivable_amount": recv,
-                                 "liability_id": liab}
-                    elif category == "OPENING_FEE_ACCRUAL":
-                        # Carried-over undeducted management fee: an
-                        # OPENING accrual root sharing the normal root
-                        # identity (contract, period, fee_item).
-                        contract = get(db, "management_contracts",
-                                       int(item["management_contract_id"]))
-                        period = _check_month(item["period_month"],
-                                              "period_month")
-                        fee_item_name = item.get("fee_item") \
-                            or "MANAGEMENT_FEE"
-                        plan_id = item.get("fee_plan_id")
-                        terms_version = item.get(
-                            "contract_terms_version") or 1
-                        if not plan_id:
-                            tv = db.execute(
-                                """SELECT terms_version, terms_snapshot
-                                   FROM contract_terms_versions
-                                   WHERE tenant_id=? AND contract_id=?
-                                   ORDER BY terms_version DESC LIMIT 1""",
-                                (TENANT_ID, contract["id"])).fetchone()
-                            if tv is not None:
-                                terms_version = int(tv["terms_version"])
-                                plan_id = (_json_of(
-                                    tv["terms_snapshot"], {}) or {}).get(
-                                        "fee_plan_id")
-                        if not plan_id:
-                            invalid("期初管理費には fee_plan_id が必要です")
-                        target_id = insert(
-                            db, actor, "management_fee_accruals", dict(
-                            management_contract_id=int(contract["id"]),
-                            period_month=period,
-                            posted_month=_month_of(_today_jst()),
-                            fee_item=fee_item_name,
-                            accrual_kind="ORIGINAL",
-                            basis_type=item.get("basis_type")
-                            or "CONTRACT_RENT",
-                            basis_amount=amount,
-                            basis_detail=json.dumps(
-                                {"source": "OPENING_IMPORT",
-                                 "source_identity_key": key,
-                                 "source_settlement_ref": item.get(
-                                     "source_settlement_ref")},
-                                ensure_ascii=False),
-                            contract_terms_version=int(terms_version),
-                            fee_plan_id=int(plan_id),
-                            fee_plan_version=int(
-                                item.get("fee_plan_version") or 1),
-                            rate_snapshot=item.get("rate") or "0",
-                            tax_rate_snapshot=item.get("tax_rate") or "0",
-                            tax_inclusive_snapshot=1,
-                            included_charge_types_snapshot=json.dumps(
-                                ["RENT"]),
-                            rounding_snapshot="FLOOR",
-                            minimum_fee_snapshot=0, accrued_amount=amount,
-                            tax_amount=int(item.get("tax_amount") or 0),
-                            idempotency_key=f"opening:{contract['id']}:"
-                                            f"{period}:{fee_item_name}",
-                            status="ACCRUED",
-                            migration_batch_id=batch_id))
-                        target_type = "management_fee_accruals"
-                    elif category in ("OPENING_PAYABLE",
-                                      "OPENING_PAYABLE_DEDUCTED"):
-                        # Confirmed unpaid repairs: items+liabilities;
-                        # the deducted variant also carries its
-                        # reservation (migration_item_id linked below).
-                        exp_item = insert(db, actor, "expense_items", dict(
-                            source_type="MANUAL",
-                            source_reference=f"opening:{key}",
-                            management_contract_id=int(
-                                item["management_contract_id"]),
-                            description=item.get("description")
-                            or "期初已確認未付修繕費",
-                            amount=amount, tax_amount=int(
-                                item.get("tax_amount") or 0),
-                            incurred_month=_month_of(_today_jst()),
-                            incurred_date=_today_jst(),
-                            confirmed_at=datetime.utcnow(),
-                            confirmed_by=actor.user_id, status="CONFIRMED",
-                            migration_batch_id=batch_id))
-                        liab = insert(db, actor, "expense_liabilities",
-                                      dict(
-                            expense_item_id=exp_item,
-                            cost_bearer_type="OWNER", amount=amount,
-                            tax_amount=int(item.get("tax_amount") or 0)))
-                        target_type, target_id = "expense_items", exp_item
-                        extra = {"liability_id": liab}
-                        if category == "OPENING_PAYABLE_DEDUCTED":
-                            pending_reservation = liab
-                    elif category == "UNRESOLVED":
-                        # Unfinished adjustments / anomalies: the
-                        # landing IS the item row itself (never
-                        # silently dropped, never fictionalised).
-                        uid = insert(db, actor, "migration_batch_items",
-                                     dict(
-                            batch_id=batch_id,
-                            source_system="G103_OPENING",
-                            source_namespace="manual",
-                            source_record_key=key.rsplit(":", 1)[-1],
-                            source_identity_key=key,
-                            object_category="UNRESOLVED",
-                            source_payload_hash=hashlib.sha256(
-                                json.dumps(item, sort_keys=True,
-                                           default=str).encode()
-                                ).hexdigest(),
-                            target_entity_type=None,
-                            target_entity_id=None,
-                            source_amount=amount, posted_amount=None,
-                            result="PENDING",
-                            failure_reason=item.get("reason")
-                            or "未完調整・異常事項（§12.2）",
-                            item_role="ROOT",
-                            follow_up_due=_check_date(
-                                item["follow_up_due"], "follow_up_due")
-                            if item.get("follow_up_due") else None))
-                        unresolved.append(
-                            {"source_identity_key": key, "item_id": uid,
-                             "amount": amount})
-                        continue
-                    else:
-                        blocked_items.append(
-                            {"item": item,
-                             "reason": f"未対応の object_category: {category}"})
-                        continue
-                except HTTPException as error:
-                    blocked_items.append({"item": item,
-                                          "reason": str(error.detail)})
-                    continue
-                item_id = insert(db, actor, "migration_batch_items", dict(
+                insert(db, actor, "migration_batch_items", dict(
                     batch_id=batch_id, source_system="G103_OPENING",
                     source_namespace="manual",
                     source_record_key=key.rsplit(":", 1)[-1],
-                    source_identity_key=key, object_category=category,
+                    source_identity_key=key,
+                    object_category=item["object_category"],
+                    source_payload=json.dumps(item, ensure_ascii=False,
+                                              default=str),
                     source_payload_hash=hashlib.sha256(
                         json.dumps(item, sort_keys=True,
                                    default=str).encode()).hexdigest(),
-                    target_entity_type=target_type, target_entity_id=target_id,
-                    source_amount=amount, posted_amount=amount,
-                    result="POSTED", item_role="ROOT"))
-                if pending_reservation is not None:
-                    # Deducted-unpaid row: the reservation points back
-                    # at THIS migration item (section 12.2).
-                    insert(db, actor, "expense_reservations", dict(
-                        liability_id=int(pending_reservation),
-                        settlement_id=None, settlement_line_id=None,
-                        migration_item_id=item_id,
-                        reserved_amount=amount, status="ACTIVE"))
-                posted.append({"source_identity_key": key,
-                               "item_id": item_id,
-                               "object_category": category,
-                               "target": f"{target_type}:{target_id}",
-                               "amount": amount,
-                               "is_opening_fact": True, **extra})
-            audit103(db, actor, "g103.opening_imports.create",
+                    target_entity_type=None, target_entity_id=None,
+                    source_amount=int(item["amount"]), posted_amount=None,
+                    result="PENDING", item_role="ROOT"))
+            audit103(db, actor, "g103.opening_imports.register",
                      "migration_batches", batch_id,
-                     note=f"posted:{len(posted)} dup:{len(duplicates)} "
-                          f"blocked:{len(blocked_items)} "
-                          f"unresolved:{len(unresolved)}")
-            # Gate G1-B reconciliation split (B5): cash is ONLY the
-            # OPENING_BALANCE rows; obligations and receivables are
-            # reconciled by count + amount and never summed into cash.
-            by_category = {}
-            for entry in posted:
-                bucket = by_category.setdefault(
-                    entry["object_category"], {"count": 0, "amount": 0})
-                bucket["count"] += 1
-                bucket["amount"] += entry["amount"]
-            obligation_entries = [e for e in posted
-                                  if e.get("obligation_id")]
-            return {"batch_id": batch_id, "posted": posted,
-                    "duplicates": duplicates, "blocked": blocked_items,
-                    "unresolved": unresolved,
-                    "totals": {
-                        "posted_count": len(posted),
-                        "posted_amount": sum(p["amount"] for p in posted),
-                        "duplicate_count": len(duplicates),
-                        "blocked_count": len(blocked_items),
-                        "unresolved_count": len(unresolved),
-                        "by_category": by_category,
-                        "cash_amount": by_category.get(
-                            "OPENING_BALANCE", {}).get("amount", 0),
-                        "obligation_count": len(obligation_entries),
-                        "obligation_amount": sum(
-                            e["amount"] for e in obligation_entries)},
-                    "note": "期初残高（現金）は OPENING_BALANCE 事実にのみ"
-                            "着地します。義務類は件数・金額のみ照合し、"
-                            "現金と合算しません（Gate G1-B）"}
+                     note=f"items:{len(values['items'])} "
+                          f"dup:{len(duplicates)}")
+            view = _opening_batch_view(
+                db, get(db, "migration_batches", batch_id))
+            view["duplicates"] = duplicates
+            view["note"] = ("DRAFT 登記のみです。validate → confirm"
+                            "（別人）で原子的に POSTED します")
+            return view
         return write(operation)
+
+    def validate_opening_batch(db, batch):
+        """Full pre-validation of a DRAFT batch: every registered item
+        is checked (category, required references) and the registered
+        count/amount must equal the control totals recorded up front.
+        Returns the blocker list (empty = valid)."""
+        blockers = []
+        rows = db.execute(
+            """SELECT * FROM migration_batch_items WHERE tenant_id=?
+               AND batch_id=? AND item_role='ROOT' ORDER BY id""",
+            (TENANT_ID, batch["id"])).fetchall()
+        items = []
+        for row in rows:
+            item = _json_of(row["source_payload"], None)
+            if not isinstance(item, dict):
+                blockers.append(
+                    f"item {row['id']} の payload が復元できません")
+                continue
+            items.append(item)
+            category = item.get("object_category")
+            if category not in OPENING_CATEGORIES:
+                blockers.append(
+                    f"未対応の object_category: {category}"
+                    f"（{item.get('source_identity_key')}）")
+                continue
+            def _exists(table, ref):
+                if ref is None:
+                    blockers.append(
+                        f"{category}（{item.get('source_identity_key')}）"
+                        f"に必須参照 {table} がありません")
+                    return
+                if db.execute(
+                        f"SELECT 1 FROM {table} WHERE tenant_id=? AND id=?",
+                        (TENANT_ID, int(ref))).fetchone() is None:
+                    blockers.append(
+                        f"{category}（{item.get('source_identity_key')}）"
+                        f"の参照 {table}:{ref} が存在しません")
+            if category == "OPENING_BALANCE":
+                _exists("fund_accounts", item.get("fund_account_id"))
+            elif category == "OPENING_RECEIVABLE":
+                _exists("leases", item.get("lease_id"))
+                _exists("charge_types", item.get("charge_type_id"))
+                _exists("management_contracts",
+                        item.get("management_contract_id"))
+            elif category in ("OPENING_OBLIGATION",
+                              "OPENING_REMITTANCE_UNKNOWN"):
+                _exists("management_contracts",
+                        item.get("management_contract_id"))
+                if item.get("payee_destination_id"):
+                    _exists("remittance_destinations",
+                            item.get("payee_destination_id"))
+                elif not (item.get("payee_party_id")
+                          and item.get("bank_account_number")):
+                    blockers.append(
+                        f"{category}（{item.get('source_identity_key')}）"
+                        "の送金先登記値が不足しています")
+                if category == "OPENING_REMITTANCE_UNKNOWN" and \
+                        item.get("debit_evidence_status") not in (
+                        None, "DEBIT_CONFIRMED", "DEBIT_NOT_CONFIRMED",
+                        "UNVERIFIABLE"):
+                    blockers.append("debit_evidence_status が正しくありません")
+            elif category == "OPENING_PAYMENT":
+                _exists("fund_accounts", item.get("fund_account_id"))
+            elif category == "OPENING_DEPOSIT":
+                _exists("leases", item.get("lease_id"))
+                _exists("management_contracts",
+                        item.get("management_contract_id"))
+            elif category in ("OPENING_ADVANCE", "OPENING_FEE_ACCRUAL",
+                              "OPENING_PAYABLE",
+                              "OPENING_PAYABLE_DEDUCTED"):
+                _exists("management_contracts",
+                        item.get("management_contract_id"))
+        totals = _json_of(batch["control_totals"], {}) or {}
+        if int(totals.get("count") or -1) != len(rows):
+            blockers.append(
+                f"制御合計の件数が一致しません（登記 {len(rows)} 件 / "
+                f"制御 {totals.get('count')} 件）")
+        amount_sum = sum(int(r["source_amount"]) for r in rows)
+        if int(totals.get("amount") or -1) != amount_sum:
+            blockers.append(
+                f"制御合計の金額が一致しません（登記 {amount_sum} / "
+                f"制御 {totals.get('amount')}）")
+        by_category = totals.get("by_category")
+        if isinstance(by_category, dict):
+            actual = {}
+            for item in items:
+                bucket = actual.setdefault(item["object_category"],
+                                           {"count": 0, "amount": 0})
+                bucket["count"] += 1
+                bucket["amount"] += int(item["amount"])
+            for cat, expect in by_category.items():
+                got = actual.get(cat, {"count": 0, "amount": 0})
+                if int(expect.get("count", -1)) != got["count"] or \
+                        int(expect.get("amount", -1)) != got["amount"]:
+                    blockers.append(
+                        f"制御合計（{cat}）が一致しません")
+        return blockers
+
+    @router.post("/opening-imports/{batch_id}/validate")
+    def validate_opening_import(batch_id: int, actor=Depends(finance)):
+        def operation(db):
+            batch = get(db, "migration_batches", batch_id, lock=True)
+            if batch["status"] != "DRAFT":
+                conflict(f"状態 {batch['status']} では検証できません"
+                         "（DRAFT のみ）")
+            blockers = validate_opening_batch(db, batch)
+            if blockers:
+                blocked(blockers)
+            update(db, actor, "migration_batches", batch,
+                   {"status": "VALIDATED", "validated_by": actor.user_id})
+            audit103(db, actor, "g103.opening_imports.validate",
+                     "migration_batches", batch_id)
+            return {"batch_id": batch_id, "status": "VALIDATED",
+                    "validated_by": actor.user_id}
+        return write(operation)
+
+    @router.post("/opening-imports/{batch_id}/confirm", status_code=201)
+    def confirm_opening_import(batch_id: int, actor=Depends(executive)):
+        def operation(db):
+            batch = get(db, "migration_batches", batch_id, lock=True)
+            if batch["status"] != "VALIDATED":
+                conflict(f"状態 {batch['status']} では過账できません"
+                         "（VALIDATED が必要です）")
+            # M-32 dual control: the confirmer is the REAL second
+            # person executing this endpoint -- never a user id filled
+            # in by the registrant. Registrant != confirmer.
+            if int(batch["created_by"] or 0) == actor.user_id:
+                invalid("期初過账の確認は登記者本人ではできません"
+                        "（制御合計の照合確認は別人・§12.2）")
+            blockers = validate_opening_batch(db, batch)
+            if blockers:
+                blocked(blockers)
+            rows = db.execute(
+                """SELECT * FROM migration_batch_items WHERE tenant_id=?
+                   AND batch_id=? AND item_role='ROOT' ORDER BY id""",
+                (TENANT_ID, batch_id)).fetchall()
+            items = [_json_of(r["source_payload"], {})
+                     for r in rows]
+            return execute_opening_posting(db, actor, batch, items)
+        return write(operation)
+
+    @router.post("/opening-imports/{batch_id}/corrections", status_code=201)
+    def correct_opening_import(batch_id: int, payload: dict,
+                               actor=Depends(finance)):
+        values = body_of(payload, ("source_identity_key", "reason"),
+                         required=("source_identity_key", "reason"))
+        def operation(db):
+            batch = get(db, "migration_batches", batch_id, lock=True)
+            if batch["status"] != "POSTED":
+                conflict("CORRECTION は POSTED バッチに対してのみ"
+                         "登記できます")
+            root = db.execute(
+                """SELECT * FROM migration_batch_items WHERE tenant_id=?
+                   AND batch_id=? AND root_identity_key=?""",
+                (TENANT_ID, batch_id,
+                 values["source_identity_key"])).fetchone()
+            if root is None:
+                invalid("対象の ROOT item がこのバッチにありません")
+            seq = db.execute(
+                """SELECT COALESCE(MAX(correction_seq),0) AS n
+                   FROM migration_batch_items WHERE tenant_id=?
+                     AND root_item_id=?""",
+                (TENANT_ID, root["id"])).fetchone()["n"]
+            correction_id = insert(db, actor, "migration_batch_items",
+                                   dict(
+                batch_id=batch_id,
+                source_system=root["source_system"],
+                source_namespace=root["source_namespace"],
+                source_record_key=root["source_record_key"],
+                source_identity_key=root["source_identity_key"],
+                object_category=root["object_category"],
+                source_payload_hash=root["source_payload_hash"],
+                target_entity_type=None, target_entity_id=None,
+                source_amount=0, posted_amount=None, result="PENDING",
+                failure_reason=values["reason"], item_role="CORRECTION",
+                root_item_id=int(root["id"]),
+                correction_seq=int(seq) + 1))
+            audit103(db, actor, "g103.opening_imports.correction",
+                     "migration_batch_items", correction_id,
+                     note=f"root:{root['id']} reason:{values['reason']}")
+            return {"correction_item_id": correction_id,
+                    "root_item_id": int(root["id"]),
+                    "correction_seq": int(seq) + 1,
+                    "note": "POSTED item 本体は不変です。更正はこの "
+                            "CORRECTION 行でのみ表現します（§12.2）"}
+        return write(operation)
+
+    def execute_opening_posting(db, actor, batch, items):
+        batch_id = int(batch["id"])
+        batch_code = batch["batch_code"]
+        posted, duplicates, blocked_items, unresolved = [], [], [], []
+
+        def opening_destination(item):
+            """Resolve the opening-registered payee (section 12.2):
+            an existing destination id, or the opening-registered
+            bank values carried by the item itself. Returns
+            (destination row, frozen snapshot dict)."""
+            if item.get("payee_destination_id"):
+                dest = get(db, "remittance_destinations",
+                           int(item["payee_destination_id"]))
+            elif item.get("payee_party_id") and \
+                    item.get("bank_account_number"):
+                version = db.execute(
+                    """SELECT COALESCE(MAX(destination_version),0) AS n
+                       FROM remittance_destinations
+                       WHERE tenant_id=? AND payee_party_id=?""",
+                    (TENANT_ID, int(item["payee_party_id"]))
+                    ).fetchone()["n"]
+                dest_id = insert(db, actor, "remittance_destinations",
+                                 dict(
+                    payee_party_id=int(item["payee_party_id"]),
+                    destination_version=int(version) + 1,
+                    bank_code=item.get("bank_code"),
+                    branch_code=item.get("branch_code"),
+                    bank_account_type=item.get("bank_account_type")
+                    or "ORDINARY",
+                    bank_account_number=item["bank_account_number"],
+                    bank_account_holder=item.get("bank_account_holder"),
+                    status="ACTIVE",
+                    effective_from=_check_month(
+                        item["settlement_month"], "settlement_month")
+                    if item.get("settlement_month") else _today_jst(),
+                    confirmed_by=actor.user_id))
+                dest = get(db, "remittance_destinations", dest_id)
+            else:
+                invalid("期初送金先の登記値（payee_destination_id、"
+                        "または payee_party_id＋bank_account_number）"
+                        "が不足しています")
+            snapshot = {
+                "payee_party_id": int(dest["payee_party_id"]),
+                "destination_version": int(dest["destination_version"]),
+                "bank_code": dest["bank_code"],
+                "branch_code": dest["branch_code"],
+                "bank_account_type": dest["bank_account_type"],
+                "bank_account_number": dest["bank_account_number"],
+                "bank_account_holder": dest["bank_account_holder"],
+                "bank_name_kana": dest.get("bank_name_kana"),
+                "branch_name_kana": dest.get("branch_name_kana"),
+                "fund_account_id": item.get("fund_account_id"),
+                "source": "OPENING_IMPORT"}
+            return dest, snapshot
+
+        def opening_settlement(item, key, note):
+            """The OPENING settlement shell shared by the settled-
+            not-remitted and in-flight-unknown opening rows."""
+            month = _check_month(item["settlement_month"],
+                                 "settlement_month")
+            return insert(db, actor, "owner_settlements", dict(
+                settlement_code=f"STL-OPEN-"
+                                f"{_uuid_b4.uuid4().hex[:8]}",
+                management_contract_id=int(
+                    item["management_contract_id"]),
+                settlement_month=month, cutoff_date=_today_jst(),
+                opening_available_balance=0, collected_income=0,
+                management_fee=0, approved_expenses=0,
+                adjustment_amount=0,
+                payable_amount=int(item["amount"]),
+                closing_available_balance=0,
+                outstanding_expense_balance=0,
+                calculation_snapshot=json.dumps(
+                    {"source": "OPENING_IMPORT",
+                     "settlement_kind": "OPENING",
+                     "migration_note": note,
+                     "source_batch_code": batch_code,
+                     "source_batch_id": batch_id,
+                     "source_identity_key": key},
+                    ensure_ascii=False),
+                status="FINALIZED", settlement_kind="OPENING",
+                migration_batch_id=batch_id))
+        for item in items:
+            key = item.get("source_identity_key")
+            category = item.get("object_category")
+            amount = item.get("amount")
+            if not key or not category or not _is_int(amount):
+                invalid("source_identity_key / object_category / "
+                        "amount が不足しています（事前検証済みのはず"
+                        "の項目が過账時に不正です）")
+            existing = db.execute(
+                """SELECT * FROM migration_batch_items WHERE tenant_id=?
+                   AND root_identity_key=?""",
+                (TENANT_ID, key)).fetchone()
+            if existing is not None and \
+                    int(existing["batch_id"]) != batch_id:
+                duplicates.append({"source_identity_key": key,
+                                   "existing_item_id": int(existing["id"]),
+                                   "note": "同一キーは既存を返し二重計上"
+                                           "しません"})
+                continue
+            target_type, target_id = None, None
+            extra, pending_reservation = {}, None
+            try:
+                if category == "OPENING_BALANCE":
+                    account = get(db, "fund_accounts",
+                                  int(item["fund_account_id"]), lock=True)
+                    target_id = ledger103(
+                        db, actor, account_id=int(account["id"]),
+                        contract_id=item.get("management_contract_id"),
+                        category="OWNER_RENT"
+                        if account["account_type"] == "OWNER_FUNDS"
+                        else "COMPANY_FUNDS",
+                        entry_type="OPENING_BALANCE", direction="IN",
+                        amount=amount, posting=_today_jst(),
+                        source_type="OPENING_BALANCE",
+                        source_id=0, group=f"opening:{key}",
+                        accounting_month=_month_of(_today_jst()))
+                    target_type = "fund_ledger_entries"
+                elif category == "OPENING_RECEIVABLE":
+                    lease = get(db, "leases", int(item["lease_id"]))
+                    charge_type = get(db, "charge_types",
+                                      int(item["charge_type_id"]))
+                    month = _check_month(item["service_month"],
+                                         "service_month")
+                    target_id = insert(db, actor, "rent_charges", dict(
+                        charge_code=f"CH-OPEN-{_uuid_b4.uuid4().hex[:10]}",
+                        lease_id=int(lease["id"]),
+                        management_contract_id=int(
+                            item["management_contract_id"]),
+                        charge_type_id=int(charge_type["id"]),
+                        service_month=month, service_from=month,
+                        service_to=_month_end(month),
+                        due_date=_month_end(month), amount=amount,
+                        tax_category=charge_type["tax_category"],
+                        tax_amount=0,
+                        beneficiary_snapshot=json.dumps(
+                            {"source": "OPENING"}),
+                        source_type="OPENING_RECEIVABLE",
+                        source_reference=f"opening:{key}",
+                        status="UNPAID"))
+                    target_type = "rent_charges"
+                elif category == "OPENING_OBLIGATION":
+                    # Section 12.2 matrix row "settled, not yet
+                    # remitted" (B5): OPENING settlement FINALIZED
+                    # with the migration note + source batch/item
+                    # reference in its snapshot, plus an OPEN
+                    # remittance obligation for the payable. NO
+                    # cash entry is booked -- the cash side lives
+                    # only in OPENING_BALANCE.
+                    dest, snap = opening_destination(item)
+                    settlement_id = opening_settlement(
+                        item, key,
+                        "期初移行：已精算未送金（§12.2）。"
+                        "精算は FINALIZED として承接し、送金義務のみ"
+                        "を生成します。現金は再着地しません")
+                    oid = insert(db, actor, "remittance_obligations",
+                                 dict(
+                        settlement_id=settlement_id,
+                        payee_destination_id=int(dest["id"]),
+                        destination_snapshot=json.dumps(
+                            snap, ensure_ascii=False),
+                        amount=amount, status="OPEN",
+                        fund_account_id=item.get("fund_account_id"),
+                        idempotency_key=f"remit-obligation:"
+                                        f"{settlement_id}",
+                        migration_batch_id=batch_id))
+                    target_type, target_id = ("owner_settlements",
+                                              settlement_id)
+                    extra = {"obligation_id": oid,
+                             "obligation_status": "OPEN",
+                             "settlement_kind": "OPENING"}
+                elif category == "OPENING_REMITTANCE_UNKNOWN":
+                    # Section 12.2 matrix row "in-flight, not yet
+                    # confirmed": obligation UNKNOWN + frozen, with
+                    # the debit evidence status classified from the
+                    # opening record (never uniformly UNKNOWN).
+                    evidence_status = item.get(
+                        "debit_evidence_status") or "UNVERIFIABLE"
+                    if evidence_status not in (
+                            "DEBIT_CONFIRMED", "DEBIT_NOT_CONFIRMED",
+                            "UNVERIFIABLE"):
+                        invalid("debit_evidence_status が正しく"
+                                "ありません")
+                    dest, snap = opening_destination(item)
+                    settlement_id = opening_settlement(
+                        item, key,
+                        "期初移行：送金処理中未確認款（§12.2）。"
+                        "義務は UNKNOWN として凍結します")
+                    oid = insert(db, actor, "remittance_obligations",
+                                 dict(
+                        settlement_id=settlement_id,
+                        payee_destination_id=int(dest["id"]),
+                        destination_snapshot=json.dumps(
+                            snap, ensure_ascii=False),
+                        amount=amount, status="UNKNOWN",
+                        debit_evidence_status=evidence_status,
+                        fund_account_id=item.get("fund_account_id"),
+                        idempotency_key=f"remit-obligation:"
+                                        f"{settlement_id}",
+                        frozen_at=datetime.utcnow(),
+                        migration_batch_id=batch_id))
+                    if item.get("attempt_amount") or \
+                            item.get("bank_debit_date"):
+                        insert(db, actor, "remittance_attempts", dict(
+                            obligation_id=oid, attempt_seq=1,
+                            attempt_amount=int(
+                                item.get("attempt_amount") or amount),
+                            bank_debit_date=_check_date(
+                                item["bank_debit_date"],
+                                "bank_debit_date")
+                            if item.get("bank_debit_date") else None,
+                            accounting_month=_month_of(_today_jst())))
+                    target_type, target_id = ("owner_settlements",
+                                              settlement_id)
+                    extra = {"obligation_id": oid,
+                             "obligation_status": "UNKNOWN",
+                             "debit_evidence_status": evidence_status}
+                elif category == "OPENING_PAYMENT":
+                    # Unallocated opening receipts: the payment
+                    # fact only; cash is NOT re-booked (it is part
+                    # of the opening balance breakdown).
+                    account = get(db, "fund_accounts",
+                                  int(item["fund_account_id"]),
+                                  lock=True)
+                    target_id = insert(db, actor, "payments", dict(
+                        payment_code=f"BP-OPEN-"
+                                     f"{_uuid_b4.uuid4().hex[:8]}",
+                        received_date=_check_date(
+                            item["received_date"], "received_date")
+                        if item.get("received_date") else _today_jst(),
+                        amount=amount,
+                        payer_name=item.get("payer_name") or "",
+                        payer_party_id=item.get("payer_party_id"),
+                        payment_source="BANK_TRANSFER",
+                        fund_account_id=int(account["id"]),
+                        management_contract_id=item.get(
+                            "management_contract_id"),
+                        external_reference=item.get(
+                            "external_reference"),
+                        idempotency_key=f"opening:{key}",
+                        status="UNALLOCATED", source_type="OPENING",
+                        notes=json.dumps(
+                            {"source": "OPENING_IMPORT",
+                             "source_identity_key": key},
+                            ensure_ascii=False),
+                        migration_batch_id=batch_id))
+                    target_type = "payments"
+                elif category == "OPENING_DEPOSIT":
+                    # Deposits held: the deposit fact only (the
+                    # cash attribution is inside OPENING_BALANCE).
+                    target_id = insert(db, actor, "deposits", dict(
+                        lease_id=int(item["lease_id"]),
+                        management_contract_id=int(
+                            item["management_contract_id"]),
+                        custodian_type=item.get("custodian_type")
+                        or "COMPANY",
+                        agreed_amount=amount, received_amount=amount,
+                        refunded_amount=0, transferred_amount=0,
+                        status="HELD"))
+                    target_type = "deposits"
+                elif category == "OPENING_ADVANCE":
+                    # Unrecovered advances: dual amounts kept
+                    # independent (historical paid vs opening
+                    # receivable); NO new ledger entry.
+                    hist = int(item.get("historical_paid_amount")
+                               or amount)
+                    recv = int(item.get(
+                        "opening_receivable_amount") or amount)
+                    contract = get(db, "management_contracts",
+                                   int(item["management_contract_id"]))
+                    exp_item = insert(db, actor, "expense_items", dict(
+                        source_type="MANUAL",
+                        source_reference=f"opening:{key}",
+                        management_contract_id=int(contract["id"]),
+                        description=item.get("description")
+                        or "期初未回收立替",
+                        amount=hist, tax_amount=0,
+                        incurred_month=_month_of(_today_jst()),
+                        incurred_date=_today_jst(),
+                        confirmed_at=datetime.utcnow(),
+                        confirmed_by=actor.user_id, status="CONFIRMED",
+                        migration_batch_id=batch_id))
+                    liab = insert(db, actor, "expense_liabilities",
+                                  dict(
+                        expense_item_id=exp_item,
+                        cost_bearer_type="OWNER", amount=hist,
+                        tax_amount=0))
+                    target_id = insert(db, actor, "expense_payments",
+                                       dict(
+                        expense_item_id=exp_item, liability_id=liab,
+                        paid_date=_today_jst(), paid_amount=hist,
+                        payer_fund_source=item.get(
+                            "payer_fund_source") or "COMPANY_FUNDS",
+                        fund_account_id=item.get("fund_account_id"),
+                        payee_party_id=int(
+                            item.get("payee_party_id")
+                            or contract["payee_party_id"]),
+                        entry_kind="OPENING_TAKEN_OVER",
+                        historical_paid_amount=hist,
+                        opening_receivable_amount=recv,
+                        idempotency_key=f"opening:{key}",
+                        accounting_month=_month_of(_today_jst()),
+                        migration_batch_id=batch_id))
+                    target_type = "expense_payments"
+                    extra = {"historical_paid_amount": hist,
+                             "opening_receivable_amount": recv,
+                             "liability_id": liab}
+                elif category == "OPENING_FEE_ACCRUAL":
+                    # Carried-over undeducted management fee: an
+                    # OPENING accrual root sharing the normal root
+                    # identity (contract, period, fee_item).
+                    contract = get(db, "management_contracts",
+                                   int(item["management_contract_id"]))
+                    period = _check_month(item["period_month"],
+                                          "period_month")
+                    fee_item_name = item.get("fee_item") \
+                        or "MANAGEMENT_FEE"
+                    plan_id = item.get("fee_plan_id")
+                    terms_version = item.get(
+                        "contract_terms_version") or 1
+                    if not plan_id:
+                        tv = db.execute(
+                            """SELECT terms_version, terms_snapshot
+                               FROM contract_terms_versions
+                               WHERE tenant_id=? AND contract_id=?
+                               ORDER BY terms_version DESC LIMIT 1""",
+                            (TENANT_ID, contract["id"])).fetchone()
+                        if tv is not None:
+                            terms_version = int(tv["terms_version"])
+                            plan_id = (_json_of(
+                                tv["terms_snapshot"], {}) or {}).get(
+                                    "fee_plan_id")
+                    if not plan_id:
+                        invalid("期初管理費には fee_plan_id が必要です")
+                    target_id = insert(
+                        db, actor, "management_fee_accruals", dict(
+                        management_contract_id=int(contract["id"]),
+                        period_month=period,
+                        posted_month=_month_of(_today_jst()),
+                        fee_item=fee_item_name,
+                        accrual_kind="ORIGINAL",
+                        basis_type=item.get("basis_type")
+                        or "CONTRACT_RENT",
+                        basis_amount=amount,
+                        basis_detail=json.dumps(
+                            {"source": "OPENING_IMPORT",
+                             "source_identity_key": key,
+                             "source_settlement_ref": item.get(
+                                 "source_settlement_ref")},
+                            ensure_ascii=False),
+                        contract_terms_version=int(terms_version),
+                        fee_plan_id=int(plan_id),
+                        fee_plan_version=int(
+                            item.get("fee_plan_version") or 1),
+                        rate_snapshot=item.get("rate") or "0",
+                        tax_rate_snapshot=item.get("tax_rate") or "0",
+                        tax_inclusive_snapshot=1,
+                        included_charge_types_snapshot=json.dumps(
+                            ["RENT"]),
+                        rounding_snapshot="FLOOR",
+                        minimum_fee_snapshot=0, accrued_amount=amount,
+                        tax_amount=int(item.get("tax_amount") or 0),
+                        idempotency_key=f"opening:{contract['id']}:"
+                                        f"{period}:{fee_item_name}",
+                        status="ACCRUED",
+                        migration_batch_id=batch_id))
+                    target_type = "management_fee_accruals"
+                elif category in ("OPENING_PAYABLE",
+                                  "OPENING_PAYABLE_DEDUCTED"):
+                    # Confirmed unpaid repairs: items+liabilities;
+                    # the deducted variant also carries its
+                    # reservation (migration_item_id linked below).
+                    exp_item = insert(db, actor, "expense_items", dict(
+                        source_type="MANUAL",
+                        source_reference=f"opening:{key}",
+                        management_contract_id=int(
+                            item["management_contract_id"]),
+                        description=item.get("description")
+                        or "期初已確認未付修繕費",
+                        amount=amount, tax_amount=int(
+                            item.get("tax_amount") or 0),
+                        incurred_month=_month_of(_today_jst()),
+                        incurred_date=_today_jst(),
+                        confirmed_at=datetime.utcnow(),
+                        confirmed_by=actor.user_id, status="CONFIRMED",
+                        migration_batch_id=batch_id))
+                    liab = insert(db, actor, "expense_liabilities",
+                                  dict(
+                        expense_item_id=exp_item,
+                        cost_bearer_type="OWNER", amount=amount,
+                        tax_amount=int(item.get("tax_amount") or 0)))
+                    target_type, target_id = "expense_items", exp_item
+                    extra = {"liability_id": liab}
+                    if category == "OPENING_PAYABLE_DEDUCTED":
+                        pending_reservation = liab
+                elif category == "UNRESOLVED":
+                    # Unfinished adjustments / anomalies: the
+                    # landing IS the item row itself (never
+                    # silently dropped, never fictionalised).
+                    _reg = db.execute(
+                        """SELECT * FROM migration_batch_items
+                           WHERE tenant_id=? AND batch_id=?
+                             AND root_identity_key=?""",
+                        (TENANT_ID, batch_id, key)).fetchone()
+                    uid = int(_reg["id"])
+                    update(db, actor, "migration_batch_items", _reg,
+                           {"failure_reason": item.get("reason")
+                            or "未完調整・異常事項（§12.2）",
+                            "follow_up_due": _check_date(
+                                item["follow_up_due"], "follow_up_due")
+                            if item.get("follow_up_due") else None})
+                    unresolved.append(
+                        {"source_identity_key": key, "item_id": uid,
+                         "amount": amount})
+                    continue
+                else:
+                    invalid(f"未対応の object_category: {category}")
+            except HTTPException:
+                # M-32: NO per-row capture-and-continue. Any
+                # blocker aborts the WHOLE posting; the enclosing
+                # transaction rolls back and nothing is booked.
+                raise
+            _reg = db.execute(
+                """SELECT * FROM migration_batch_items
+                   WHERE tenant_id=? AND batch_id=?
+                     AND root_identity_key=?""",
+                (TENANT_ID, batch_id, key)).fetchone()
+            item_id = int(_reg["id"])
+            update(db, actor, "migration_batch_items", _reg,
+                   {"target_entity_type": target_type,
+                    "target_entity_id": target_id,
+                    "posted_amount": amount, "result": "POSTED"})
+            if pending_reservation is not None:
+                # Deducted-unpaid row: the reservation points back
+                # at THIS migration item (section 12.2).
+                insert(db, actor, "expense_reservations", dict(
+                    liability_id=int(pending_reservation),
+                    settlement_id=None, settlement_line_id=None,
+                    migration_item_id=item_id,
+                    reserved_amount=amount, status="ACTIVE"))
+            posted.append({"source_identity_key": key,
+                           "item_id": item_id,
+                           "object_category": category,
+                           "target": f"{target_type}:{target_id}",
+                           "amount": amount,
+                           "is_opening_fact": True, **extra})
+        audit103(db, actor, "g103.opening_imports.create",
+                 "migration_batches", batch_id,
+                 note=f"posted:{len(posted)} dup:{len(duplicates)} "
+                      f"blocked:{len(blocked_items)} "
+                      f"unresolved:{len(unresolved)}")
+        # Gate G1-B reconciliation split (B5): cash is ONLY the
+        # OPENING_BALANCE rows; obligations and receivables are
+        # reconciled by count + amount and never summed into cash.
+        by_category = {}
+        for entry in posted:
+            bucket = by_category.setdefault(
+                entry["object_category"], {"count": 0, "amount": 0})
+            bucket["count"] += 1
+            bucket["amount"] += entry["amount"]
+        obligation_entries = [e for e in posted
+                              if e.get("obligation_id")]
+        _batch_row = get(db, "migration_batches", batch_id, lock=True)
+        update(db, actor, "migration_batches", _batch_row,
+               {"status": "POSTED", "posted_by": actor.user_id,
+                "reconciled_by": actor.user_id})
+        return {"batch_id": batch_id, "posted": posted,
+                "duplicates": duplicates, "blocked": blocked_items,
+                "unresolved": unresolved,
+                "totals": {
+                    "posted_count": len(posted),
+                    "posted_amount": sum(p["amount"] for p in posted),
+                    "duplicate_count": len(duplicates),
+                    "blocked_count": len(blocked_items),
+                    "unresolved_count": len(unresolved),
+                    "by_category": by_category,
+                    "cash_amount": by_category.get(
+                        "OPENING_BALANCE", {}).get("amount", 0),
+                    "obligation_count": len(obligation_entries),
+                    "obligation_amount": sum(
+                        e["amount"] for e in obligation_entries)},
+                "note": "期初残高（現金）は OPENING_BALANCE 事実にのみ"
+                        "着地します。義務類は件数・金額のみ照合し、"
+                        "現金と合算しません（Gate G1-B）"}
+
 
     # ---- F: limited identity correction ---------------------------------
     @router.post("/fund-accounts/{row_id}/identity-correction")
@@ -9497,6 +11821,25 @@ def register_g103_routes(app, connect, require_actor, audit,
         values = body_of(payload, ("state", "first_month", "reason",
                                    "management_contract_id", "period_month"),
                          required=("state",))
+
+        def dual_check_failure(db, contract_id, check_month):
+            """Section 7.4 dual-calculation check for one contract x
+            month. Returns a failure description, or None on match.
+            Any inability to compute is a failure (fail-closed)."""
+            try:
+                computed = compute_settlement103(
+                    db, int(contract_id), check_month)
+                legacy, legacy_error = legacy_f03_payable(
+                    db, int(contract_id), check_month)
+            except HTTPException as error:
+                return f"二重計算照合を実行できません（{error.detail}）"
+            if legacy is None:
+                return legacy_error or "現行直算を取得できません"
+            if computed["totals"]["payable_amount"] != legacy["payable"]:
+                return (f"new={computed['totals']['payable_amount']} "
+                        f"legacy={legacy['payable']}")
+            return None
+
         def operation(db):
             current = cutover_state(db, domain)
             target = values["state"]
@@ -9504,28 +11847,80 @@ def register_g103_routes(app, connect, require_actor, audit,
                 conflict(f"切替状態は {current} から {target} へ遷移できません")
             if target == "ACTIVATED" and not values.get("first_month"):
                 invalid("有効化には切替首月（first_month）が必要です")
-            if target == "ACTIVATED" and values.get("management_contract_id"):
+            contract_id = values.get("management_contract_id")
+            if target == "ACTIVATED" and contract_id:
+                # M-10 (section 12.1 compatibility matrix): the domain
+                # state is the UPPER gate. A contract-scoped dual-check
+                # can only earn that contract a READY marker; it must
+                # never write the domain-global ACTIVATED state, and
+                # the global state is returned unchanged.
                 if not values.get("reason"):
                     invalid("契约単位の有効化には理由（reason）が必要です")
                 check_month = _check_month(
                     values.get("period_month") or values["first_month"],
                     "period_month")
-                computed = compute_settlement103(
-                    db, int(values["management_contract_id"]), check_month)
-                legacy, legacy_error = legacy_f03_payable(
-                    db, int(values["management_contract_id"]), check_month)
-                if legacy is None or computed["totals"]["payable_amount"] \
-                        != legacy["payable"]:
+                failure = dual_check_failure(db, contract_id, check_month)
+                if failure is not None:
+                    blocked(["二重計算照合が未解消のため ACTIVATED に"
+                             "できません（§7.4/§12）: " + failure])
+                insert(db, actor, "g103_cutover_transitions", dict(
+                    domain=domain,
+                    scope_ref=f"contract:{contract_id}",
+                    from_state=current, to_state="READY",
+                    reason=values.get("reason"), actor_id=actor.user_id,
+                    first_month=check_month))
+                audit103(db, actor, "g103.cutover.contract_ready",
+                         "system_configs", None,
+                         note=f"{domain}: contract {contract_id} READY "
+                              f"(global state unchanged: {current}) "
+                              f"reason:{values.get('reason')}")
+                return {"domain": domain, "state": current,
+                        "contract_state": "READY",
+                        "management_contract_id": int(contract_id),
+                        "first_month": values.get("first_month"),
+                        "reason": values.get("reason"),
+                        "actor_id": actor.user_id}
+            verified_ids = None
+            if target == "ACTIVATED":
+                # M-10: a global ACTIVATED must be backed by
+                # global-scope evidence. Omitting the contract id
+                # widens the dual-check gate to the whole domain
+                # scope -- every contract whose settlement the formal
+                # engine finalized in the check month must reproduce
+                # the legacy F03 payable under the new model
+                # (section 7.4). It no longer skips the gate.
+                check_month = _check_month(
+                    values.get("period_month") or values["first_month"],
+                    "period_month")
+                # Scope: settlements the formal engine itself
+                # finalized in the check month (a real calculation
+                # snapshot is present). Synthetic or legacy-imported
+                # rows without an engine snapshot are pre-cutover
+                # history, not dual-check candidates.
+                verified_ids = [int(r["management_contract_id"]) for r in
+                                db.execute(
+                                    """SELECT DISTINCT management_contract_id
+                                       FROM owner_settlements
+                                       WHERE tenant_id=?
+                                         AND settlement_month=?
+                                         AND status='FINALIZED'
+                                         AND calculation_snapshot IS NOT NULL
+                                         AND JSON_LENGTH(
+                                               calculation_snapshot) > 0""",
+                                    (TENANT_ID, check_month)).fetchall()]
+                failures = []
+                for cid in verified_ids:
+                    failure = dual_check_failure(db, cid, check_month)
+                    if failure is not None:
+                        failures.append(f"契约 {cid}: {failure}")
+                if failures:
                     blocked(["二重計算照合が未解消のため ACTIVATED に"
                              "できません（§7.4/§12）: "
-                             + (legacy_error or
-                                f"new={computed['totals']['payable_amount']} "
-                                f"legacy={legacy['payable']}")])
+                             + "／".join(failures)])
             insert(db, actor, "g103_cutover_transitions", dict(
                 domain=domain,
-                scope_ref=(f"contract:{values['management_contract_id']}"
-                           if values.get("management_contract_id")
-                           else "global"),
+                scope_ref=(f"contract:{contract_id}"
+                           if contract_id else "global"),
                 from_state=current, to_state=target,
                 reason=values.get("reason"), actor_id=actor.user_id,
                 first_month=_check_month(values["first_month"],
@@ -9545,11 +11940,16 @@ def register_g103_routes(app, connect, require_actor, audit,
                      json.dumps(values["first_month"])))
             audit103(db, actor, "g103.cutover.transition", "system_configs",
                      None, note=f"{domain}: {current} -> {target} "
-                                f"reason:{values.get('reason')}")
-            return {"domain": domain, "state": target,
-                    "first_month": values.get("first_month"),
-                    "reason": values.get("reason"),
-                    "actor_id": actor.user_id}
+                                f"reason:{values.get('reason')}"
+                                + (f" verified_contracts:{verified_ids}"
+                                   if verified_ids is not None else ""))
+            result = {"domain": domain, "state": target,
+                      "first_month": values.get("first_month"),
+                      "reason": values.get("reason"),
+                      "actor_id": actor.user_id}
+            if verified_ids is not None:
+                result["verified_contract_ids"] = verified_ids
+            return result
         return write(operation)
 
 
