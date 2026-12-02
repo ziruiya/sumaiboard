@@ -132,11 +132,25 @@ status, body = import_lines([{
     "actual_amount": 60000, "debit_confirmed": False}])
 check("RW2-M05a SUCCEEDED without a confirmed debit is refused",
       status == 422, str(status) + str(body)[:200])
+# RW-7 correction (GPT R2 M-05 ruling): an actual debit ABOVE the
+# attempt amount is a real bank fact and MUST be recorded (the
+# obligation then freezes under section 8.7); the RW-2-era refusal
+# expectation is superseded. Exercised on a throwaway obligation so
+# the qualification scenario below keeps its resultless attempt.
+_cx, stl_x, _bx = build_finalized_settlement(
+    "RW2X", 10000, month="2027-05-01", pay_date="2027/05/17",
+    account_id=account_id, profile_id=profile_id)
+ob_x = obligation_of(stl_x)
+status, batch_x = draft(ob_x["id"])
+attempt_x = batch_x["lines"][0]["id"]
 status, body = import_lines([{
-    "attempt_id": attempt_b, "result": "SUCCEEDED",
-    "actual_amount": 60001, "debit_confirmed": True}])
-check("RW2-M05b SUCCEEDED above the attempt amount is refused",
-      status == 422, str(status) + str(body)[:200])
+    "attempt_id": attempt_x, "result": "SUCCEEDED",
+    "actual_amount": 10001, "debit_confirmed": True}])
+check("RW2-M05b SUCCEEDED above the attempt amount is RECORDED "
+      "and freezes the obligation (R2 M-05; was: refused)",
+      status == 201
+      and obligation_of(stl_x)["frozen_at"] is not None,
+      str(status) + str(body)[:200])
 status, body = import_lines([{
     "attempt_id": attempt_b, "result": "SUCCEEDED",
     "actual_amount": "60000", "debit_confirmed": True}])

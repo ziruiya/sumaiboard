@@ -359,8 +359,9 @@ def obligation_of(settlement_id):
     return None
 
 
-def import_result(lines, evidence_type="BANK_RESULT_FILE"):
-    status, body = finance.call("POST", f"{G103}/remittance-results/import", {
+def import_result(lines, evidence_type="BANK_RESULT_FILE", client=None):
+    caller = client if client is not None else finance
+    status, body = caller.call("POST", f"{G103}/remittance-results/import", {
         "evidence_type": evidence_type, "lines": lines})
     assert status == 201, (status, body)
     return body
