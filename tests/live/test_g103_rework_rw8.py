@@ -728,7 +728,7 @@ def bridge_confirm(account, month, item, statement_delta=0):
 
 # classic: OUT leg booked in the ledger, no bank evidence yet.
 t1 = make_transfer8(5000, "rw8-xfer-t1")
-status, body = finance.call("POST", f"{G103}/transfers/{t1}/legs", {
+status, body = exec1.call("POST", f"{G103}/transfers/{t1}/legs", {
     "leg": "OUT", "funds_date": "2028-05-10",
     "evidence_file_id": evidence_file,
     # RW-10 (M-02, OPTION_C) fixture adaptation: the in-transit leg
@@ -787,6 +787,9 @@ check("RW8-M20c on the source account of an IN-first transfer, "
 # computation -- a scoped contract whose facts diverge after its
 # READY was earned blocks the global ACTIVATED.
 # =====================================================================
+# September contains unrelated RW7 and RW8 synthetic settlements with
+# empty calculation snapshots. Run the READY recheck in its own month.
+check_month = "2028-10-01"
 match_cid = None
 for cid in sql("SELECT DISTINCT management_contract_id "
                "FROM owner_settlements LIMIT 60").split("\n"):
@@ -795,7 +798,7 @@ for cid in sql("SELECT DISTINCT management_contract_id "
     s, b = finance.call(
         "GET", f"{G103}/settlements-dual-check"
                f"?management_contract_id={cid}"
-               "&period_month=2028-09-01")
+               f"&period_month={check_month}")
     if s == 200 and b.get("match"):
         match_cid = int(cid)
         break
@@ -804,9 +807,9 @@ check("RW8-M10a a dual-check-matching contract is found for the "
 sql("""UPDATE system_configs SET value_json='"READY"'
        WHERE config_key='cutover_state:remittance'""")
 status, body = exec1.call("POST", f"{G103}/cutover/remittance/state", {
-    "state": "ACTIVATED", "first_month": "2028-09-01",
+    "state": "ACTIVATED", "first_month": check_month,
     "reason": "RW8 M-10 READY scope", "management_contract_id": match_cid,
-    "period_month": "2028-09-01"})
+    "period_month": check_month})
 check("RW8-M10b the contract earns its READY marker by computation",
       status == 200 and body.get("contract_state") == "READY",
       str(status) + str(body)[:200])
@@ -814,20 +817,20 @@ template_v = int(sql("SELECT id FROM contract_terms_versions "
                      f"WHERE contract_id={match_cid} "
                      "ORDER BY id LIMIT 1"))
 poison_v = clone_row("contract_terms_versions", template_v, {
-    "terms_version": "99", "effective_from": "'2028-08-01'",
+    "terms_version": "99", "effective_from": f"'{check_month}'",
     "effective_to": "NULL", "version_status": "'EFFECTIVE'",
     "supersedes_version_id": "NULL", "source_amendment_id": "NULL"},
     f"contract_id={match_cid} AND terms_version=99")
 status, body = exec1.call("POST", f"{G103}/cutover/remittance/state", {
-    "state": "ACTIVATED", "first_month": "2028-09-01",
-    "reason": "RW8 M-10 poisoned scope", "period_month": "2028-09-01"})
+    "state": "ACTIVATED", "first_month": check_month,
+    "reason": "RW8 M-10 poisoned scope", "period_month": check_month})
 check("RW8-M10c with the scoped contract's facts poisoned after "
       "READY, the global ACTIVATED is blocked by the gate",
       status == 422, str(status) + str(body)[:240])
 sql(f"DELETE FROM contract_terms_versions WHERE id={poison_v}")
 status, body = exec1.call("POST", f"{G103}/cutover/remittance/state", {
-    "state": "ACTIVATED", "first_month": "2028-09-01",
-    "reason": "RW8 M-10 verified scope", "period_month": "2028-09-01"})
+    "state": "ACTIVATED", "first_month": check_month,
+    "reason": "RW8 M-10 verified scope", "period_month": check_month})
 check("RW8-M10d with the scope verified again, the global "
       "ACTIVATED passes and records the verified contract set",
       status == 200

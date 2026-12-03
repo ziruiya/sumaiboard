@@ -49,7 +49,7 @@ def leg(tid, which):
     # confirmer (user 4, executive; the registrant is finance user 3)
     # confirms the leg's structured fact, bound to evidence file 1.
     # The business expectations of M18a/d are unchanged.
-    return finance.call("POST", f"{G103}/transfers/{tid}/legs", {
+    return exec1.call("POST", f"{G103}/transfers/{tid}/legs", {
         "leg": which, "funds_date": "2027-02-15", "evidence_file_id": 1,
         "fact_confirmation": {
             "confirmer_user_id": 4,

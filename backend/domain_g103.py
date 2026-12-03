@@ -88,7 +88,8 @@ def _check_month(value, field):
 
 
 def register_g103_routes(app, connect, require_actor, audit,
-                         normalize_role=None, step_up_check=None):
+                         normalize_role=None, step_up_check=None, *,
+                         verify_audit_chain):
     def role_of(actor):
         if normalize_role is not None:
             return normalize_role(actor.account_role)
@@ -260,34 +261,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                      json.dumps(detail, ensure_ascii=False, default=str))
 
     def manual_fact_confirmations(db):
-        """RW-10 (M-02, OPTION_C): structured manual fact confirmations
-        recorded for transfer legs, read back from the audit trail
-        (precedent: _rejected_fingerprints). Each entry is the parsed
-        confirmation note: WHO confirmed WHICH leg's structured fact
-        (account / direction / amount / funds_date / fact_ref), bound
-        to its evidence file. The fund-fact identity -- never the
-        file id -- is the anti-duplicate key: one aggregate file may
-        prove several distinct facts, and one fact may not be booked
-        twice through different files or instructions."""
-        rows = db.execute(
-            """SELECT reason FROM audit_events
-               WHERE action='g103.transfers.manual_fact_confirmed'""",
-            ()).fetchall()
-        entries = []
-        for row in rows:
-            try:
-                detail = json.loads(row["reason"] or "{}")
-                note = json.loads(detail.get("note") or "{}")
-            except (TypeError, ValueError):
-                continue
-            if isinstance(note, dict) and note.get("fact_identity"):
-                entries.append(note)
-        return entries
-
-    def manual_fact_identity(account_id, direction, amount, funds_date,
-                             fact_ref):
-        return (f"{account_id}:{direction}:{int(amount)}:"
-                f"{funds_date}:{fact_ref}")
+        """Read manual confirmations only after verifying their audit chain."""
+        rows = verify_audit_chain(
+            db, action="g103.transfers.manual_fact_confirmed")
+        return [
+            (row["object_id"], json.loads(json.loads(row["reason"])["note"]))
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------
     # Section 2.3: derived balances (never stored as a writable field).
@@ -1184,17 +1164,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                 # bank reference) must be MATCHED to that booking,
                 # never booked a second time through this entrance.
                 if bank_txn["bank_transaction_ref"]:
-                    for _mnote in manual_fact_confirmations(db):
-                        if _mnote.get("expected_bank_ref") == \
-                                bank_txn["bank_transaction_ref"] and \
-                                int(_mnote.get("account_id", -1)) == \
-                                account_id and \
-                                _mnote.get("direction") == \
-                                expected_direction and \
-                                int(_mnote.get("amount", -1)) == \
-                                int(bank_txn["amount"]) and \
-                                _mnote.get("funds_date") == \
-                                str(bank_txn["transaction_date"]):
+                    for _, note in manual_fact_confirmations(db):
+                        if (note.get("expected_bank_ref") == bank_txn["bank_transaction_ref"]
+                                and note["account_id"] == account_id):
                             blocked(["銀行事実は既に人工確認済みの在途腿"
                                      "として記帳されています（銀行事実"
                                      "の到達は突合であり、再記帳は"
@@ -1224,37 +1196,30 @@ def register_g103_routes(app, connect, require_actor, audit,
                 if _ev_file.get("status") != "ACTIVE":
                     blocked(["証拠ファイルが有効（ACTIVE）では"
                              "ありません"])
+                if bank_txn is not None and not statement_contains_fact(
+                        db, int(_ev_file["id"]), int(bank_txn["id"])):
+                    blocked(["証拠ファイルがこの振替腿の銀行事実と一致しません"])
                 if bank_txn is None:
                     # RW-10 (M-02, OPTION_C -- GPT R2-RW9 ruling):
-                    # the manual-file evidence path. A file's mere
-                    # existence + ACTIVE status proves NO cash fact.
-                    # An AUTHORIZED person must confirm the actual leg
-                    # fact in structured form, bound to the registered
-                    # leg content and to this evidence file; the
-                    # confirmation is validated against the leg and
-                    # recorded in the audit trail on success. The file
-                    # itself is NOT required to be machine-parseable,
-                    # and one aggregate file may prove several facts.
+                    # The authenticated finance principal submits the
+                    # structured confirmation of the instruction created
+                    # by the registrant. The audit event carries both
+                    # identities and binds the confirmation to this leg
+                    # and its evidence file.
                     conf = values.get("fact_confirmation")
                     if not isinstance(conf, dict):
                         blocked(["人工ファイル証拠による発生登記には、"
                                  "権限者による構造化した事実確認"
                                  "（fact_confirmation）が必須です"])
-                    confirmer_id = conf.get("confirmer_user_id")
-                    if not _is_int(confirmer_id):
-                        blocked(["事実確認には確認者"
-                                 "（confirmer_user_id）が必要です"])
-                    confirmer = db.execute(
-                        "SELECT role FROM users WHERE id=?",
-                        (confirmer_id,)).fetchone()
-                    if confirmer is None or NORMALIZED_ROLES.get(
-                            confirmer["role"],
-                            confirmer["role"]) not in (
-                            "executive", "hq_finance"):
-                        blocked(["事実確認者は権限のある役職"
-                                 "（executive / hq_finance）でなければ"
-                                 "なりません"])
-                    if confirmer_id == actor.user_id:
+                    confirmer_id = actor.user_id
+                    if "confirmer_user_id" in conf and (
+                            not _is_int(conf["confirmer_user_id"])
+                            or conf["confirmer_user_id"] != confirmer_id):
+                        blocked(["事実確認者が認証済みの利用者と一致しません"])
+                    if "confirmer_role" in conf and (
+                            conf["confirmer_role"] != role_of(actor)):
+                        blocked(["事実確認者の役職が認証済みの役職と一致しません"])
+                    if confirmer_id == instruction["created_by"]:
                         blocked(["事実確認は登記者本人ではできません"
                                  "（権限者による別人の確認が必要です）"])
                     fact_ref = conf.get("fact_ref")
@@ -1273,14 +1238,12 @@ def register_g103_routes(app, connect, require_actor, audit,
                         blocked(["構造化した事実確認の内容が登記する腿の"
                                  "事実（口座・方向・金額・資金日・証拠"
                                  "ファイル）と一致しません"])
-                    identity = manual_fact_identity(
-                        account_id, leg, int(instruction["amount"]),
-                        str(funds_date), fact_ref)
-                    for _mnote in manual_fact_confirmations(db):
-                        if _mnote.get("fact_identity") == identity:
-                            blocked(["同一の資金事実は既に記帳されて"
-                                     "います（ファイルや指示を変えても"
-                                     "再記帳はできません）"])
+                    # The persisted instruction and its leg identify a
+                    # manual fact. A wrapper can refer to the original but
+                    # cannot create a confirmation on its behalf.
+                    source_id = conf.get("source_instruction_id", row_id)
+                    if not _is_int(source_id):
+                        blocked(["source_instruction_id が正しくありません"])
                     expected_bank_ref = conf.get("expected_bank_ref")
                     if expected_bank_ref is not None:
                         if not isinstance(expected_bank_ref, str) or \
@@ -1288,6 +1251,19 @@ def register_g103_routes(app, connect, require_actor, audit,
                                 len(expected_bank_ref) > 200:
                             blocked(["expected_bank_ref が正しく"
                                      "ありません"])
+                        expected_bank_ref = expected_bank_ref.strip()
+                    for confirmed_id, note in manual_fact_confirmations(db):
+                        same_instruction_leg = (
+                            confirmed_id == source_id and note["leg"] == leg)
+                        same_bank_fact = (
+                            expected_bank_ref is not None
+                            and note.get("expected_bank_ref") == expected_bank_ref
+                            and note["account_id"] == account_id)
+                        if same_instruction_leg or same_bank_fact:
+                            blocked(["同一の資金事実は既に記帳されています"])
+                    if source_id != row_id:
+                        blocked(["事実確認は資金事実の元の振替指示に登記してください"])
+                    if expected_bank_ref is not None:
                         _prior = db.execute(
                             """SELECT * FROM bank_transactions
                                WHERE tenant_id=? AND fund_account_id=?
@@ -1302,13 +1278,17 @@ def register_g103_routes(app, connect, require_actor, audit,
                                      "事実に消費されています"])
                     manual_confirmation = dict(
                         instruction_id=row_id, leg=leg,
+                        counterparty_account_id=(instruction["to_account_id"]
+                                                 if leg == "OUT" else
+                                                 instruction["from_account_id"]),
                         account_id=account_id, direction=leg,
                         amount=int(instruction["amount"]),
                         funds_date=str(funds_date), fact_ref=fact_ref,
-                        fact_identity=identity,
+                        fact_identity=f"transfer:{row_id}:{leg}",
                         evidence_file_id=values["evidence_file_id"],
                         confirmer_user_id=confirmer_id,
-                        registered_by=actor.user_id,
+                        registered_by=instruction["created_by"],
+                        confirmer_role=role_of(actor),
                         expected_bank_ref=expected_bank_ref)
             amount = int(instruction["amount"])
             contract_id = instruction["management_contract_id"]
@@ -1405,10 +1385,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                      idempotency_key=instruction["idempotency_key"],
                      note=f"leg:{leg}")
             if manual_confirmation is not None:
-                # RW-10 (M-02, OPTION_C): the structured confirmation
-                # itself is the audit record -- who confirmed, when,
-                # and which leg fact (account / direction / amount /
-                # funds_date / fact_ref), bound to the evidence file.
+                # Append the authenticated confirmation to the audit
+                # chain in the same transaction as the posting.
                 manual_confirmation["confirmed_at"] = \
                     datetime.utcnow().isoformat()
                 audit103(db, actor,
@@ -1626,6 +1604,19 @@ def register_g103_routes(app, connect, require_actor, audit,
                     "います（統一資金身份主張・M-40）")
         return txn
 
+    def statement_contains_fact(db, file_id, txn_id):
+        return txn_id is not None and db.execute(
+            """SELECT f.id FROM bank_statement_files f
+               JOIN bank_statement_lines l
+                 ON l.tenant_id=f.tenant_id AND l.statement_file_id=f.id
+               JOIN bank_transaction_sources s
+                 ON s.tenant_id=l.tenant_id AND s.statement_line_id=l.id
+               WHERE f.tenant_id=? AND f.file_id=?
+                 AND f.status='CONFIRMED' AND s.bank_transaction_id=?
+               LIMIT 1""",
+            (TENANT_ID, file_id, txn_id)).fetchone() is not None
+
+
     def bridge_fact_signed(db, account, row, item):
         """M-20 (spec 2.4 / R3-01): re-derive a bridge item's signed
         amount from the REAL fact -- account ownership, amount cap,
@@ -1653,7 +1644,8 @@ def register_g103_routes(app, connect, require_actor, audit,
         if stored:
             if db.execute(
                     "SELECT id FROM stored_files WHERE tenant_id=? "
-                    "AND id=?", (TENANT_ID, int(stored.group(1)))
+                    "AND id=? AND status='ACTIVE'",
+                    (TENANT_ID, int(stored.group(1)))
                     ).fetchone() is None:
                 return 0, "橋接項目の証拠ファイルが存在しません"
         elif bank_txn_id_of_ref(evidence) is None:
@@ -1690,6 +1682,9 @@ def register_g103_routes(app, connect, require_actor, audit,
             # bridge item must be THAT fact itself -- a different
             # real transaction of the same account proves a
             # different fund fact, not this one.
+            if stored and not statement_contains_fact(
+                    db, int(stored.group(1)), fact["id"]):
+                return 0, "橋接項目の証拠ファイルが銀行事実と一致しません"
             _ev_id = bank_txn_id_of_ref(evidence)
             if _ev_id is not None and _ev_id != int(fact["id"]):
                 return 0, ("橋接項目の証拠銀行取引が橋接事実本人と"
@@ -1738,77 +1733,50 @@ def register_g103_routes(app, connect, require_actor, audit,
         if not _out_by_eom and not _in_by_eom:
             return 0, ("橋接項目の振替は対象月末時点でどちらの腿も"
                        "発生していません")
-        # RW-9 (M-20): the bridge evidence must be bound to THIS
-        # transfer's actual fund fact -- a banktxn evidence must be
-        # one of the legs' own bank transactions; a stored-file
-        # evidence must be a leg's own evidence file or a bank
-        # statement file. An unrelated real fact proves nothing
-        # about this bridge item.
-        _ev_txn_id = bank_txn_id_of_ref(evidence)
-        if _ev_txn_id is not None:
-            if _ev_txn_id not in (fact["out_bank_transaction_id"],
-                                  fact["in_bank_transaction_id"]):
-                return 0, ("橋接項目の証拠銀行取引がこの振替腿の"
-                           "実際の資金事実と一致しません")
-        elif stored:
-            _file_id = int(stored.group(1))
-            if _file_id not in (fact["out_evidence_file_id"],
-                                fact["in_evidence_file_id"]) and \
-                    db.execute(
-                        "SELECT id FROM bank_statement_files "
-                        "WHERE tenant_id=? AND file_id=?",
-                        (TENANT_ID, _file_id)).fetchone() is None:
-                return 0, ("橋接項目の証拠ファイルがこの振替腿の"
-                           "証拠ではありません")
-        # RW-8 (M-20): direction, sign and amount are derived from
-        # the ACTUAL leg state of THIS account at the period
-        # month-end -- which leg occurred, on what date, and with
-        # what bank evidence -- never from the account's role alone.
-        # (The RW-7 derivation assumed from-account always means
-        # "OUT booked, bank pending" and to-account always means
-        # "bank arrived, ledger pending"; with lawful IN-first
-        # arrivals both assumptions fail.) A side whose ledger and
-        # bank facts AGREE at month-end has no timing difference
-        # and cannot be bridged.
-        def _leg_bank_date(txn_id):
-            if txn_id is None:
-                return None
-            row = db.execute(
-                "SELECT transaction_date FROM bank_transactions "
-                "WHERE tenant_id=? AND id=?",
-                (TENANT_ID, int(txn_id))).fetchone()
-            return row["transaction_date"] if row else None
+        side = "out" if int(fact["from_account_id"]) == int(account["id"]) \
+            else "in"
+        leg_bank_id = fact[f"{side}_bank_transaction_id"]
+        evidence_bank_id = bank_txn_id_of_ref(evidence)
+        if evidence_bank_id is not None and evidence_bank_id != leg_bank_id:
+            return 0, ("橋接項目の証拠銀行取引がこの振替腿の"
+                       "実際の資金事実と一致しません")
 
-        if int(fact["from_account_id"]) == int(account["id"]):
-            if not _out_by_eom:
-                return 0, ("橋接項目の OUT 腿は未発生です（実際の腿に"
-                           "基づかない橋接はできません）")
-            bank_date = _leg_bank_date(fact["out_bank_transaction_id"])
-            if bank_date is not None and bank_date <= month_end:
-                return 0, ("橋接項目の OUT 腿は月末時点で銀行側も"
-                           "確定しており、時期差異がありません")
-            if item["direction"] != "LEDGER_ONLY":
-                return 0, "橋接項目の方向が実際の振替腿と一致しません"
-            return amount, None
-        # Target account: the IN side.
-        if _in_by_eom:
-            bank_date = _leg_bank_date(fact["in_bank_transaction_id"])
-            if bank_date is not None and bank_date <= month_end:
-                return 0, ("橋接項目の IN 腿は月末時点で銀行側も"
-                           "確定しており、時期差異がありません")
-            # Ledger booked, bank not yet arrived at month-end.
-            if item["direction"] != "LEDGER_ONLY":
-                return 0, "橋接項目の方向が実際の振替腿と一致しません"
-            return -amount, None
-        bank_date = _leg_bank_date(fact["in_bank_transaction_id"])
-        if bank_date is None:
-            return 0, ("橋接項目の IN 腿には銀行側の到着事実が"
-                       "ありません（在途の銀行側証拠なし）")
-        if bank_date > month_end:
+        bank_date = None
+        if leg_bank_id is not None:
+            bank_row = db.execute(
+                "SELECT transaction_date FROM bank_transactions "
+                "WHERE tenant_id=? AND id=?", (TENANT_ID, leg_bank_id)
+            ).fetchone()
+            if bank_row:
+                bank_date = bank_row["transaction_date"]
+
+        # Classify the month-end timing gap before checking file provenance.
+        leg_by_eom = _out_by_eom if side == "out" else _in_by_eom
+        bank_by_eom = bank_date is not None and bank_date <= month_end
+        if side == "out" and not leg_by_eom:
+            return 0, ("橋接項目の OUT 腿は未発生です（実際の腿に"
+                       "基づかない橋接はできません）")
+        if leg_by_eom and bank_by_eom:
+            return 0, (f"橋接項目の {side.upper()} 腿は月末時点で銀行側も"
+                       "確定しており、時期差異がありません")
+        if not leg_by_eom and not bank_by_eom:
+            if bank_date is None:
+                return 0, ("橋接項目の IN 腿には銀行側の到着事実が"
+                           "ありません（在途の銀行側証拠なし）")
             return 0, "橋接項目の事実日が対象月末より後です"
-        if item["direction"] != "BANK_ONLY":
+        if item["direction"] != ("LEDGER_ONLY" if leg_by_eom else "BANK_ONLY"):
             return 0, "橋接項目の方向が実際の振替腿と一致しません"
-        return -amount, None
+        if stored:
+            file_id = int(stored.group(1))
+            own_file_id = fact[f"{side}_evidence_file_id"]
+            other_side = "in" if side == "out" else "out"
+            # The leg's own file can be its structured business confirmation.
+            # A separate file must prove the leg's bank fact.
+            if file_id != own_file_id and (
+                    file_id == fact[f"{other_side}_evidence_file_id"]
+                    or not statement_contains_fact(db, file_id, leg_bank_id)):
+                return 0, "橋接項目の証拠ファイルがこの振替腿と一致しません"
+        return (amount if side == "out" else -amount), None
 
     def validate_bridge_items(db, account, row, items):
         """Shared M-20 bridge validation for approve + confirm:
@@ -2367,7 +2335,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                     f"未突合 OUT が {len(unmatched_out)} 件あります"
                     "（橋接で相殺できず、独立の阻断事由です）")
             difference = None
-            if row["statement_balance"] is not None:
+            # Match approval: a rejected bridge set has no valid net amount
+            # from which to report an unexplained residual.
+            if row["statement_balance"] is not None and not item_blockers:
                 difference = int(row["statement_balance"]) \
                     - derived["ledger_balance"] - bridge_signed
                 if difference != 0:
@@ -9320,6 +9290,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             - _shortfall_cash(_sf_res_rows)
         fulfilled = held = 0
         fulfilment_excess = 0
+        anomalies = []
         unresolved_unknown = 0
         for attempt in attempts:
             amount = int(attempt["attempt_amount"] or 0)
@@ -9352,7 +9323,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                     fulfilled += min(amount, raw_arrived)
                     fulfilment_excess += max(0, raw_arrived - amount)
                 else:
-                    fulfilled += amount
+                    anomalies.append({
+                        "code": "SUCCEEDED_WITHOUT_ARRIVAL_FACT",
+                        "attempt_id": int(attempt["id"]),
+                    })
             elif current == "UNKNOWN":
                 # RW-7 (M-06-R2): H is the amount actually held in
                 # cash -- the debited UNKNOWN evidence. An UNKNOWN
@@ -9405,9 +9379,12 @@ def register_g103_routes(app, connect, require_actor, audit,
             - int(shortfall_resolved),
             "difference_resolved_unbacked": int(unbacked_resolved),
             "attempt_overrun": attempt_overrun,
+            "anomalies": anomalies,
         }
         dims["unresolved_unknown"] = int(unresolved_unknown)
         dims["fulfilment_excess_actual"] = int(fulfilment_excess)
+        dims["difference_open_undisbursed"] = int(shortfall_open)
+        dims["difference_resolved_undisbursed"] = int(shortfall_resolved)
         dims["difference_open_cash_shortfall"] = (
             sum(int(d["amount"]) for d in _sf_open_rows)
             - int(shortfall_open))
@@ -10412,29 +10389,21 @@ def register_g103_routes(app, connect, require_actor, audit,
                     attempt_id=int(attempt["id"]), amount=shortfall,
                     kind="RETURN_SHORTFALL", status="OPEN",
                     evidence_ref=f"evidence_line:{line_id}"))
-        _shortfall = 0
         if result == "SUCCEEDED" and not extra_debit:
-            if debit_amount is not None and _debit > int(actual_amount):
-                # RW-9 (M-05): money that actually left the account
-                # but never arrived is an unresolved CASH shortfall
-                # of exactly debit - arrival.
-                _shortfall = _debit - int(actual_amount)
-            elif int(actual_amount) < amount:
-                # Frozen EX-11 semantics: a partial arrival isolates
-                # the shortfall as an OPEN difference (dimension D);
-                # the obligation completes only when the difference
-                # is disposed into P_d. Whether this shortfall has a
-                # cash attribute is decided from the real debit /
-                # arrival facts in obligation_dimensions (RW-9
-                # M-05), never from the kind label alone.
-                _shortfall = amount - int(actual_amount)
-        if _shortfall > 0:
-            insert(db, actor, "remittance_differences", dict(
-                obligation_id=int(obligation["id"]),
-                attempt_id=int(attempt["id"]),
-                amount=_shortfall,
-                kind="ARRIVAL_SHORTFALL", status="OPEN",
-                evidence_ref=f"evidence_line:{line_id}"))
+            cash_shortfall = max(0, _debit - int(actual_amount))
+            undisbursed = max(0, amount - _debit)
+            total_shortfall = cash_shortfall + undisbursed
+            if total_shortfall:
+                evidence_ref = f"evidence_line:{line_id}"
+                difference_id = insert(db, actor, "remittance_differences", dict(
+                    obligation_id=int(obligation["id"]),
+                    attempt_id=int(attempt["id"]), amount=total_shortfall,
+                    kind="ARRIVAL_SHORTFALL", status="OPEN",
+                    evidence_ref=evidence_ref))
+                audit103(db, actor, "g103.remittance_differences.register",
+                         "remittance_differences", difference_id, ref=evidence_ref,
+                         note={"cash_shortfall": cash_shortfall,
+                               "undisbursed": undisbursed})
         fresh_attempt = get(db, "remittance_attempts", int(attempt["id"]))
         update(db, actor, "remittance_attempts", fresh_attempt,
                {"result": result, "evidence_id": evidence_id,
@@ -10515,7 +10484,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                     invalid("debit_confirmed は真偽値で指定してください")
                 actual_amount = raw.get("actual_amount")
                 if actual_amount is None:
-                    actual_amount = int(attempt["attempt_amount"] or 0)
+                    if result in ("SUCCEEDED", "RETURNED"):
+                        invalid(f"{result} の actual_amount は必須です")
+                    actual_amount = 0
                 # RW-9 (M-05): independent debit evidence.
                 if raw.get("debit_amount") is not None and \
                         not _is_int(raw["debit_amount"]):
@@ -10534,9 +10505,11 @@ def register_g103_routes(app, connect, require_actor, audit,
                         blocked(["SUCCEEDED には出帳が確認された最終成功"
                                  "証拠が必要です（出帳未確認では履行を"
                                  "登記できません・§8.5）"])
-                    if actual_amount <= 0:
-                        invalid("SUCCEEDED の actual_amount は 1 以上で"
-                                "指定してください")
+                    if actual_amount == 0 and not debit_amount:
+                        invalid("SUCCEEDED の到着額が 0 の場合、確認済みの"
+                                "正の出帳額（debit_amount）が必要です")
+                    if debit_amount is not None and debit_amount < actual_amount:
+                        invalid("debit_amount は到着額以上で指定してください")
                     # RW-7 (M-05-R2): an actual debit ABOVE the
                     # attempt amount is a real bank fact and is
                     # recorded as such; section 8.7 overrun detection
@@ -13053,6 +13026,35 @@ def register_g103_routes(app, connect, require_actor, audit,
             return {"items": items,
                     "generated_at": datetime.utcnow().isoformat() + "Z"}
 
+    def cutover_settlement_source_ids(db, month):
+        """Current-period charges and inputs to the settlement calculation."""
+        rows = db.execute(
+            """SELECT management_contract_id AS cid
+                 FROM rent_charges
+                WHERE tenant_id=? AND service_month=? AND status<>'CANCELLED'
+               UNION
+               SELECT c.management_contract_id
+                 FROM payment_allocations a
+                 JOIN rent_charges c ON c.tenant_id=a.tenant_id
+                  AND c.id=a.charge_id
+                WHERE a.tenant_id=? AND c.status<>'CANCELLED'
+                  AND c.service_month<=? AND a.reversal_of_id IS NULL
+                  AND a.allocation_date BETWEEN ? AND ?
+               UNION
+               SELECT e.management_contract_id
+                 FROM expense_items e
+                 JOIN expense_liabilities l ON l.tenant_id=e.tenant_id
+                  AND l.expense_item_id=e.id
+                WHERE e.tenant_id=? AND e.incurred_month=?
+                  AND e.status='CONFIRMED' AND e.confirmed_at IS NOT NULL
+               UNION
+               SELECT management_contract_id
+                 FROM management_fee_accruals
+                WHERE tenant_id=? AND period_month=? AND accrual_kind='ORIGINAL'""",
+            (TENANT_ID, month, TENANT_ID, month, month, _month_end(month),
+             TENANT_ID, month, TENANT_ID, month)).fetchall()
+        return {int(row["cid"]) for row in rows}
+
     @router.post("/cutover/{domain}/state")
     def transition_cutover(domain: str, payload: dict, actor=Depends(executive)):
         if domain not in ("management_fee", "expenses", "remittance"):
@@ -13122,41 +13124,17 @@ def register_g103_routes(app, connect, require_actor, audit,
             verified_ids = None
             bootstrap = False
             if target == "ACTIVATED":
-                # M-10: a global ACTIVATED must be backed by
-                # global-scope evidence. Omitting the contract id
-                # widens the dual-check gate to the whole domain
-                # scope -- every contract whose settlement the formal
-                # engine finalized in the check month must reproduce
-                # the legacy F03 payable under the new model
-                # (section 7.4). It no longer skips the gate.
+                # Fee and expense activation enables settlement finalization.
+                # First-month activation checks existing evidence. Remittance
+                # consumes settlements, and an explicit period also requests
+                # verification of the month's settlement inputs.
+                verify_sources = (domain == "remittance"
+                                  or bool(values.get("period_month")))
                 check_month = _check_month(
                     values.get("period_month") or values["first_month"],
                     "period_month")
-                # RW-9 (M-10, per the R2-RW8 ruling; disclosure 1
-                # REJECTED_AS_IMPLEMENTED): the verification set is
-                # determined by the BUSINESS SCOPE of the check
-                # month, independent of FINALIZED / READY status:
-                # every contract carrying an ENGINE settlement fact
-                # in the month (a settlement row of ANY status with
-                # a non-empty calculation snapshot -- DRAFT /
-                # SUBMITTED / APPROVED in-flight settlements are
-                # applicable contracts, not invisible ones), plus
-                # every contract holding a contract-scoped READY
-                # marker for the domain and month.
-                #   * FINALIZED contracts: the legacy dual check
-                #     (two models on the same source facts).
-                #   * In-flight contracts: two NON-POSTING
-                #     computations on the SAME frozen source facts
-                #     -- a fresh compute_settlement103 versus the
-                #     settlement's own stored computation from its
-                #     generation on those facts; any divergence
-                #     (facts moved since generation) blocks
-                #     activation. Staged intermediate results of
-                #     different phases are never compared.
-                # Contracts merely COVERING the period but carrying
-                # no settlement fact in it are excluded ONLY with
-                # the recorded lawful basis below; the exclusion is
-                # part of the audit record, never a silent log line.
+                source_ids = (cutover_settlement_source_ids(db, check_month)
+                              if verify_sources else set())
                 _stl_rows = db.execute(
                     """SELECT management_contract_id AS cid, status,
                               payable_amount, id
@@ -13178,11 +13156,15 @@ def register_g103_routes(app, connect, require_actor, audit,
                          AND scope_ref LIKE 'contract:%%'
                          AND first_month=?""",
                     (domain, check_month)).fetchall()]
-                expected_ids = sorted(set(applicable) | set(ready_ids))
+                expected_ids = source_ids | applicable.keys() | set(ready_ids)
                 verified_ids = []
                 failures = []
-                for cid in expected_ids:
+                for cid in sorted(expected_ids):
                     rows_here = applicable.get(cid) or []
+                    if cid in source_ids and not rows_here:
+                        failures.append(
+                            f"契约 {cid}: 精算計算スナップショットがありません")
+                        continue
                     inflight = [r for r in rows_here
                                 if r["status"] != "FINALIZED"]
                     if inflight:
@@ -13219,13 +13201,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                      check_month)).fetchall()
                 excluded_with_basis = [
                     {"contract_id": int(r["id"]),
-                     "basis": "NO_SETTLEMENT_FACT_IN_MONTH: the "
-                              "contract covers the period but carries "
-                              "no engine settlement, disposition or "
-                              "READY fact in the check month, so no "
-                              "settlement verification duty arises"}
+                     "basis": ("NO_SETTLEMENT_FACT_IN_MONTH: no qualifying "
+                               "settlement inputs or verification evidence"
+                               if verify_sources else
+                               "NO_SETTLEMENT_EVIDENCE_IN_MONTH: first-month "
+                               "activation precedes settlement verification")}
                     for r in _covering_rows
-                    if int(r["id"]) not in set(expected_ids)]
+                    if int(r["id"]) not in expected_ids]
                 # Bootstrap is lawful ONLY when the applicable set
                 # is truly empty; the scope and the basis are
                 # recorded on the transition audit below.

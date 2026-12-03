@@ -174,7 +174,8 @@ def make_profile(bank_code="0030"):
     return body["id"]
 
 
-def make_payment(account_id, profile_id, ref, date, amount, payer):
+def make_payment(account_id, profile_id, ref, date, amount, payer, *,
+                 review_import=None):
     csv_text = "\n".join([HEADER, f"{date},{amount},,,{payer},家賃,{ref}"])
     status, body = finance.call("POST", f"{G103}/bank-imports", {
         "fund_account_id": account_id, "profile_id": profile_id,
@@ -183,6 +184,8 @@ def make_payment(account_id, profile_id, ref, date, amount, payer):
     assert status == 201 and not body["duplicate"], (status, body)
     file_id = body["file"]["id"]
     finance.call("POST", f"{G103}/bank-imports/{file_id}/precheck", {})
+    if review_import is not None:
+        review_import(file_id)
     s, b = finance.call("POST", f"{G103}/bank-imports/{file_id}/confirm", {})
     assert s == 200, (s, b)
     txn_id = int(sql(f"SELECT id FROM bank_transactions WHERE bank_transaction_ref='{ref}'"))
@@ -326,7 +329,7 @@ def make_destination(payee_party_id, holder, number="7654321",
 
 def build_finalized_settlement(tag, amount, month="2026-11-01",
                                pay_date="2026/11/16", account_id=None,
-                               profile_id=None):
+                               profile_id=None, *, review_import=None):
     """Clone contract + charge, pay in full, settle to FINALIZED.
     Returns (contract_id, settlement_id, body)."""
     contract_id = clone_contract(tag)
@@ -334,7 +337,8 @@ def build_finalized_settlement(tag, amount, month="2026-11-01",
     set_terms(contract_id, plan_id, plan_snapshot(plan_id, f"B4{tag}"))
     charge_id = clone_charge(contract_id, amount, month, tag)
     pay_id, _ = make_payment(account_id, profile_id, f"TXN-B4-{tag}",
-                             pay_date, amount, TENANT_NAME)
+                             pay_date, amount, TENANT_NAME,
+                             review_import=review_import)
     attribute(pay_id, contract_id)
     allocate(pay_id, charge_id, amount)
     status, body = finance.call("POST", f"{G103}/settlements/generate",

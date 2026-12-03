@@ -291,7 +291,7 @@ check("RW9-M02a REVISED BY RW-10 (OPTION_C adjudicated): an ACTIVE "
 dead_file = stored_file9("rw9-dead-file")
 sql(f"UPDATE stored_files SET status='DELETED' WHERE id={dead_file}")
 t_dead = make_transfer9(12000, "rw9-xfer-dead")
-status, body = finance.call("POST", f"{G103}/transfers/{t_dead}/legs", {
+status, body = exec1.call("POST", f"{G103}/transfers/{t_dead}/legs", {
     "leg": "OUT", "funds_date": "2029-04-10",
     "evidence_file_id": dead_file,
     "fact_confirmation": {
@@ -558,7 +558,7 @@ check("RW9-M39d with the file identity restored, the recovery "
 # =====================================================================
 evidence_file = int(sql("SELECT MIN(id) FROM stored_files"))
 t_m20 = make_transfer9(5000, "rw9-xfer-m20")
-status, body = finance.call("POST", f"{G103}/transfers/{t_m20}/legs", {
+status, body = exec1.call("POST", f"{G103}/transfers/{t_m20}/legs", {
     "leg": "OUT", "funds_date": "2029-05-10",
     "evidence_file_id": evidence_file,
     # RW-10 (M-02, OPTION_C) fixture adaptation: qualified manual

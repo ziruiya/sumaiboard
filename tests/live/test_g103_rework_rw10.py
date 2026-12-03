@@ -84,7 +84,10 @@ def conf10(account, direction, amount, date, file_id, fact_ref,
 def leg10(tid, which, date, **kw):
     payload = {"leg": which, "funds_date": date}
     payload.update(kw)
-    return finance.call("POST", f"{G103}/transfers/{tid}/legs", payload)
+    confirmation = payload.get("fact_confirmation")
+    client = finance if (not confirmation or
+                         confirmation.get("confirmer_user_id") == 3) else exec1
+    return client.call("POST", f"{G103}/transfers/{tid}/legs", payload)
 
 
 def out_entry(tid):
@@ -193,7 +196,8 @@ status, body = leg10(t_b, "OUT", "2030-03-10",
                      evidence_file_id=other_file,
                      fact_confirmation=conf10(
                          company_id, "OUT", 12000, "2030-03-10",
-                         other_file, "RW10-FACT-A"))
+                         other_file, "RW10-FACT-A",
+                         source_instruction_id=t_a))
 check("RW10-M02f the same fund fact re-registered through a "
       "different file and a different instruction is refused",
       status == 422 and out_entry(t_b) in ("NULL", ""),
@@ -204,7 +208,8 @@ status, body = leg10(t_b, "OUT", "2030-03-10",
                      evidence_file_id=agg_file,
                      fact_confirmation=conf10(
                          company_id, "OUT", 12000, "2030-03-10",
-                         agg_file, "RW10-FACT-A"))
+                         agg_file, "RW10-FACT-A",
+                         source_instruction_id=t_a))
 check("RW10-M02g the same fund fact re-registered through the "
       "same file under a different instruction is refused",
       status == 422, str(status) + str(body)[:240])
