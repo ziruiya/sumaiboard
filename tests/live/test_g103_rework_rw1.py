@@ -43,8 +43,20 @@ def set_reopen(version, scope_ref, reason):
                    '{scope_ref}', '{reason}')""")
 
 def leg(tid, which):
+    # RW-10 (M-02, OPTION_C) fixture revision, authorized by the
+    # R2-RW9 ruling (closing condition 4): the evidence fixture now
+    # walks the qualified manual-confirmation path -- an authorized
+    # confirmer (user 4, executive; the registrant is finance user 3)
+    # confirms the leg's structured fact, bound to evidence file 1.
+    # The business expectations of M18a/d are unchanged.
     return finance.call("POST", f"{G103}/transfers/{tid}/legs", {
-        "leg": which, "funds_date": "2027-02-15", "evidence_file_id": 1})
+        "leg": which, "funds_date": "2027-02-15", "evidence_file_id": 1,
+        "fact_confirmation": {
+            "confirmer_user_id": 4,
+            "account_id": acc_a if which == "OUT" else acc_b,
+            "direction": which, "amount": 1000,
+            "funds_date": "2027-02-15", "evidence_file_id": 1,
+            "fact_ref": f"RW1-M18-{tid}-{which}"}})
 
 # current record grants scope:transfer -> OUT leg passes the period gate
 t1 = make_transfer("t1")

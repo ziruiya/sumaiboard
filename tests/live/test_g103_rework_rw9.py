@@ -267,18 +267,15 @@ check("RW9-M05d executive qualification of a pending UNKNOWN "
       str(status) + str(body)[:200])
 
 # =====================================================================
-# M-02: STOPPED -- specification conflict (see worklog). The strict
-# reading of the R2-RW8 minimal fix (the evidence file itself must
-# prove account / amount / direction / date) contradicts the
-# GPT-signed frozen baseline: RW1-M18a/d register legs with stored
-# file id 1 (a statement of an unrelated account) and the RW8 M-20
-# bridge registers with MIN(stored_files.id), both expecting 201,
-# the latter annotated "booked in the ledger, no bank evidence yet"
-# as the designed form. The product file-only path is therefore
-# retained at RW-8 behaviour; the two checks below pin that baseline
-# behaviour (an ACTIVE generic file registers; a DELETED file is
-# refused) so the conflict is executable, not silent. M-02 is NOT
-# claimed closed by this batch.
+# M-02: ADJUDICATED by GPT R2-RW9 (OPTION_C -- structured manual
+# fact confirmation + evidence binding; the file itself need NOT be
+# machine-parseable). The RW-9 stop is lifted in RW-10: mere file
+# existence + ACTIVE status no longer proves any cash fact, so the
+# RW9-M02a baseline assertion is REVERSED (an ACTIVE generic file
+# alone is now refused); RW9-M02b (a DELETED file is refused) is
+# retained, its fixture now carrying a valid confirmation so the
+# DELETED status is the operative refusal reason. The full OPTION_C
+# suite lives in test_g103_rework_rw10.py.
 # =====================================================================
 seed_account(company_id, 500000, "RW9-SEED-COMP2",
              contract=BASE_CONTRACT, category="COMPANY_FUNDS")
@@ -287,18 +284,24 @@ t_bare = make_transfer9(12000, "rw9-xfer-bare")
 status, body = finance.call("POST", f"{G103}/transfers/{t_bare}/legs", {
     "leg": "OUT", "funds_date": "2029-04-10",
     "evidence_file_id": bare_file})
-check("RW9-M02a BASELINE PRESERVED (M-02 stopped, conflict "
-      "pending ruling): an ACTIVE generic stored file still "
-      "registers the leg, as in RW1-M18 / RW8-M20",
-      status == 201, str(status) + str(body)[:240])
+check("RW9-M02a REVISED BY RW-10 (OPTION_C adjudicated): an ACTIVE "
+      "generic stored file ALONE (no structured fact confirmation) "
+      "no longer registers the leg",
+      status == 422, str(status) + str(body)[:240])
 dead_file = stored_file9("rw9-dead-file")
 sql(f"UPDATE stored_files SET status='DELETED' WHERE id={dead_file}")
 t_dead = make_transfer9(12000, "rw9-xfer-dead")
 status, body = finance.call("POST", f"{G103}/transfers/{t_dead}/legs", {
     "leg": "OUT", "funds_date": "2029-04-10",
-    "evidence_file_id": dead_file})
+    "evidence_file_id": dead_file,
+    "fact_confirmation": {
+        "confirmer_user_id": 4, "account_id": company_id,
+        "direction": "OUT", "amount": 12000,
+        "funds_date": "2029-04-10", "evidence_file_id": dead_file,
+        "fact_ref": "RW9-M02-DEAD"}})
 check("RW9-M02b a DELETED stored file has no evidence standing "
-      "and is refused (RW-8 behaviour, unchanged)",
+      "and is refused, even with a structured confirmation "
+      "(closing condition: deleted/invalid files are refused)",
       status == 422, str(status) + str(body)[:240])
 
 # =====================================================================
@@ -557,7 +560,15 @@ evidence_file = int(sql("SELECT MIN(id) FROM stored_files"))
 t_m20 = make_transfer9(5000, "rw9-xfer-m20")
 status, body = finance.call("POST", f"{G103}/transfers/{t_m20}/legs", {
     "leg": "OUT", "funds_date": "2029-05-10",
-    "evidence_file_id": evidence_file})
+    "evidence_file_id": evidence_file,
+    # RW-10 (M-02, OPTION_C) fixture adaptation: qualified manual
+    # confirmation (executive user 4) for the in-transit OUT leg;
+    # the M-20 bridge expectations are unchanged.
+    "fact_confirmation": {
+        "confirmer_user_id": 4, "account_id": company_id,
+        "direction": "OUT", "amount": 5000,
+        "funds_date": "2029-05-10", "evidence_file_id": evidence_file,
+        "fact_ref": "RW9-M20-OUT"}})
 assert status == 201, (status, body)
 txn_m20_in = bank_txn9(comp2_id, "IN", 5000, "2029-06-05")
 status, body = finance.call("POST", f"{G103}/transfers/{t_m20}/legs", {

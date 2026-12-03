@@ -259,6 +259,36 @@ def register_g103_routes(app, connect, require_actor, audit,
                      target_type, target_id,
                      json.dumps(detail, ensure_ascii=False, default=str))
 
+    def manual_fact_confirmations(db):
+        """RW-10 (M-02, OPTION_C): structured manual fact confirmations
+        recorded for transfer legs, read back from the audit trail
+        (precedent: _rejected_fingerprints). Each entry is the parsed
+        confirmation note: WHO confirmed WHICH leg's structured fact
+        (account / direction / amount / funds_date / fact_ref), bound
+        to its evidence file. The fund-fact identity -- never the
+        file id -- is the anti-duplicate key: one aggregate file may
+        prove several distinct facts, and one fact may not be booked
+        twice through different files or instructions."""
+        rows = db.execute(
+            """SELECT reason FROM audit_events
+               WHERE action='g103.transfers.manual_fact_confirmed'""",
+            ()).fetchall()
+        entries = []
+        for row in rows:
+            try:
+                detail = json.loads(row["reason"] or "{}")
+                note = json.loads(detail.get("note") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(note, dict) and note.get("fact_identity"):
+                entries.append(note)
+        return entries
+
+    def manual_fact_identity(account_id, direction, amount, funds_date,
+                             fact_ref):
+        return (f"{account_id}:{direction}:{int(amount)}:"
+                f"{funds_date}:{fact_ref}")
+
     # ------------------------------------------------------------------
     # Section 2.3: derived balances (never stored as a writable field).
     # ------------------------------------------------------------------
@@ -1076,7 +1106,8 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/transfers/{row_id}/legs", status_code=201)
     def register_leg(row_id: int, payload: dict, actor=Depends(finance)):
         values = body_of(payload, (
-            "leg", "funds_date", "bank_transaction_id", "evidence_file_id"),
+            "leg", "funds_date", "bank_transaction_id", "evidence_file_id",
+            "fact_confirmation"),
             required=("leg", "funds_date"))
         if values["leg"] not in ("OUT", "IN"):
             invalid("leg は OUT / IN のいずれかです")
@@ -1146,6 +1177,28 @@ def register_g103_routes(app, connect, require_actor, audit,
                         db, f"banktxn:{bank_txn['id']}"):
                     blocked(["銀行取引行は既に別の現金事実に消費されて"
                              "います（規範化した銀行事実の唯一主張）"])
+                # RW-10 (M-02, OPTION_C): a bank fact that matches a
+                # leg already booked on qualified business evidence
+                # (the in-transit leg registered before the bank fact
+                # arrived, its confirmation declaring the expected
+                # bank reference) must be MATCHED to that booking,
+                # never booked a second time through this entrance.
+                if bank_txn["bank_transaction_ref"]:
+                    for _mnote in manual_fact_confirmations(db):
+                        if _mnote.get("expected_bank_ref") == \
+                                bank_txn["bank_transaction_ref"] and \
+                                int(_mnote.get("account_id", -1)) == \
+                                account_id and \
+                                _mnote.get("direction") == \
+                                expected_direction and \
+                                int(_mnote.get("amount", -1)) == \
+                                int(bank_txn["amount"]) and \
+                                _mnote.get("funds_date") == \
+                                str(bank_txn["transaction_date"]):
+                            blocked(["銀行事実は既に人工確認済みの在途腿"
+                                     "として記帳されています（銀行事実"
+                                     "の到達は突合であり、再記帳は"
+                                     "できません）"])
                 # M-21 sweep (RW-3) + RW-8 tri-state: a pre-cutoff
                 # bank row may not be used to (re)create transfer
                 # cash facts either -- the cutoff guard covers every
@@ -1161,23 +1214,102 @@ def register_g103_routes(app, connect, require_actor, audit,
                     blocked(["期初 cutoff 以前の銀行取引行は期初事実と"
                              "突合できないため、振替発生の現金事実を"
                              "作れません"])
+            manual_confirmation = None
             if _is_int(values.get("evidence_file_id")):
                 _ev_file = get(db, "stored_files",
                                values["evidence_file_id"], lock=True)
                 if _ev_file.get("status") in ("DELETED", "PURGED"):
                     blocked(["証拠ファイルは削除済みで証拠資格が"
                              "ありません"])
-                # RW-9 (M-02) STOPPED -- 口径衝突 (see worklog):
-                # the R2-RW8 minimal fix, read strictly (the file
-                # itself must prove account / amount / direction /
-                # date), contradicts the GPT-signed frozen baseline
-                # behaviour (RW1-M18a/d and the RW8 M-20 bridge
-                # register legs with a generic ACTIVE stored file;
-                # "booked in the ledger, no bank evidence yet" is
-                # the designed form). The file-only path is retained
-                # at its RW-8 behaviour (existence + ACTIVE status)
-                # pending the reviewer's ruling; the strict RW-9
-                # implementation was reverted, not silently kept.
+                if _ev_file.get("status") != "ACTIVE":
+                    blocked(["証拠ファイルが有効（ACTIVE）では"
+                             "ありません"])
+                if bank_txn is None:
+                    # RW-10 (M-02, OPTION_C -- GPT R2-RW9 ruling):
+                    # the manual-file evidence path. A file's mere
+                    # existence + ACTIVE status proves NO cash fact.
+                    # An AUTHORIZED person must confirm the actual leg
+                    # fact in structured form, bound to the registered
+                    # leg content and to this evidence file; the
+                    # confirmation is validated against the leg and
+                    # recorded in the audit trail on success. The file
+                    # itself is NOT required to be machine-parseable,
+                    # and one aggregate file may prove several facts.
+                    conf = values.get("fact_confirmation")
+                    if not isinstance(conf, dict):
+                        blocked(["人工ファイル証拠による発生登記には、"
+                                 "権限者による構造化した事実確認"
+                                 "（fact_confirmation）が必須です"])
+                    confirmer_id = conf.get("confirmer_user_id")
+                    if not _is_int(confirmer_id):
+                        blocked(["事実確認には確認者"
+                                 "（confirmer_user_id）が必要です"])
+                    confirmer = db.execute(
+                        "SELECT role FROM users WHERE id=?",
+                        (confirmer_id,)).fetchone()
+                    if confirmer is None or NORMALIZED_ROLES.get(
+                            confirmer["role"],
+                            confirmer["role"]) not in (
+                            "executive", "hq_finance"):
+                        blocked(["事実確認者は権限のある役職"
+                                 "（executive / hq_finance）でなければ"
+                                 "なりません"])
+                    if confirmer_id == actor.user_id:
+                        blocked(["事実確認は登記者本人ではできません"
+                                 "（権限者による別人の確認が必要です）"])
+                    fact_ref = conf.get("fact_ref")
+                    if not isinstance(fact_ref, str) or \
+                            not fact_ref.strip() or len(fact_ref) > 200:
+                        blocked(["事実確認には資金事実の参照"
+                                 "（fact_ref）が必要です"])
+                    if conf.get("account_id") != account_id or \
+                            conf.get("direction") != leg or \
+                            not _is_int(conf.get("amount")) or \
+                            int(conf["amount"]) != \
+                            int(instruction["amount"]) or \
+                            conf.get("funds_date") != str(funds_date) or \
+                            conf.get("evidence_file_id") != \
+                            values["evidence_file_id"]:
+                        blocked(["構造化した事実確認の内容が登記する腿の"
+                                 "事実（口座・方向・金額・資金日・証拠"
+                                 "ファイル）と一致しません"])
+                    identity = manual_fact_identity(
+                        account_id, leg, int(instruction["amount"]),
+                        str(funds_date), fact_ref)
+                    for _mnote in manual_fact_confirmations(db):
+                        if _mnote.get("fact_identity") == identity:
+                            blocked(["同一の資金事実は既に記帳されて"
+                                     "います（ファイルや指示を変えても"
+                                     "再記帳はできません）"])
+                    expected_bank_ref = conf.get("expected_bank_ref")
+                    if expected_bank_ref is not None:
+                        if not isinstance(expected_bank_ref, str) or \
+                                not expected_bank_ref.strip() or \
+                                len(expected_bank_ref) > 200:
+                            blocked(["expected_bank_ref が正しく"
+                                     "ありません"])
+                        _prior = db.execute(
+                            """SELECT * FROM bank_transactions
+                               WHERE tenant_id=? AND fund_account_id=?
+                                 AND bank_transaction_ref=?""",
+                            (TENANT_ID, account_id,
+                             expected_bank_ref)).fetchone()
+                        if _prior is not None and (
+                                _prior["nature_kind"] is not None
+                                or bank_evidence_consumed(
+                                    db, f"banktxn:{_prior['id']}")):
+                            blocked(["宣言された銀行事実は既に別の現金"
+                                     "事実に消費されています"])
+                    manual_confirmation = dict(
+                        instruction_id=row_id, leg=leg,
+                        account_id=account_id, direction=leg,
+                        amount=int(instruction["amount"]),
+                        funds_date=str(funds_date), fact_ref=fact_ref,
+                        fact_identity=identity,
+                        evidence_file_id=values["evidence_file_id"],
+                        confirmer_user_id=confirmer_id,
+                        registered_by=actor.user_id,
+                        expected_bank_ref=expected_bank_ref)
             amount = int(instruction["amount"])
             contract_id = instruction["management_contract_id"]
             if instruction["cross_nature"]:
@@ -1272,6 +1404,21 @@ def register_g103_routes(app, connect, require_actor, audit,
                      f"stored_file:{values.get('evidence_file_id')}",
                      idempotency_key=instruction["idempotency_key"],
                      note=f"leg:{leg}")
+            if manual_confirmation is not None:
+                # RW-10 (M-02, OPTION_C): the structured confirmation
+                # itself is the audit record -- who confirmed, when,
+                # and which leg fact (account / direction / amount /
+                # funds_date / fact_ref), bound to the evidence file.
+                manual_confirmation["confirmed_at"] = \
+                    datetime.utcnow().isoformat()
+                audit103(db, actor,
+                         "g103.transfers.manual_fact_confirmed",
+                         "fund_transfer_instructions", row_id,
+                         ref=f"stored_file:"
+                             f"{manual_confirmation['evidence_file_id']}",
+                         idempotency_key=instruction["idempotency_key"],
+                         note=json.dumps(manual_confirmation,
+                                         ensure_ascii=False))
             invalidate_reconciliations(db, actor, account_id,
                                        funds_date.replace(day=1))
             return {"instruction_id": row_id, "leg": leg,

@@ -730,7 +730,17 @@ def bridge_confirm(account, month, item, statement_delta=0):
 t1 = make_transfer8(5000, "rw8-xfer-t1")
 status, body = finance.call("POST", f"{G103}/transfers/{t1}/legs", {
     "leg": "OUT", "funds_date": "2028-05-10",
-    "evidence_file_id": evidence_file})
+    "evidence_file_id": evidence_file,
+    # RW-10 (M-02, OPTION_C) fixture adaptation: the in-transit leg
+    # is registered on qualified business evidence -- an authorized
+    # confirmer (user 4, executive) confirms the structured leg fact
+    # bound to the evidence file. The M-20 bridge expectations are
+    # unchanged (closing condition 5).
+    "fact_confirmation": {
+        "confirmer_user_id": 4, "account_id": company_id,
+        "direction": "OUT", "amount": 5000,
+        "funds_date": "2028-05-10", "evidence_file_id": evidence_file,
+        "fact_ref": "RW8-M20-BRIDGE-T1"}})
 assert status == 201, (status, body)
 item_t1 = {"direction": "LEDGER_ONLY", "amount": 5000,
            "fact_ref_type": "TRANSFER", "fact_ref_id": t1,
