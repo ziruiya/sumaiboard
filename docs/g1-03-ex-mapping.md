@@ -18,7 +18,7 @@
 | EX-07 | R09 六項：双筆双方取込／未識別資金は精算・送金に不算入／自動消込再実行不変／合算一致は人工確認／帰属更正の順序強制／期間重複は新規行のみ | test_g103_import.py I 系（①⑥）＋ test_g103_alloc.py A31（③）/A32（④）/A18（⑤）＋ 未識別不算入は settle/fee の候補定界（M-08、RW-5 RW5-M08a–d で双方向定界を確定） | ◐ |
 | EX-08 | 月中変更：費率 5%→6%（16 日生效、賃料 300,000、30 日）→ 分段 7,500＋9,000=16,500；送金先変更は旧義務旧 snapshot・新規義務新版参照 | test_g103_fee.py F17（16,500 分段）＋ test_g103_remit.py EX-05c（目的地 snapshot 凍結）⚠ remit EX-05c の番号は §8.2 側 | ◐ |
 | EX-09 | 期初接管：実口座期初 1,000,000（未消込 85,000・敷金占用 300,000）、未回收立替（単純例 12,000／部分回收例 historical 20,000・未回收 5,000）、已精算未送金 68,750、処理中 90,000 UNVERIFIABLE → 現金落位一箇所のみ、P は未回收分のみ、UNVERIFIABLE 契约 fail-closed、Gate 零差額 | test_g103_cutover.py EX-33a–d（期初落位・分離）＋ B5-13（UNVERIFIABLE 凍結）⚠ cutover 内 EX-33* は §12.2 期初の番号（§3） | ◐ |
-| EX-10 | 月締完整月次：全流程 → 前置充足で CLOSED、PREPARED 中書込 423、CLOSED 後更正は origin=当月・accounting=翌開放月、当月快照不変 | test_g103_close.py EX-24a–f（blockers）＋ EX-26（CLOSED 書込 423）＋ EX-23d–f（RW-5 M-30 訂正：CLOSED から prepare 拒否）＋ 更正 origin 口径は close EX-23 系 ⚠ close 内番号は §3 帰正 | ◐ |
+| EX-10 | 月締完整月次：全流程 → 前置充足で CLOSED、PREPARED 中書込 423、CLOSED 後更正は origin=当月・accounting=翌開放月、当月快照不変 | test_g103_close.py 本体流程（2027-01 を実 CLOSED 化、EX-23f で永続状態確認）＋ EX-24a–f（blockers）＋ EX-26（CLOSED 書込 423）＋ **RW8-M16c**（CLOSED 月精算への補充精算を翌開放月で記账し、当月 snapshot_sha256 が不変であることを DB 実測）＋ EX-23d–f（RW-5 M-30 訂正：CLOSED から prepare 拒否） ⚠ close 内番号は §3 帰正 | ◐ |
 | EX-11 | 検針：100.0→112.5、基本料 1,000、単価 250、FLOOR → 使用量 12.5、金額 4,125、同月再登記は冪等拒否 | test_g103_meter.py EX-11（4,125）＋ **RW-6 新規** RW6-M16g/h（test_g103_rework_rw6.py:907 起、同 meter・同月の重複登記拒否、現行行は 1 件のみ） | ●（RW-6 補） |
 | EX-12 | 付款指示：未付責任 12,000（保留消費 5,000 伴う）→ 承認（≠起票人）→実行で payments＋台帳 OUT＋CONSUME 同事務、承認前実行経路なし | test_g103_expense.py E12（承認前実行拒否）/E13（同事務生成） | ● |
 | EX-13 | 期間重複＋実在双筆：参照一致行は既存關聯（新規事実ゼロ）、双筆は人工確認で双方取込、真重複は CONFIRMED_DUPLICATE、HELD 残存中は文件 CONFIRMED 不可・入金化不可 | test_g103_import.py I07（HELD gate）/I12（REF_MATCH/REF_CONFLICT）＋ judge 系 I 節各断言 | ● |
@@ -33,7 +33,7 @@
 | EX-22 | 出帳確認済・結果不明：attempt は UNKNOWN のまま、再試行不可、出帳分は残高から除外表示 | test_g103_remit.py EX-22a/22b/22c/22d | ● |
 | EX-23 | 同一 attempt の二重出帳：実出帳 2 件とも現金事実として登記、義務・契约は即時凍結、重複分は返還請求対象として追跡 | test_g103_rework_rw2.py RW2-M05k–n（同一事実の再報拒否／別実出帳は事実登記＋attempt_overrun＋frozen_at＋再送拒否） | ● |
 | EX-24 | 一部組戻し後の再送：義務 68,750、組戻し 60,000、差額 8,750 未処置 → 義務 OPEN、D=8,750 隔離（F 不算入）、executable=60,000、新 attempt ≤60,000、原額再送拒否 | test_g103_remit.py EX-21/31＋EX-24a（原額再送拒否）＋EX-10b（上限検証）⚠ remit EX-10* は本 EX の実装（§3） | ◐ |
-| EX-25 | 照合確定後の資金変動：CONFIRMED 対象月へ遅到入金 → 照合は自動 INVALIDATED、新 revision 再確定が必要、close は水位不一致を blockers で拒否 | test_g103_close.py EX-25a–f（処置の同事務 INVALIDATED）＋ EX-24d（水位 blocker） | ◐ |
+| EX-25 | 照合確定後の資金変動：CONFIRMED 対象月へ遅到入金 → 照合は自動 INVALIDATED、新 revision 再確定が必要、close は水位不一致を blockers で拒否 | test_g103_accounts.py A42–A50（照合の生成・確定・橋接紀律）＋ **RW8-M16a**（CONFIRMED 照合の再生成で新 revision が旧 revision を SUPERSEDED にする実状態機械）＋ test_g103_close.py EX-24d（水位 blocker）＋ EX-25a–f（処置側の同事務 INVALIDATED は関連証拠として併記、本行の主証拠は照合 revision 側） | ◐ |
 | EX-26 | prepare 後の blocker 回復：元 REOPENED（事項清単付き）の月は prepare 取消で REOPENED（清単付き）へ復元、OPEN にならない；PREPARED 中書込 423 | test_g103_close.py EX-23a–c（origin 復元）＋ EX-23g/h（REOPENED scope 保存・取消の executive 承認）＋ EX-24f ⚠ close 内 EX-23* は本 EX の実装（§3） | ◐ |
 | EX-27 | 期初後の歴史ファイル再取込：cutoff 以前の行は証拠關聯/HELD のみで新規現金なし、以後は通常分類、期初残高と二重計上なし | test_g103_import.py I38（EX-27） | ● |
 | EX-28 | 検針の交換・交代・更正：月中交換（旧 150→200／新 0→30）→ 使用量 80 を区間事実で構成、計費単位で charge 1 件・基本料 1 回；交代後は新 lease へ；更正は新 revision＋旧 charge 取消＋新 charge | test_g103_meter.py EX-28（2 メーター 1 単位：基本料 1 回・合算使用量）＋ EX-30a–e（更正 revision）＋ RW-5 RW5-M11a–d（系列一 charge・修訂更正）/M12a–b（帰属分離） | ◐ |
@@ -88,5 +88,5 @@
 
 ## 5. 残存ギャップ（明示）
 
-- EX-07②（未識別資金が精算・送金に算入されない）は単独の専用断言ではなく、候補定界（M-08 の双方向定界）と精算生成の帰属必須検証の組合せで覆われている。構造上、帰属なき入金は精算の collected に入る経路が存在しないため、独立の反例夹具は「帰属なし入金のみの契约で精算生成→payable に当該額が現れない」形が可能だが、現行は M-08 系の定界断言で等価に担保されていると判断し、専用断言は設けていない（R2 で再裁定可）。
+- EX-07②（未識別資金が精算・送金に算入されない）は **RW8-M16b** で独立の反例夹具を設けた：帰属なし入金（424,242）のみを持つ契约で精算生成→ collected_income=0・payable_amount=0 を実測（R2-RW7 の M-16 裁定により「等価担保」判断を撤回し専用断言化）。
 - EX-21 の「口頭申告のみでは解放されない」は RW-2 の証拠必須化（証拠なし解放の拒否断言）で覆う。executive 確認が証拠の代替にならない点は、解放入力に evidence 必須＋確認者記録の双方を要求する実装で担保。

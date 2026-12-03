@@ -494,7 +494,8 @@ check("RW3-M22c a payment in a PREPARED (closed-history) month is "
 status, body = finance.call("POST", f"{G102}/migration-batches", {
     "batch_code": "RW3-CUTOFF", "migration_kind": "INITIAL_ONBOARDING",
     "source_description": "rw3 cutoff", "cutoff_date": "2027-03-31",
-    "first_open_month": "2027-04-01", "control_totals": {}})
+    "first_open_month": "2027-04-01",
+    "control_totals": {"count": 1, "amount": 9000}})
 cut_batch = body["id"] if status == 201 else 0
 check("RW3-M21-setup cutoff batch registered (cutoff 2027-03-31)",
       status == 201, str(status) + str(body)[:200])
@@ -510,6 +511,24 @@ sql(f"""INSERT INTO fund_ledger_entries
                 {cut_batch}, 4, 4)""")
 opening_entry = int(sql("SELECT id FROM fund_ledger_entries "
                         "WHERE entry_code='RW3-OPENING-1'"))
+# RW-8 (M-21): the historical boundary is delimited ONLY by a
+# POSTED (approved) migration batch -- an unapproved registration
+# delimits nothing (R2-RW7 ruling). The setup therefore lands the
+# opening fact AS this batch's item and drives the batch through
+# its lifecycle to POSTED before relying on its cutoff.
+sql(f"UPDATE fund_ledger_entries SET migration_batch_id={cut_batch} "
+    f"WHERE id={opening_entry}")
+status, it = mig_item(cut_batch, source_amount=9000,
+                      target_entity_type="FUND_ENTRY",
+                      target_entity_id=opening_entry,
+                      object_category="OPENING_BALANCE",
+                      source_record_key="RW3-OPENING-1")
+assert status == 201, (status, it)
+mig_post(cut_batch)
+check("RW3-M21-setup2 cutoff batch POSTED with its opening fact "
+      "(boundary is an approved batch's, per the RW-8 ruling)",
+      sql(f"SELECT status FROM migration_batches WHERE id={cut_batch}")
+      == "POSTED")
 txn_ok = import_txn("RW3-HIST-OK", "2027/02/10", 9000, TENANT_NAME)
 finance.call("POST", f"{G103}/bank-transactions/{txn_ok}/classify", {
     "nature_kind": "RENT_COLLECTION",

@@ -91,6 +91,18 @@ check("RW7-M05c a frozen obligation still RECORDS real bank facts "
       "(a further real debit is booked, not refused by the freeze)",
       status == 201 and out_entries(att_o) == 2,
       str(status) + str(body)[:200])
+# RW-8 (M-05): the second debit books its OWN actual amount -- the
+# R2-RW7 source counterexample (attempt 40,000; actuals 45,000 and
+# 5,000 must total 50,000, never 45,000 + 40,000 via max()).
+check("RW8-M05d the second real debit books its own actual amount "
+      "(45,000 + 5,000 = 50,000 total, no attempt-amount padding)",
+      sql("SELECT amount FROM fund_ledger_entries "
+          "WHERE source_type='remittance_attempt' "
+          f"AND source_id={att_o} AND direction='OUT' "
+          "ORDER BY id DESC LIMIT 1") == "5000"
+      and sql("SELECT SUM(amount) FROM fund_ledger_entries "
+              "WHERE source_type='remittance_attempt' "
+              f"AND source_id={att_o} AND direction='OUT'") == "50000")
 
 # =====================================================================
 # M-02: sibling-deduction symmetric pool; IN leg may not precede OUT;
@@ -200,7 +212,27 @@ exec1.call("POST", f"{G103}/transfers/{t_in}/confirm", {})
 status, body = finance.call("POST", f"{G103}/transfers/{t_in}/legs", {
     "leg": "IN", "funds_date": "2027-05-12",
     "bank_transaction_id": in_txn7(3000, "2027-05-12")})
-check("RW7-M02d a cross-nature IN leg before its OUT leg is refused",
+# RW-8 (M-02): the RW-7 expectation here was ruled a WRONG
+# expectation by the R2-RW7 review -- the frozen ruling allows
+# IN-first arrival. The IN leg books the real arrival and
+# establishes this instruction's unique pool occupation; the OUT
+# leg then matches that same occupation without consuming twice.
+check("RW8-M02d a cross-nature IN leg arriving FIRST books the "
+      "real arrival and establishes the pool occupation (frozen "
+      "ruling: IN-first is lawful)",
+      status == 201, str(status) + str(body)[:200])
+status, body = finance.call("POST", f"{G103}/transfers/{t_in}/legs", {
+    "leg": "OUT", "funds_date": "2027-05-12",
+    "bank_transaction_id": out_txn7(3000, "2027-05-12")})
+check("RW8-M02e the paired OUT leg then matches the occupation "
+      "(instruction completes; pool is not consumed twice)",
+      status == 201 and body.get("status") == "COMPLETED",
+      str(status) + str(body)[:200])
+t_over = make_transfer7(3001, f"DEDUCTION:{ded_ids[0]}", "rw8-conv-over")
+status, body = exec1.call("POST", f"{G103}/transfers/{t_over}/confirm",
+                          {})
+check("RW8-M02f occupations are counted once per instruction "
+      "(4000 sibling + 3000 IN-first pair + 3001 > 10000 refused)",
       status == 422, str(status) + str(body)[:200])
 
 # =====================================================================
