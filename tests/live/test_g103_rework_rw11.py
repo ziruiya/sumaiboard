@@ -137,7 +137,12 @@ check("RW11-M02 bank reference rejects replay through another instruction",
       status == 422 and any("同一の資金事実" in b for b in blockers_of(body)), str(body))
 
 distinct = transfer("RW11-DISTINCT")
-status, body = confirm(exec1, distinct, "RW11-FACT")
+# RW-12 (M-02-R2) fixture alignment: the distinct fact now declares
+# its own origin instruction explicitly; the business expectation
+# (an identical tuple on a genuinely distinct instruction is a
+# different fund fact and is accepted) is unchanged.
+status, body = confirm(exec1, distinct, "RW11-FACT",
+                       source_instruction_id=distinct)
 check("RW11-M02 distinct instruction leg with identical account, direction, amount and date is accepted",
       status == 201 and sql(
           f"SELECT COUNT(DISTINCT out_entry_id) FROM fund_transfer_instructions "
@@ -228,6 +233,10 @@ check("RW11-M05 qualification preserves original UNKNOWN evidence",
 
 
 # Capture every column so both direct mutations can be reverted exactly.
+# RW-12 (M-02-R2) fixture alignment: the probe confirmation now
+# declares its own origin instruction explicitly, as RW-12
+# requires of every direct booking; the chain-tamper expectations
+# (500 on tamper, 201 on restore) are unchanged.
 probe = transfer("RW11-CHAIN-PROBE")
 columns = [line.split("\t")[0] for line in sql("SHOW COLUMNS FROM audit_events").splitlines()]
 column_list = ", ".join(f"`{column}`" for column in columns)
@@ -242,7 +251,8 @@ def sql_literal(value):
 
 
 def check_confirmation_chain_failure(mutation):
-    status, body = confirm(exec1, probe, "RW11-CHAIN-PROBE")
+    status, body = confirm(exec1, probe, "RW11-CHAIN-PROBE",
+                       source_instruction_id=probe)
     check(f"RW11-M02 confirmation read fails after direct SQL {mutation}",
           status == 500 and sql("SELECT out_entry_id FROM fund_transfer_instructions "
                                 f"WHERE id={probe}") == "NULL", str(body))
@@ -262,7 +272,8 @@ finally:
     original_values = ", ".join(map(sql_literal, values))
     sql(f"INSERT INTO audit_events ({column_list}) VALUES ({original_values})")
 
-status, body = confirm(exec1, probe, "RW11-CHAIN-PROBE")
+status, body = confirm(exec1, probe, "RW11-CHAIN-PROBE",
+                       source_instruction_id=probe)
 check("RW11-M02 confirmation read succeeds after restoring the audit record",
       status == 201, str(body))
 

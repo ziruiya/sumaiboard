@@ -568,6 +568,7 @@ status, body = exec1.call("POST", f"{G103}/transfers/{t_m20}/legs", {
         "confirmer_user_id": 4, "account_id": company_id,
         "direction": "OUT", "amount": 5000,
         "funds_date": "2029-05-10", "evidence_file_id": evidence_file,
+        "source_instruction_id": t_m20,
         "fact_ref": "RW9-M20-OUT"}})
 assert status == 201, (status, body)
 txn_m20_in = bank_txn9(comp2_id, "IN", 5000, "2029-06-05")

@@ -56,6 +56,7 @@ def leg(tid, which):
             "account_id": acc_a if which == "OUT" else acc_b,
             "direction": which, "amount": 1000,
             "funds_date": "2027-02-15", "evidence_file_id": 1,
+            "source_instruction_id": tid,
             "fact_ref": f"RW1-M18-{tid}-{which}"}})
 
 # current record grants scope:transfer -> OUT leg passes the period gate

@@ -152,7 +152,8 @@ status, body = leg10(t_a, "OUT", "2030-03-10",
                      evidence_file_id=agg_file,
                      fact_confirmation=conf10(
                          company_id, "OUT", 12000, "2030-03-10",
-                         agg_file, "RW10-FACT-A"))
+                         agg_file, "RW10-FACT-A",
+                         source_instruction_id=t_a))
 audit_reason = sql(
     "SELECT reason FROM audit_events WHERE "
     "action='g103.transfers.manual_fact_confirmed' AND "
@@ -221,7 +222,8 @@ status, body = leg10(t_c, "OUT", "2030-03-10",
                      evidence_file_id=agg_file,
                      fact_confirmation=conf10(
                          company_id, "OUT", 8000, "2030-03-10",
-                         agg_file, "RW10-FACT-C"))
+                         agg_file, "RW10-FACT-C",
+                         source_instruction_id=t_c))
 check("RW10-M02h one aggregate evidence file may prove several "
       "distinct fund facts (file_id is not the fact identity)",
       status == 201, str(status) + str(body)[:240])

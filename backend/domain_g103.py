@@ -1241,6 +1241,31 @@ def register_g103_routes(app, connect, require_actor, audit,
                     # The persisted instruction and its leg identify a
                     # manual fact. A wrapper can refer to the original but
                     # cannot create a confirmation on its behalf.
+                    # RW-12 (M-02-R2): direct booking is lawful ONLY
+                    # when the fact's source identity is explicitly
+                    # declared -- the original instruction that owns
+                    # the fact (source_instruction_id) or the
+                    # account-scoped bank reference the fact is
+                    # expected to match (expected_bank_ref). Both are
+                    # persisted in the hash-chained confirmation
+                    # record and reusable across instructions: the
+                    # dedupe below recognises a wrapper declaring the
+                    # original or the same bank reference. When
+                    # NEITHER is declared the source identity cannot
+                    # be determined, so the fact is routed to manual
+                    # review to fix its source identity -- it is
+                    # never booked directly on the strength of the
+                    # wrapper's own fresh identity (the former
+                    # .get(..., row_id) default silently degraded
+                    # the anti-duplicate identity to the new
+                    # instruction itself).
+                    if "source_instruction_id" not in conf and \
+                            conf.get("expected_bank_ref") is None:
+                        blocked(["人工事実の出所身份（元の振替指示の"
+                                 "指定または銀行参照）が宣言されていない"
+                                 "ため直接記帳できません。出所身份を"
+                                 "人工核查で確定してから再提出して"
+                                 "ください"])
                     source_id = conf.get("source_instruction_id", row_id)
                     if not _is_int(source_id):
                         blocked(["source_instruction_id が正しくありません"])
@@ -8490,6 +8515,55 @@ def register_g103_routes(app, connect, require_actor, audit,
         value = _json_of(row["value_json"])
         return value if isinstance(value, str) else "NOT_STARTED"
 
+    # RW-12 (M-10-R1): the pending-verification set recorded when a
+    # fee/expense domain is activated ahead of settlement generation.
+    # Persisted per domain as {month: [contract_id, ...]} so the
+    # settlement and remittance stages can enforce it later instead
+    # of silently skipping those contracts.
+    def cutover_pending_map(db, domain):
+        row = db.execute(
+            """SELECT value_json FROM system_configs WHERE config_key=?""",
+            (f"cutover_pending:{domain}",)).fetchone()
+        if row is None:
+            return {}
+        value = _json_of(row["value_json"])
+        return value if isinstance(value, dict) else {}
+
+    def cutover_pending_ids(db, domain, month):
+        entries = cutover_pending_map(db, domain).get(str(month)[:10]) or []
+        return {int(v) for v in entries if _is_int(v)}
+
+    def record_cutover_pending(db, domain, month, contract_ids):
+        if not contract_ids:
+            return
+        mapping = cutover_pending_map(db, domain)
+        key = str(month)[:10]
+        mapping[key] = sorted(set(mapping.get(key) or [])
+                              | {int(v) for v in contract_ids})
+        db.execute(
+            """INSERT INTO system_configs (config_key, value_json, updated_at)
+               VALUES (?, ?, UTC_TIMESTAMP())
+               ON DUPLICATE KEY UPDATE value_json=VALUES(value_json)""",
+            (f"cutover_pending:{domain}", json.dumps(mapping)))
+
+    def clear_cutover_pending(db, domain, month, contract_id):
+        mapping = cutover_pending_map(db, domain)
+        key = str(month)[:10]
+        current = mapping.get(key) or []
+        kept = [v for v in current if int(v) != int(contract_id)]
+        if len(kept) == len(current):
+            return False
+        if kept:
+            mapping[key] = kept
+        else:
+            mapping.pop(key, None)
+        db.execute(
+            """INSERT INTO system_configs (config_key, value_json, updated_at)
+               VALUES (?, ?, UTC_TIMESTAMP())
+               ON DUPLICATE KEY UPDATE value_json=VALUES(value_json)""",
+            (f"cutover_pending:{domain}", json.dumps(mapping)))
+        return True
+
     @router.post("/settlements/{row_id}/finalize")
     def finalize_settlement103(row_id: int, actor=Depends(finance)):
         def operation(db):
@@ -8511,6 +8585,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                 blocked([f"切替領域 {d} が ACTIVATED ではありません"
                          "（精算確定は management_fee＋expenses 双方の"
                          "ACTIVATED が必要：互換矩陣）" for d in missing_domains])
+            # RW-12 (M-10-R1): was this contract recorded as pending
+            # verification when a domain was activated ahead of its
+            # settlement? Its discharge below then applies at this
+            # settlement stage.
+            pending_domains = [d for d in ("management_fee", "expenses")
+                               if int(contract["id"]) in
+                               cutover_pending_ids(db, d, month)]
             snapshot = _json_of(settlement["calculation_snapshot"], {}) or {}
             # Re-verify against CURRENT facts: any material change since
             # approval voids the approval (EX-20).
@@ -8686,6 +8767,23 @@ def register_g103_routes(app, connect, require_actor, audit,
                      note="送金義務は同一事務で生成（§8.1/§7.2）。"
                           "生成条件が不足する場合は確定事務全体を"
                           "回滚し blockers を返します（B5 厳格口径）")
+            if pending_domains:
+                # Finalization succeeded, so the pending record is
+                # discharged in the same transaction and the
+                # discharge itself is audited. A failed or
+                # invalidated finalization leaves the record in
+                # place -- it is never silently dropped.
+                for _pending_domain in pending_domains:
+                    clear_cutover_pending(db, _pending_domain, month,
+                                          int(contract["id"]))
+                audit103(db, actor, "g103.cutover.pending_verified",
+                         "system_configs", None,
+                         note=f"contract {int(contract['id'])} "
+                              f"month={str(month)[:10]} domains="
+                              f"{','.join(pending_domains)}: finalization "
+                              "passed the EX-20 re-verification on the "
+                              "current source facts; pending "
+                              "verification discharged")
             return settlement_view(db, get(db, "owner_settlements", row_id))
         result = write(operation)
         if isinstance(result, dict) and result.get("__approval_invalidated__"):
@@ -13123,18 +13221,34 @@ def register_g103_routes(app, connect, require_actor, audit,
                         "actor_id": actor.user_id}
             verified_ids = None
             bootstrap = False
+            pending_ids = []
             if target == "ACTIVATED":
-                # Fee and expense activation enables settlement finalization.
-                # First-month activation checks existing evidence. Remittance
-                # consumes settlements, and an explicit period also requests
-                # verification of the month's settlement inputs.
-                verify_sources = (domain == "remittance"
-                                  or bool(values.get("period_month")))
+                # RW-12 (M-10-R1): the source-fact set is ALWAYS
+                # computed independently -- it is never again gated
+                # on an optional request field (the former
+                # verify_sources switch let a fee/expense activation
+                # that omitted period_month treat contracts holding
+                # real source facts as outside the applicable set).
+                # Fee/expense first-month activation may still
+                # precede settlement generation, but a contract with
+                # source facts and no settlement snapshot then
+                # becomes PENDING VERIFICATION (persisted below)
+                # instead of being silently excluded, and the
+                # activation is not a true empty-set bootstrap.
+                # Remittance consumes settlements, so for that
+                # domain a missing snapshot remains a hard failure,
+                # and any pending set recorded by the fee/expense
+                # domains for the same month is merged into this
+                # verification set so it cannot be skipped there
+                # either.
                 check_month = _check_month(
                     values.get("period_month") or values["first_month"],
                     "period_month")
-                source_ids = (cutover_settlement_source_ids(db, check_month)
-                              if verify_sources else set())
+                source_ids = cutover_settlement_source_ids(db, check_month)
+                if domain == "remittance":
+                    for _other_domain in ("management_fee", "expenses"):
+                        source_ids |= cutover_pending_ids(
+                            db, _other_domain, check_month)
                 _stl_rows = db.execute(
                     """SELECT management_contract_id AS cid, status,
                               payable_amount, id
@@ -13162,8 +13276,11 @@ def register_g103_routes(app, connect, require_actor, audit,
                 for cid in sorted(expected_ids):
                     rows_here = applicable.get(cid) or []
                     if cid in source_ids and not rows_here:
-                        failures.append(
-                            f"契约 {cid}: 精算計算スナップショットがありません")
+                        if domain == "remittance":
+                            failures.append(
+                                f"契约 {cid}: 精算計算スナップショットがありません")
+                        else:
+                            pending_ids.append(cid)
                         continue
                     inflight = [r for r in rows_here
                                 if r["status"] != "FINALIZED"]
@@ -13202,20 +13319,24 @@ def register_g103_routes(app, connect, require_actor, audit,
                 excluded_with_basis = [
                     {"contract_id": int(r["id"]),
                      "basis": ("NO_SETTLEMENT_FACT_IN_MONTH: no qualifying "
-                               "settlement inputs or verification evidence"
-                               if verify_sources else
-                               "NO_SETTLEMENT_EVIDENCE_IN_MONTH: first-month "
-                               "activation precedes settlement verification")}
+                               "settlement inputs or verification evidence")}
                     for r in _covering_rows
                     if int(r["id"]) not in expected_ids]
                 # Bootstrap is lawful ONLY when the applicable set
-                # is truly empty; the scope and the basis are
-                # recorded on the transition audit below.
-                bootstrap = not expected_ids
+                # is truly empty -- no source facts, no snapshots,
+                # no READY markers and no pending-verification
+                # contracts. A first-month activation carrying a
+                # pending set is a pre-activation, never a bootstrap;
+                # the scope and the basis are recorded on the
+                # transition audit below.
+                bootstrap = not expected_ids and not pending_ids
                 if failures:
                     blocked(["二重計算照合が未解消のため ACTIVATED に"
                              "できません（§7.4/§12）: "
                              + "／".join(failures)])
+                if pending_ids:
+                    record_cutover_pending(db, domain, check_month,
+                                           pending_ids)
             insert(db, actor, "g103_cutover_transitions", dict(
                 domain=domain,
                 scope_ref=(f"contract:{contract_id}"
@@ -13251,6 +13372,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                          note=f"{domain}: month={check_month} "
                               f"applicable={len(expected_ids)} "
                               f"verified={verified_ids} "
+                              f"pending={pending_ids} "
                               f"bootstrap={bootstrap} "
                               f"excluded_count={len(excluded_with_basis)} "
                               f"excluded_sha256={_excl_digest}")
@@ -13269,6 +13391,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             if verified_ids is not None:
                 result["verified_contract_ids"] = verified_ids
                 result["verified_scope_bootstrap"] = bool(bootstrap)
+                result["pending_verification_contract_ids"] = pending_ids
                 result["excluded_with_basis"] = excluded_with_basis
             return result
         return write(operation)

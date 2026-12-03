@@ -740,6 +740,7 @@ status, body = exec1.call("POST", f"{G103}/transfers/{t1}/legs", {
         "confirmer_user_id": 4, "account_id": company_id,
         "direction": "OUT", "amount": 5000,
         "funds_date": "2028-05-10", "evidence_file_id": evidence_file,
+        "source_instruction_id": t1,
         "fact_ref": "RW8-M20-BRIDGE-T1"}})
 assert status == 201, (status, body)
 item_t1 = {"direction": "LEDGER_ONLY", "amount": 5000,
