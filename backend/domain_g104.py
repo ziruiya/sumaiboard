@@ -5628,16 +5628,34 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     submitted = {}
                     break
                 submitted[identity] = item
-        # RW3-M04 + RW4-M03: coverage against the INDEPENDENTLY resolved
-        # required set. The set persisted at ISSUE as independent
-        # immutable metadata (report_required_sets, migration v16)
-        # governs when present -- its set_hash integrity is verified
-        # first (tampering fails closed) -- so later baseline revisions
-        # do not rewrite historical validity; instances without a
-        # persisted row (pre-v16 / cloned) resolve live. The caller's
-        # submission never defines the set.
+        # RW3-M04 + RW4-M03 + RW5-M01: coverage against the
+        # INDEPENDENTLY resolved required set. The set persisted at
+        # ISSUE as independent immutable metadata
+        # (report_required_sets, migration v16) governs when present
+        # -- its set_hash integrity is verified first (tampering
+        # fails closed) AND, per RW5-M01, the row set_hash must equal
+        # the required_set_hash frozen in the issuance package -- so
+        # later baseline revisions do not rewrite historical validity;
+        # instances without a persisted row resolve live ONLY when
+        # their package declares no required_set_hash binding
+        # (historical documents); a declared binding with a missing
+        # row fails closed. The caller's submission never defines
+        # the set.
         required = None
         derived = set()
+        # RW5-M01: the issuance package froze the required set's hash
+        # into package_manifest.required_set_hash at ISSUE. Reading the
+        # persisted set must close that binding: the row's set_hash has
+        # to equal the frozen package value (a self-consistent rewrite
+        # of the row alone is not the issued set), and a package that
+        # declares the binding but has no persisted row fails closed --
+        # the live-recompute fallback below is kept ONLY for historical
+        # documents whose package carries no such binding.
+        manifest = _parse_json(inst["package_manifest"], {})
+        bound_set_hash = (
+            manifest.get("required_set_hash")
+            if isinstance(manifest, dict) else None
+        )
         rs_row = db.execute(
             """SELECT * FROM report_required_sets
                WHERE tenant_id=? AND instance_id=?""",
@@ -5659,9 +5677,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ):
                 reasons.append(
                     "保存された必須項目集合のハッシュが一致しません（RW4-M03）")
+            elif bound_set_hash and rs_row["set_hash"] != bound_set_hash:
+                reasons.append(
+                    "保存された必須項目集合のハッシュが発行パッケージの"
+                    "required_set_hash と一致しません（RW5-M01）")
             else:
                 required = set(rs_required)
                 derived = set(rs_derived)
+        elif bound_set_hash:
+            reasons.append(
+                "発行パッケージに required_set_hash が記録されているにも"
+                "かかわらず保存された必須項目集合が存在しません（RW5-M01）")
+            required = None
         else:
             required, _bid, _bver, derived, _basis, req_err = \
                 _report_required_set(db, inst)
