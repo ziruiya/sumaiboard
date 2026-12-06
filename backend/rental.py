@@ -820,7 +820,24 @@ TABLE_DEFINITIONS = {
         delivery_id BIGINT NOT NULL, event_type VARCHAR(32) NOT NULL,
         corrects_event_id BIGINT NULL, correction_effect VARCHAR(16) NULL,
         occurred_at DATETIME(6) NOT NULL, recorded_by INT NOT NULL,
-        evidence_file_id BIGINT NULL, note TEXT NULL
+        evidence_file_id BIGINT NULL, receipt_id BIGINT NULL, note TEXT NULL
+    """,
+    # ---- G1-04 RW-3 trusted fact carriers (migration v15) ----
+    "delivery_execution_receipts": """
+        delivery_id BIGINT NOT NULL, package_hash CHAR(64) NOT NULL,
+        method VARCHAR(24) NOT NULL, destination_party_id BIGINT NOT NULL,
+        destination_hash CHAR(64) NOT NULL, result VARCHAR(16) NOT NULL,
+        executed_at DATETIME(6) NOT NULL, executor_id VARCHAR(64) NOT NULL,
+        execution_reference VARCHAR(191) NOT NULL,
+        UNIQUE (tenant_id, delivery_id)
+    """,
+    "manual_delivery_verifications": """
+        delivery_id BIGINT NOT NULL, event_id BIGINT NOT NULL,
+        package_hash CHAR(64) NOT NULL, method VARCHAR(24) NOT NULL,
+        recipient_party_id BIGINT NOT NULL, evidence_file_id BIGINT NOT NULL,
+        evidence_sha256 CHAR(64) NOT NULL, occurred_at DATETIME(6) NOT NULL,
+        verified_by INT NOT NULL, verified_at DATETIME(6) NOT NULL,
+        verification_result VARCHAR(16) NOT NULL
     """,
     "electronic_consents": """
         party_id BIGINT NOT NULL, scope_type VARCHAR(16) NOT NULL,
@@ -2759,7 +2776,7 @@ G104_TABLE_COLUMNS = {
     "delivery_events": _G104_BASE_COLUMNS + (
         "delivery_id", "event_type", "corrects_event_id",
         "correction_effect", "occurred_at", "recorded_by",
-        "evidence_file_id", "note",
+        "evidence_file_id", "receipt_id", "note",
     ),
     "electronic_consents": _G104_BASE_COLUMNS + (
         "party_id", "scope_type", "scope_types", "method_types",
@@ -2903,6 +2920,60 @@ def verify_g104_schema(db):
     return True
 
 
+G104_RW3_TABLE_COLUMNS = {
+    "delivery_execution_receipts": _G104_BASE_COLUMNS + (
+        "delivery_id", "package_hash", "method", "destination_party_id",
+        "destination_hash", "result", "executed_at", "executor_id",
+        "execution_reference",
+    ),
+    "manual_delivery_verifications": _G104_BASE_COLUMNS + (
+        "delivery_id", "event_id", "package_hash", "method",
+        "recipient_party_id", "evidence_file_id", "evidence_sha256",
+        "occurred_at", "verified_by", "verified_at", "verification_result",
+    ),
+}
+
+G104_RW3_NEW_TABLES = tuple(G104_RW3_TABLE_COLUMNS)
+
+G104_RW3_ADDED_COLUMNS = (
+    ("delivery_events", "receipt_id", "receipt_id BIGINT NULL"),
+)
+
+
+def add_g104_rw3_schema(db):
+    """G1-04 RW-3 migration v15: trusted execution receipts and manual
+    delivery verification records (spec supplement 20261207, items 1/4).
+    Additive only; idempotent via CREATE IF NOT EXISTS / column guards."""
+    for table in G104_RW3_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    for table, column, definition in G104_RW3_ADDED_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+def verify_g104_rw3_schema(db):
+    """Startup gate for the G1-04 RW-3 v15 objects."""
+    missing = []
+    for table in G104_RW3_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW3_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    for table, column, _definition in G104_RW3_ADDED_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-04 RW-3 migration v15 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -2922,7 +2993,8 @@ def ensure_rental_schema(db):
                              (11, add_g103_rw5_schema),
                              (12, add_g103_rw6_schema),
                              (13, add_g103_rw13_schema),
-                             (14, add_g104_schema)):
+                             (14, add_g104_schema),
+                             (15, add_g104_rw3_schema)):
         if version in applied:
             continue
         if migrate:
@@ -2947,6 +3019,7 @@ def ensure_rental_schema(db):
     verify_g103_rw6_schema(db)
     verify_g103_rw13_schema(db)
     verify_g104_schema(db)
+    verify_g104_rw3_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):
