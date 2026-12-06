@@ -839,6 +839,14 @@ TABLE_DEFINITIONS = {
         verified_by INT NOT NULL, verified_at DATETIME(6) NOT NULL,
         verification_result VARCHAR(16) NOT NULL
     """,
+    # ---- G1-04 RW-4 required-set persistence (migration v16) ----
+    "report_required_sets": """
+        instance_id BIGINT NOT NULL, baseline_id BIGINT NULL,
+        baseline_version INT NULL, required_items JSON NOT NULL,
+        derived_items JSON NOT NULL, basis JSON NOT NULL,
+        set_hash CHAR(64) NOT NULL,
+        UNIQUE (tenant_id, instance_id)
+    """,
     "electronic_consents": """
         party_id BIGINT NOT NULL, scope_type VARCHAR(16) NOT NULL,
         scope_types JSON NULL, method_types JSON NOT NULL,
@@ -2974,6 +2982,45 @@ def verify_g104_rw3_schema(db):
     return True
 
 
+G104_RW4_TABLE_COLUMNS = {
+    "report_required_sets": _G104_BASE_COLUMNS + (
+        "instance_id", "baseline_id", "baseline_version",
+        "required_items", "derived_items", "basis", "set_hash",
+    ),
+}
+
+G104_RW4_NEW_TABLES = tuple(G104_RW4_TABLE_COLUMNS)
+
+
+def add_g104_rw4_schema(db):
+    """G1-04 RW-4 migration v16: independent immutable persistence for
+    the report required set (RW4-M03 scheme 2). Additive only;
+    idempotent via CREATE IF NOT EXISTS."""
+    for table in G104_RW4_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+
+
+def verify_g104_rw4_schema(db):
+    """Startup gate for the G1-04 RW-4 v16 objects."""
+    missing = []
+    for table in G104_RW4_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW4_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-04 RW-4 migration v16 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -2994,7 +3041,8 @@ def ensure_rental_schema(db):
                              (12, add_g103_rw6_schema),
                              (13, add_g103_rw13_schema),
                              (14, add_g104_schema),
-                             (15, add_g104_rw3_schema)):
+                             (15, add_g104_rw3_schema),
+                             (16, add_g104_rw4_schema)):
         if version in applied:
             continue
         if migrate:
@@ -3020,6 +3068,7 @@ def ensure_rental_schema(db):
     verify_g103_rw13_schema(db)
     verify_g104_schema(db)
     verify_g104_rw3_schema(db)
+    verify_g104_rw4_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):

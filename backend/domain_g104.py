@@ -160,33 +160,29 @@ def register_delivery_executor(method, executor_id, fn):
     DELIVERY_EXECUTORS[method] = (executor_id, fn)
 
 
-def _simulated_test_executor(method, ctx):
-    """Simulated executor for the isolated test stack ONLY. The result is
-    steered by destination_snapshot.simulated_result (default SUCCESS) so
-    counterexample suites can exercise FAILED/UNKNOWN receipts through the
-    same issuance path and completion predicate as production."""
-    dest = ctx["destination_snapshot"]
-    result = dest.get("simulated_result") or "SUCCESS"
-    if result not in ("SUCCESS", "FAILED", "UNKNOWN"):
-        result = "SUCCESS"
-    return {
-        "result": result,
-        "execution_reference": f"simulated:{ctx['execution_idempotency_key']}",
-    }
-
-
 def _register_startup_executors():
-    # The simulated executor is reachable only when BOTH the explicit env
-    # switch is set AND the deployment id marks a test deployment.
-    # Production and sample deployments can never register it.
-    if (
-        os.environ.get("G104_TEST_EXECUTOR_ENABLED") == "1"
-        and "test" in os.environ.get("DEPLOYMENT_ID", "")
-    ):
-        for method in ("HAND", "EMAIL_SEND"):
-            register_delivery_executor(
-                method, "simulated-test-executor", _simulated_test_executor,
-            )
+    # RW4-M01: the simulated test executor is NOT part of this package.
+    # It lives outside the application (tests/live/g104_test_executor.py)
+    # and can enter the process only through this explicit plugin
+    # injection point: the dedicated env var G104_TEST_EXECUTOR_PLUGIN
+    # must point at the plugin file. Production / sample / verify
+    # startup paths never set it, and the production image does not
+    # contain the tests tree at all, so the simulated executor is
+    # structurally unreachable outside the isolated test stack. The old
+    # env-switch + DEPLOYMENT_ID substring gate is deleted, and no
+    # application code reads caller-supplied steering fields.
+    plugin_path = os.environ.get("G104_TEST_EXECUTOR_PLUGIN", "").strip()
+    if not plugin_path:
+        return
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "g104_test_executor_plugin", plugin_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"G104_TEST_EXECUTOR_PLUGIN cannot be loaded: {plugin_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.register_executors(register_delivery_executor)
 
 
 _register_startup_executors()
@@ -1678,6 +1674,30 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     db, actor, inst, doc_number,
                 )
 
+            # RW4-M03 (scheme 2): for report documents, resolve the
+            # required set BEFORE the package is bound and persist it as
+            # independent immutable metadata (report_required_sets);
+            # only its set_hash enters package_manifest. The confirmed
+            # content_snapshot / content_hash are never rewritten here,
+            # so approval_hash, package_manifest.content_hash and
+            # document_instances.content_hash stay one consistent chain.
+            required_set_payload = None
+            if inst["document_type"] in ("PERIODIC_REPORT", "FINAL_REPORT"):
+                req, base_id, base_ver, derived, req_basis, req_err = \
+                    _report_required_set(db, inst)
+                if req_err is not None:
+                    fail_issue(req_err)
+                required_set_payload = {
+                    "instance_id": int(instance_id),
+                    "baseline_id": base_id,
+                    "baseline_version": base_ver,
+                    "required": sorted(req),
+                    "derived": sorted(derived),
+                    "basis": req_basis,
+                }
+                required_set_payload["set_hash"] = _required_set_hash(
+                    instance_id, base_id, base_ver, req, derived, req_basis)
+
             package_manifest = {
                 "doc_number": doc_number,
                 "document_type": inst["document_type"],
@@ -1689,6 +1709,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "file_id": file_id,
                 "file_sha256": file_sha256,
             }
+            if required_set_payload is not None:
+                package_manifest["required_set_hash"] = \
+                    required_set_payload["set_hash"]
             package_hash = canonical_sha256(package_manifest)
 
             if inst["supersedes_instance_id"] is not None:
@@ -1715,24 +1738,21 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 issued_by=actor.user_id,
                 issued_at=_now_utc(),
             )
-            if inst["document_type"] in ("PERIODIC_REPORT", "FINAL_REPORT"):
-                # RW3-M04: persist the baseline identity and the resolved
-                # required set actually used, inside the content snapshot
-                # (supplement item 2: version & derivation record).
-                req, base_id, base_ver, derived, req_err = \
-                    _report_required_set(db, inst)
-                if req_err is not None:
-                    fail_issue(req_err)
-                snapshot_rw3 = dict(snapshot) if isinstance(snapshot, dict) else {}
-                snapshot_rw3["rw3_required_set"] = {
-                    "baseline_id": base_id,
-                    "baseline_version": base_ver,
-                    "required": sorted(req),
-                    "derived": sorted(derived),
-                }
-                issue_values["content_snapshot"] = canonical_json(snapshot_rw3)
-                issue_values["content_hash"] = canonical_sha256(snapshot_rw3)
             update(db, actor, "document_instances", inst, issue_values)
+            if required_set_payload is not None:
+                # RW4-M03: persist the required set as independent
+                # immutable metadata in the same transaction as ISSUE.
+                insert(db, actor, "report_required_sets", dict(
+                    instance_id=int(instance_id),
+                    baseline_id=required_set_payload["baseline_id"],
+                    baseline_version=required_set_payload["baseline_version"],
+                    required_items=canonical_json(
+                        required_set_payload["required"]),
+                    derived_items=canonical_json(
+                        required_set_payload["derived"]),
+                    basis=canonical_json(required_set_payload["basis"]),
+                    set_hash=required_set_payload["set_hash"],
+                ))
             audit104(
                 db, actor, "g104.instances.issue",
                 "document_instances", instance_id, ref=doc_number,
@@ -2682,25 +2702,17 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 qualifying.add(e["event_type"])
         return qualifying
 
-    # -- RW3-M03: manual delivery legality (supplement item 4) ---------
-    def _manual_legality(db, delivery, *, events=None):
-        if delivery["legality_assessment"] == "ILLEGAL_RECORDED":
-            # Recorded illegality is a preserved fact; later evidence or
-            # verification never upgrades it automatically.
-            return "ILLEGAL_RECORDED"
-        inst = db.execute(
-            """SELECT id, recipient_party_id, document_type
-               FROM document_instances WHERE tenant_id=? AND id=?""",
-            (TENANT_ID, delivery["instance_id"]),
-        ).fetchone()
-        if inst is None:
-            return "UNVERIFIED"
-        if events is None:
-            events = db.execute(
-                """SELECT * FROM delivery_events
-                   WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
-                (TENANT_ID, delivery["id"]),
-            ).fetchall()
+    # -- RW3-M03 + RW4-M02: manual verification binding ----------------
+    def _verified_manual_events(db, delivery, inst, events):
+        """The events of this MANUAL_REGISTERED delivery that carry a
+        valid PASSED verification binding for THIS delivery and THIS
+        event (package / method / recipient / evidence hash / occurred_at
+        all bound; electronic methods additionally need the historical
+        provision gate). RW4-M02: legality, completion and completion
+        time all derive from exactly this set -- one event's verification
+        never lends credibility to another, unverified event. Auxiliary
+        process events are not completion facts and need no verification.
+        """
         invalidated_ids = {
             int(e["corrects_event_id"])
             for e in events
@@ -2708,6 +2720,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             and e["correction_effect"] == "INVALIDATE"
             and e["corrects_event_id"] is not None
         }
+        verified = []
         for e in events:
             if int(e["id"]) in invalidated_ids:
                 continue
@@ -2747,8 +2760,93 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     )
                     if not ok:
                         continue
-                return "LEGAL"
+                verified.append(e)
+                break
+        return verified
+
+    def _manual_legality(db, delivery, *, events=None):
+        if delivery["legality_assessment"] == "ILLEGAL_RECORDED":
+            # Recorded illegality is a preserved fact; later evidence or
+            # verification never upgrades it automatically.
+            return "ILLEGAL_RECORDED"
+        inst = db.execute(
+            """SELECT id, recipient_party_id, document_type
+               FROM document_instances WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, delivery["instance_id"]),
+        ).fetchone()
+        if inst is None:
+            return "UNVERIFIED"
+        if events is None:
+            events = db.execute(
+                """SELECT * FROM delivery_events
+                   WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
+                (TENANT_ID, delivery["id"]),
+            ).fetchall()
+        if _verified_manual_events(db, delivery, inst, events):
+            return "LEGAL"
         return "UNVERIFIED"
+
+    def _trusted_completion_events(db, delivery, *, events=None):
+        """RW4-M02/M05 shared trusted-event resolution. Returns the live
+        (non-invalidated, non-CORRECTION) events that may contribute to
+        this delivery's completion facts:
+        - SYSTEM_EXECUTED: only events whose receipt binds this exact
+          delivery/package/method/destination with result=SUCCESS.
+        - MANUAL_REGISTERED: only events in the verified set
+          (_verified_manual_events).
+        delivery_completed() and _delivery_completed_at() both derive
+        from this single set, so state and time can never disagree."""
+        inst = db.execute(
+            """SELECT id, recipient_party_id, package_hash, document_type
+               FROM document_instances WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, delivery["instance_id"]),
+        ).fetchone()
+        if inst is None:
+            return []
+        dest = _parse_json(delivery["destination_snapshot"], {})
+        if not isinstance(dest, dict):
+            return []
+        if events is None:
+            events = db.execute(
+                """SELECT * FROM delivery_events
+                   WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
+                (TENANT_ID, delivery["id"]),
+            ).fetchall()
+        invalidated_ids = {
+            int(e["corrects_event_id"])
+            for e in events
+            if e["event_type"] == "CORRECTION"
+            and e["correction_effect"] == "INVALIDATE"
+            and e["corrects_event_id"] is not None
+        }
+        live_events = [
+            e for e in events
+            if int(e["id"]) not in invalidated_ids
+            and e["event_type"] != "CORRECTION"
+        ]
+        channel = delivery["channel"]
+        if channel == "SYSTEM_EXECUTED":
+            trusted = []
+            for e in live_events:
+                if e["receipt_id"] is None:
+                    continue
+                receipt = db.execute(
+                    """SELECT * FROM delivery_execution_receipts
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, int(e["receipt_id"])),
+                ).fetchone()
+                if receipt is not None and _receipt_valid_for_completion(
+                    db, receipt, delivery, inst, dest,
+                ):
+                    trusted.append(e)
+            return trusted
+        if channel == "MANUAL_REGISTERED":
+            verified_ids = {
+                int(e["id"])
+                for e in _verified_manual_events(db, delivery, inst, events)
+            }
+            return [e for e in live_events if int(e["id"]) in verified_ids]
+        return []
 
     def delivery_completed(db, delivery, *, events=None):
         inst = db.execute(
@@ -2802,16 +2900,26 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     or delivery["qualification_check"] == "FAILED"
                 ):
                     return False
-            # RW3-M02: completion counts ONLY receipt-bound events whose
-            # receipts validate against this delivery. evidence_file_id
-            # presence is irrelevant for system execution.
-            valid_types = _system_qualifying_event_types(
-                db, delivery, inst, dest, live_events,
-            )
+            # RW3-M02 + RW4-M02: completion counts ONLY trusted events
+            # from the shared resolution (_trusted_completion_events):
+            # receipt-bound events for SYSTEM_EXECUTED, verification-
+            # bound events for MANUAL_REGISTERED. An unverified manual
+            # event never contributes, even when another event of the
+            # same delivery is verified. evidence_file_id presence is
+            # irrelevant for system execution.
+            valid_types = {
+                e["event_type"]
+                for e in _trusted_completion_events(
+                    db, delivery, events=events)
+            }
         elif channel == "MANUAL_REGISTERED":
             if _manual_legality(db, delivery, events=events) != "LEGAL":
                 return False
-            valid_types = {e["event_type"] for e in live_events}
+            valid_types = {
+                e["event_type"]
+                for e in _trusted_completion_events(
+                    db, delivery, events=events)
+            }
         else:
             return False
 
@@ -3557,23 +3665,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def _delivery_completed_at(db, delivery):
         if not delivery_completed(db, delivery):
             return None
-        events = db.execute(
-            """SELECT * FROM delivery_events
-               WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
-            (TENANT_ID, delivery["id"]),
-        ).fetchall()
-        invalidated_ids = {
-            int(e["corrects_event_id"])
-            for e in events
-            if e["event_type"] == "CORRECTION"
-            and e["correction_effect"] == "INVALIDATE"
-            and e["corrects_event_id"] is not None
-        }
+        # RW4-M05: the completion time derives from the SAME trusted
+        # event set as the completion state (_trusted_completion_events)
+        # -- never from unverified / unbound events.
         completing_times = [
             _check_datetime(e["occurred_at"], "occurred_at")
-            for e in events
-            if int(e["id"]) not in invalidated_ids
-            and e["event_type"] in (
+            for e in _trusted_completion_events(db, delivery)
+            if e["event_type"] in (
                 "RECORD_COMPLETED", "DELIVERED_BASIS", "RECEIPT_CONFIRMED",
             )
             and e["occurred_at"] is not None
@@ -5325,19 +5423,40 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     # ------------------------------------------------------------------
     # S10: Report periods, validity/completeness criteria, exemptions
     # ------------------------------------------------------------------
+    def _required_set_hash(instance_id, baseline_id, baseline_version,
+                           required, derived, basis):
+        """RW4-M03: integrity hash over the persisted required-set
+        metadata payload (report_required_sets)."""
+        return canonical_sha256({
+            "instance_id": int(instance_id),
+            "baseline_id": baseline_id,
+            "baseline_version": baseline_version,
+            "required": sorted(required),
+            "derived": sorted(derived),
+            "basis": basis,
+        })
+
     def _report_required_set(db, inst):
-        """RW3-M04 (supplement item 2): the required implementation-item
-        set is resolved INDEPENDENTLY of the caller's submission:
-        required = B_applicable U F_derived.
+        """RW3-M04 (supplement item 2) + RW4-M04: the required
+        implementation-item set is resolved INDEPENDENTLY of the
+        caller's submission: required = B_applicable U F_derived.
         B_applicable: IMPLEMENTATION_ITEM entries of the ACTIVE statutory
         baseline for the report's legal_class, filtered by each item's
         applicability condition against the target contract.
         F_derived (append-only, exactly two kinds): a real money fact for
         the contract inside the report period derives management.money;
         an in-scope SS11 complaint fact derives management.complaints.
-        Returns (required, baseline_id, baseline_version, derived, error).
-        Any indeterminacy is an error (fail-closed), never an empty set
-        silently treated as satisfied."""
+        Returns (required, baseline_id, baseline_version, derived, basis,
+        error), where basis records the per-item applicability
+        determination (APPLICABLE / NOT_APPLICABLE).
+        RW4-M04: applicability is THREE-VALUED. A condition referencing a
+        missing contract field, a NULL value, or a non-flag type is
+        UNKNOWN and fails closed (error) -- never a KeyError, never
+        silently treated as not-applicable. A baseline with NO
+        IMPLEMENTATION_ITEM at all cannot form a valid set (anomalous
+        empty set -> error); a baseline whose IMPLEMENTATION_ITEMs are
+        all judged NOT_APPLICABLE on known values yields a LEGAL empty
+        set, with the determinations recorded in basis."""
         srefs = _parse_json(inst["subject_refs"], {})
         p_start = _as_date(srefs.get("period_start")) if isinstance(srefs, dict) else None
         p_end = _as_date(srefs.get("period_end")) if isinstance(srefs, dict) else None
@@ -5348,12 +5467,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             (TENANT_ID, inst["legal_class"]),
         ).fetchone()
         if base is None:
-            return (set(), None, None, set(),
+            return (set(), None, None, set(), {},
                     "有効な法定基準（ACTIVE）が存在しないため必須項目集合を"
                     "確定できません（RW3-M04）")
         items = _parse_json(base["items"], [])
         if not isinstance(items, list):
-            return (set(), None, None, set(),
+            return (set(), None, None, set(), {},
                     "法定基準の items が異常です（RW3-M04）")
         contract = db.execute(
             """SELECT * FROM management_contracts
@@ -5361,28 +5480,53 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             (TENANT_ID, inst["management_contract_id"]),
         ).fetchone()
         required = set()
+        basis = {}
+        impl_count = 0
         for it in items:
             if not isinstance(it, dict):
                 continue
             if it.get("item_kind") != "IMPLEMENTATION_ITEM":
                 continue
+            impl_count += 1
             key = it.get("item_key")
             if not key:
-                return (set(), None, None, set(),
+                return (set(), None, None, set(), {},
                         "法定基準の IMPLEMENTATION_ITEM に item_key が"
                         "ありません（RW3-M04）")
             app = it.get("applicability")
             if app is None or app == "ALWAYS" or app == {"always": True}:
-                required.add(key)
+                determination = "APPLICABLE"
             elif isinstance(app, dict) and app.get("contract_field"):
-                if contract is None:
-                    return (set(), None, None, set(),
-                            "適用条件の判定対象の契約が存在しません（RW3-M04）")
-                if contract[app["contract_field"]]:
-                    required.add(key)
+                field = app["contract_field"]
+                value = None
+                found = False
+                if isinstance(field, str) and contract is not None:
+                    try:
+                        value = contract[field]
+                        found = True
+                    except (KeyError, IndexError, TypeError):
+                        found = False
+                if not found or value is None:
+                    determination = "UNKNOWN"
+                elif isinstance(value, bool):
+                    determination = "APPLICABLE" if value else "NOT_APPLICABLE"
+                elif isinstance(value, (int, float)):
+                    determination = "APPLICABLE" if value != 0 else "NOT_APPLICABLE"
+                else:
+                    determination = "UNKNOWN"
             else:
-                return (set(), None, None, set(),
-                        f"項目 {key} の適用条件を判定できません（RW3-M04）")
+                determination = "UNKNOWN"
+            if determination == "UNKNOWN":
+                return (set(), None, None, set(), {},
+                        f"項目 {key} の適用条件を判定できません"
+                        "（適用性 UNKNOWN・RW4-M04）")
+            basis[key] = determination
+            if determination == "APPLICABLE":
+                required.add(key)
+        if impl_count == 0:
+            return (set(), None, None, set(), {},
+                    "法定基準に受託業務項目（IMPLEMENTATION_ITEM）が存在しない"
+                    "ため有効な必須項目集合を形成できません（RW4-M04）")
         derived = set()
         if p_start is not None and p_end is not None:
             money = db.execute(
@@ -5417,7 +5561,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if complaint is not None:
                 derived.add(REPORT_DERIVED_COMPLAINTS_KEY)
         required |= derived
-        return (required, int(base["id"]), int(base["version"]), derived, None)
+        return (required, int(base["id"]), int(base["version"]), derived,
+                basis, None)
 
     def _report_valid_check(db, inst):
         reasons = []
@@ -5458,9 +5603,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         # and a recorded status (DONE is the IMPLEMENTED alias).
         recorded_statuses = ("IMPLEMENTED", "NOT_IMPLEMENTED", "NOT_APPLICABLE", "DONE")
         submitted = {}
-        if not isinstance(impl_items, (list, dict)) or not impl_items:
-            reasons.append("implementation_items が未記録、空、または形式不正です（RW2-M04）")
-        else:
+        submission_empty = True
+        if isinstance(impl_items, (list, dict)) and impl_items:
+            submission_empty = False
             if isinstance(impl_items, dict):
                 entries = impl_items.items()
             else:
@@ -5483,20 +5628,52 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     submitted = {}
                     break
                 submitted[identity] = item
-        # RW3-M04: coverage against the INDEPENDENTLY resolved required
-        # set. The set persisted at ISSUE (content_snapshot
-        # .rw3_required_set) governs when present, so later baseline
-        # revisions do not rewrite historical validity; otherwise the set
-        # is resolved live. The caller's submission never defines it.
-        persisted = snap.get("rw3_required_set") if isinstance(snap, dict) else None
-        if isinstance(persisted, dict) and isinstance(persisted.get("required"), list):
-            required = set(persisted["required"])
-            derived = set(persisted.get("derived") or [])
+        # RW3-M04 + RW4-M03: coverage against the INDEPENDENTLY resolved
+        # required set. The set persisted at ISSUE as independent
+        # immutable metadata (report_required_sets, migration v16)
+        # governs when present -- its set_hash integrity is verified
+        # first (tampering fails closed) -- so later baseline revisions
+        # do not rewrite historical validity; instances without a
+        # persisted row (pre-v16 / cloned) resolve live. The caller's
+        # submission never defines the set.
+        required = None
+        derived = set()
+        rs_row = db.execute(
+            """SELECT * FROM report_required_sets
+               WHERE tenant_id=? AND instance_id=?""",
+            (TENANT_ID, inst["id"]),
+        ).fetchone()
+        if rs_row is not None:
+            rs_required = _parse_json(rs_row["required_items"], [])
+            rs_derived = _parse_json(rs_row["derived_items"], [])
+            rs_basis = _parse_json(rs_row["basis"], {})
+            if (
+                not isinstance(rs_required, list)
+                or not isinstance(rs_derived, list)
+                or not isinstance(rs_basis, dict)
+                or _required_set_hash(
+                    inst["id"], rs_row["baseline_id"],
+                    rs_row["baseline_version"],
+                    rs_required, rs_derived, rs_basis,
+                ) != rs_row["set_hash"]
+            ):
+                reasons.append(
+                    "保存された必須項目集合のハッシュが一致しません（RW4-M03）")
+            else:
+                required = set(rs_required)
+                derived = set(rs_derived)
         else:
-            required, _bid, _bver, derived, req_err = _report_required_set(db, inst)
+            required, _bid, _bver, derived, _basis, req_err = \
+                _report_required_set(db, inst)
             if req_err is not None:
                 reasons.append(req_err)
                 required = None
+        if required is not None and submission_empty and required:
+            # RW4-M04: an empty submission is a failure only when the
+            # resolved required set is non-empty; a legally empty set
+            # (all items judged NOT_APPLICABLE, recorded in basis) does
+            # not fail for this reason.
+            reasons.append("implementation_items が未記録、空、または形式不正です（RW2-M04）")
         if required is not None:
             missing = sorted(required - set(submitted))
             if missing:
