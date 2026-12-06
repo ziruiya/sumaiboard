@@ -1514,33 +1514,40 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchone()
             if contract_row is None:
                 fail_issue("管理委託契約（management_contract_id）が存在しません")
-            # RW-1 M-01: the recipient must be a rights holder of THIS
-            # management contract (owner / principal / payee), or a party
-            # explicitly referenced by the instance subject_refs as an
-            # additional recipient/agent. Mere existence in the tenant is
-            # not a business relationship.
+            # RW2-M01: recipient eligibility comes from registered contracts
+            # and linked units, independently of the document's subject_refs.
+            rights_holder_columns = ("owner_party_id", "principal_party_id", "payee_party_id")
+            related_contracts = db.execute(
+                """SELECT owner_party_id, principal_party_id, payee_party_id
+                   FROM management_contracts
+                   WHERE tenant_id=? AND id<>?
+                     AND (owner_party_id=? OR principal_party_id=?)""",
+                (
+                    TENANT_ID, contract_row["id"], contract_row["owner_party_id"],
+                    contract_row["principal_party_id"],
+                ),
+            ).fetchall()
             legit_recipients = {
-                int(contract_row[col])
-                for col in ("owner_party_id", "principal_party_id",
-                            "payee_party_id")
-                if contract_row[col] is not None
+                int(row[col])
+                for row in (contract_row, *related_contracts)
+                for col in rights_holder_columns
+                if row[col] is not None
             }
-            srefs_gate = _parse_json(inst["subject_refs"], {})
-            if isinstance(srefs_gate, dict):
-                for key in ("recipient_party_id", "agent_party_id",
-                            "additional_recipient_party_ids"):
-                    val = srefs_gate.get(key)
-                    if _is_int(val):
-                        legit_recipients.add(int(val))
-                    elif isinstance(val, list):
-                        legit_recipients.update(
-                            int(v) for v in val if _is_int(v)
-                        )
+            linked_unit_owners = db.execute(
+                """SELECT u.owner_party_id
+                   FROM management_contract_units mcu
+                   JOIN units u ON u.tenant_id=mcu.tenant_id AND u.id=mcu.unit_id
+                   WHERE mcu.tenant_id=? AND mcu.management_contract_id=?""",
+                (TENANT_ID, contract_row["id"]),
+            ).fetchall()
+            legit_recipients.update(
+                int(row["owner_party_id"]) for row in linked_unit_owners
+                if row["owner_party_id"] is not None
+            )
             if int(inst["recipient_party_id"]) not in legit_recipients:
                 fail_issue(
-                    "宛先当事者が管理委託契約の権利主体（委託者・本人・"
-                    "受取人）ではなく、件名参照にも含まれていません"
-                    "（RW-1 M-01）"
+                    "宛先当事者と管理委託契約の関係が登録済みの契約または"
+                    "紐付けられた住戸から確認できません（RW2-M01）"
                 )
 
             # Gate 5: Second confirmation binding
@@ -2560,14 +2567,16 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             and e["correction_effect"] == "INVALIDATE"
             and e["corrects_event_id"] is not None
         }
+        channel = delivery["channel"]
+        # RW2-M02: system completion requires evidence on each qualifying event.
         valid_types = {
             e["event_type"]
             for e in events
             if int(e["id"]) not in invalidated_ids
             and e["event_type"] != "CORRECTION"
+            and (channel != "SYSTEM_EXECUTED" or e["evidence_file_id"] is not None)
         }
 
-        channel = delivery["channel"]
         method = delivery["method"]
         if channel == "SYSTEM_EXECUTED":
             if method in ELECTRONIC_METHODS:
@@ -2690,6 +2699,16 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 (TENANT_ID, values["execution_idempotency_key"]),
             ).fetchone()
             if existing is not None:
+                # RW2-M05 same-pattern: an idempotency key may only return
+                # the delivery for the SAME act (instance + method).
+                if (
+                    int(existing["instance_id"]) != int(values["instance_id"])
+                    or existing["method"] != method
+                ):
+                    conflict(
+                        "execution_idempotency_key が別の交付試行に使用されています"
+                        "（RW2-M05 同類）"
+                    )
                 return _delivery_view(db, existing)
 
             inst = get(db, "document_instances", values["instance_id"], lock=True)
@@ -2831,6 +2850,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 (TENANT_ID, idem_key),
             ).fetchone()
             if existing is not None:
+                # RW2-M05 same-pattern: same-act identity check as execute.
+                if (
+                    int(existing["instance_id"]) != int(values["instance_id"])
+                    or existing["method"] != method
+                ):
+                    conflict(
+                        "execution_idempotency_key が別の交付試行に使用されています"
+                        "（RW2-M05 同類）"
+                    )
                 return _delivery_view(db, existing)
 
             inst = get(db, "document_instances", values["instance_id"], lock=True)
@@ -2846,25 +2874,31 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ):
                 invalid("method_type は実際の交付方法と一致する必要があります（RW-1 M-04）")
             method_type = method
-            # RW-1 M-05: LEGAL is never caller-declared. It is derived only
-            # from a historical grant actually covering (party, doc type,
-            # method, occurred_at). A caller claiming LEGAL without that
-            # coverage is downgraded to UNVERIFIED; the honest
-            # ILLEGAL_RECORDED / UNVERIFIED paths remain available.
+            # RW2-M03: preserve explicitly recorded illegality. Otherwise,
+            # derive legality from historical coverage or dated paper evidence.
             claimed_legality = values.get("legality_assessment")
-            covered = (
-                occurred_at is not None
-                and _historical_grant_covered(
-                    db, inst["recipient_party_id"], inst["document_type"],
-                    method_type, occurred_at,
-                )
-            )
-            if covered:
+            if claimed_legality == "ILLEGAL_RECORDED":
+                legality = "ILLEGAL_RECORDED"
+            elif occurred_at is not None and _historical_grant_covered(
+                db, inst["recipient_party_id"], inst["document_type"],
+                method_type, occurred_at,
+            ):
                 legality = "LEGAL"
-            elif claimed_legality in ("ILLEGAL_RECORDED", "UNVERIFIED"):
-                legality = claimed_legality
             else:
                 legality = "UNVERIFIED"
+                if method in PAPER_METHODS and occurred_at is not None:
+                    evidence_ids = {
+                        ev["evidence_file_id"] for ev in events_payload
+                        if isinstance(ev, dict) and _is_int(ev.get("evidence_file_id"))
+                    }
+                    if any(
+                        db.execute(
+                            "SELECT id FROM stored_files WHERE tenant_id=? AND id=?",
+                            (TENANT_ID, file_id),
+                        ).fetchone() is not None
+                        for file_id in evidence_ids
+                    ):
+                        legality = "LEGAL"
 
             max_attempt = db.execute(
                 """SELECT COALESCE(MAX(attempt_no), 0) AS m
@@ -2957,6 +2991,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         def operation(db):
             deliv = get(db, "document_deliveries", delivery_id, lock=True)
+            if (
+                deliv["channel"] == "SYSTEM_EXECUTED"
+                and event_type in (
+                    "RECORD_COMPLETED", "DELIVERED_BASIS", "VIEW_AVAILABLE",
+                    "RECEIPT_CONFIRMED",
+                )
+                and values.get("evidence_file_id") is None
+            ):
+                reason = "システム実行の完了イベントには証憑が必要です（RW2-M02）"
+                reject_audit(
+                    actor, "g104.delivery.rejected", "document_deliveries",
+                    delivery_id, reason,
+                )
+                invalid(reason)
             if event_type == "CORRECTION":
                 target = db.execute(
                     """SELECT * FROM delivery_events
@@ -4972,34 +5020,33 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         snap = _parse_json(inst["content_snapshot"], {})
         impl_items = snap.get("implementation_items") if isinstance(snap, dict) else None
-        # RW-1 M-07: the required implementation-item set is a validity
-        # precondition, not an optional scan. Missing, empty, wrongly-typed
-        # or malformed implementation_items block Valid; every recorded
-        # item must carry a concrete recorded status (not UNRECORDED).
-        if impl_items is None:
-            reasons.append("implementation_items が記録されていません（RW-1 M-07）")
-        elif isinstance(impl_items, list):
-            if not impl_items:
-                reasons.append("implementation_items が空です（RW-1 M-07）")
-            elif any(
-                not isinstance(it, dict)
-                or not it.get("status")
-                or it.get("status") == "UNRECORDED"
-                for it in impl_items
-            ):
-                reasons.append("implementation_items に未記録（UNRECORDED）または形式不正の項目が含まれています")
-        elif isinstance(impl_items, dict):
-            if not impl_items:
-                reasons.append("implementation_items が空です（RW-1 M-07）")
-            elif any(
-                not isinstance(v, dict)
-                or not v.get("status")
-                or v.get("status") == "UNRECORDED"
-                for v in impl_items.values()
-            ):
-                reasons.append("implementation_items に未記録（UNRECORDED）または形式不正の項目が含まれています")
+        # RW2-M04: every required item needs a distinct identity and a recorded status.
+        recorded_statuses = ("IMPLEMENTED", "NOT_IMPLEMENTED", "NOT_APPLICABLE", "DONE")
+        if not isinstance(impl_items, (list, dict)) or not impl_items:
+            reasons.append("implementation_items が未記録、空、または形式不正です（RW2-M04）")
         else:
-            reasons.append("implementation_items の形式が不正です（RW-1 M-07）")
+            if isinstance(impl_items, dict):
+                entries = impl_items.items()
+            else:
+                entries = (
+                    (item.get("item") or item.get("item_key") or item.get("name"), item)
+                    if isinstance(item, dict) else (None, item)
+                    for item in impl_items
+                )
+            seen_identities = set()
+            for identity, item in entries:
+                if (
+                    not isinstance(identity, str)
+                    or not identity.strip()
+                    or identity in seen_identities
+                    or not isinstance(item, dict)
+                    or item.get("status") not in recorded_statuses
+                ):
+                    reasons.append(
+                        "implementation_items に識別子または状態の不備・重複があります（RW2-M04）"
+                    )
+                    break
+                seen_identities.add(identity)
 
         srefs = _parse_json(inst["subject_refs"], {})
         p_start = srefs.get("period_start") if isinstance(srefs, dict) else None
@@ -5870,19 +5917,6 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ):
                 invalid("returned_file_hash が stored_files の sha256 と一致しません")
 
-            existing = db.execute(
-                """SELECT * FROM external_document_receipts
-                   WHERE tenant_id=? AND external_namespace=?
-                     AND external_reference=? AND returned_file_hash=?
-                   FOR UPDATE""",
-                (
-                    TENANT_ID, values["external_namespace"],
-                    values["external_reference"], actual_hash,
-                ),
-            ).fetchone()
-            if existing is not None:
-                return ("OK", dict(existing))
-
             subj_table = {
                 "LEASE": "leases",
                 "MANAGEMENT_CONTRACT": "management_contracts",
@@ -5891,19 +5925,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             get(db, subj_table, values["subject_id"])
 
             source_doc_hash = values.get("source_document_hash")
-            # RW-1 M-09: resolve the bound source instance -- explicitly
-            # given, or the subject itself for DOCUMENT_INSTANCE receipts.
-            bound_inst = None
-            if values.get("instance_id") is not None:
-                bound_inst = get(db, "document_instances", values["instance_id"])
-            elif values["subject_type"] == "DOCUMENT_INSTANCE":
-                bound_inst = get(db, "document_instances", values["subject_id"])
+            # RW-1 M-09: resolve the explicit or implicit source instance.
+            instance_id = values.get("instance_id")
+            if instance_id is None and values["subject_type"] == "DOCUMENT_INSTANCE":
+                instance_id = values["subject_id"]
+            bound_inst = (
+                get(db, "document_instances", instance_id)
+                if instance_id is not None else None
+            )
+            mismatch = False
             if bound_inst is not None:
                 inst = bound_inst
-                mismatch = False
                 if (
                     values["subject_type"] == "MANAGEMENT_CONTRACT"
-                    and int(inst["management_contract_id"]) != int(values["subject_id"])
+                    and inst["management_contract_id"] != values["subject_id"]
                 ):
                     mismatch = True
                 elif (
@@ -5926,37 +5961,64 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     and source_doc_hash != inst["content_hash"]
                 ):
                     mismatch = True
-                if mismatch:
-                    conflict_id = insert(db, actor, "external_document_receipts", dict(
-                        subject_type=values["subject_type"],
-                        subject_id=values["subject_id"],
-                        instance_id=values.get("instance_id") or (
-                            int(inst["id"])
-                            if values["subject_type"] == "DOCUMENT_INSTANCE"
-                            else None
-                        ),
-                        file_id=values["file_id"],
-                        returned_file_hash=actual_hash,
-                        source_document_hash=source_doc_hash or inst["content_hash"],
-                        service_name=values["service_name"],
-                        external_namespace=values["external_namespace"],
-                        external_reference=values["external_reference"],
-                        verification_level="REGISTERED_ONLY",
-                        signed_at_external=signed_at,
-                        obtained_at=obtained_at,
-                        status="VOID",
-                        void_reason="IDENTITY_MISMATCH",
-                        registered_by=actor.user_id,
-                    ))
-                    audit104(
-                        db, actor, "g104.receipts.identity_mismatch",
-                        "external_document_receipts", conflict_id,
-                        result="REJECTED",
-                        ref=f"{values['external_namespace']}:{values['external_reference']}",
-                    )
-                    return ("MISMATCH", conflict_id)
                 if source_doc_hash is None:
                     source_doc_hash = inst["content_hash"]
+
+            # RW2-M05: the external key is idempotent only for the same identity.
+            existing = db.execute(
+                """SELECT * FROM external_document_receipts
+                   WHERE tenant_id=? AND external_namespace=?
+                     AND external_reference=? AND returned_file_hash=?
+                   FOR UPDATE""",
+                (
+                    TENANT_ID, values["external_namespace"],
+                    values["external_reference"], actual_hash,
+                ),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["status"] != "VOID"
+                    and not mismatch
+                    and existing["subject_type"] == values["subject_type"]
+                    and existing["subject_id"] == values["subject_id"]
+                    and existing["instance_id"] == instance_id
+                    and existing["file_id"] == values["file_id"]
+                    and existing["source_document_hash"] == source_doc_hash
+                ):
+                    return ("OK", dict(existing))
+                mismatch = True
+
+            if mismatch:
+                conflict_reference = values["external_reference"]
+                if existing is not None:
+                    # The unique key includes VOID rows. Keep the file hash and
+                    # audit the original reference while assigning a distinct key.
+                    suffix = f"-void-{uuid.uuid4().hex}"
+                    conflict_reference = conflict_reference[:191 - len(suffix)] + suffix
+                conflict_id = insert(db, actor, "external_document_receipts", dict(
+                    subject_type=values["subject_type"],
+                    subject_id=values["subject_id"],
+                    instance_id=instance_id,
+                    file_id=values["file_id"],
+                    returned_file_hash=actual_hash,
+                    source_document_hash=source_doc_hash,
+                    service_name=values["service_name"],
+                    external_namespace=values["external_namespace"],
+                    external_reference=conflict_reference,
+                    verification_level="REGISTERED_ONLY",
+                    signed_at_external=signed_at,
+                    obtained_at=obtained_at,
+                    status="VOID",
+                    void_reason="IDENTITY_MISMATCH",
+                    registered_by=actor.user_id,
+                ))
+                audit104(
+                    db, actor, "g104.receipts.identity_mismatch",
+                    "external_document_receipts", conflict_id,
+                    result="REJECTED",
+                    ref=f"{values['external_namespace']}:{values['external_reference']}",
+                )
+                return ("MISMATCH", conflict_id)
 
             active_others = db.execute(
                 """SELECT * FROM external_document_receipts
@@ -5983,7 +6045,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             new_id = insert(db, actor, "external_document_receipts", dict(
                 subject_type=values["subject_type"],
                 subject_id=values["subject_id"],
-                instance_id=values.get("instance_id"),
+                instance_id=instance_id,
                 file_id=values["file_id"],
                 returned_file_hash=actual_hash,
                 source_document_hash=source_doc_hash,

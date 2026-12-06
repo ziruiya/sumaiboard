@@ -166,6 +166,7 @@ h.check("DC-11a EMAIL_SEND without completion event -> delivered=false",
 s_ev, b_ev = manager.call("POST", f"{h.G104}/deliveries/{d_em['id']}/events", {
     "event_type": "RECORD_COMPLETED",
     "occurred_at": "2026-11-20T03:00:00Z",
+    "evidence_file_id": ev_file_id,
 })
 s, ds_after = manager.call("GET", f"{h.G104}/instances/{inst1['id']}/delivery-status")
 h.check("DC-11b adding RECORD_COMPLETED event -> delivered=true",
@@ -202,6 +203,7 @@ if s_hand_post == 201:
     _s_ev06, _ev06 = manager.call("POST", f"{h.G104}/deliveries/{d_hand_post['id']}/events", {
         "event_type": "DELIVERED_BASIS",
         "occurred_at": "2026-11-21T01:00:00Z",
+        "evidence_file_id": ev_file_id,
     })
     assert _s_ev06 == 201, (_s_ev06, _ev06)
     d_hand_post = _ev06["delivery"]
@@ -466,6 +468,7 @@ assert s == 201, (s, d17)
 s_ev17, ev17 = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events", {
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
+    "evidence_file_id": ev_file_id,
 })
 assert s_ev17 == 201, (s_ev17, ev17)
 d17 = ev17["delivery"]
@@ -490,6 +493,7 @@ s_inv, res_inv = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events",
 s_fresh, res_fresh = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events", {
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T03:00:00Z",
+    "evidence_file_id": ev_file_id,
 })
 h.check("S2-17 CORRECTION(INVALIDATE) clears completion, fresh DELIVERED_BASIS restores; REPLACE rejected",
         s_rep_bad == 422
@@ -550,6 +554,7 @@ s_del23, b_del23 = manager.call("POST", f"{h.G104}/deliveries/{d23['id']}/events
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T05:00:00Z",
     "note": "再郵送到達確認",
+    "evidence_file_id": ev_file_id,
 })
 _, ds23_2 = manager.call("GET", f"{h.G104}/instances/{inst23['id']}/delivery-status")
 h.check("DC-23 PAPER_MAIL DISPATCHED->BOUNCED->DELIVERED_BASIS on same attempt completes with 1 attempt",

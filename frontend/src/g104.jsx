@@ -271,7 +271,6 @@ function InstancesView({ call, runAction }) {
     destination_snapshot: "{}",
     execution_idempotency_key: `deliv-${Date.now()}`,
     consent_id: "",
-    initial_event: "",
     note: "",
   });
   const [eventForm, setEventForm] = useState({
@@ -280,6 +279,7 @@ function InstancesView({ call, runAction }) {
     occurred_at: nowIsoUtc(),
     note: "",
     corrects_event_id: "",
+    evidence_file_id: "",
   });
 
   const loadList = async (activeFilters = filters) => {
@@ -580,19 +580,11 @@ function InstancesView({ call, runAction }) {
                   onChange={(e) => setDelivForm({ ...delivForm, consent_id: e.target.value })}
                 />
               </label>
-              <label>
-                initial_event（任意）
-                <select
-                  value={delivForm.initial_event}
-                  onChange={(e) => setDelivForm({ ...delivForm, initial_event: e.target.value })}
-                >
-                  <option value="">なし</option>
-                  <option value="DISPATCHED">DISPATCHED</option>
-                  <option value="RECORD_COMPLETED">RECORD_COMPLETED</option>
-                  <option value="DELIVERED_BASIS">DELIVERED_BASIS</option>
-                  <option value="VIEW_AVAILABLE">VIEW_AVAILABLE</option>
-                </select>
-              </label>
+              <p className="hint">
+                交付実行は試行の開始のみを行います。完了イベントは実行結果の証憑
+                （evidence_file_id）とともに下の「イベント追加」から記録してください
+                （RW2-M02/M06）。
+              </p>
             </div>
             <label>
               destination_snapshot (JSON)
@@ -620,7 +612,6 @@ function InstancesView({ call, runAction }) {
                         ...(optIntField(delivForm.consent_id, "consent_id") !== undefined
                           ? { consent_id: optIntField(delivForm.consent_id, "consent_id") }
                           : {}),
-                        ...(delivForm.initial_event ? { initial_event: delivForm.initial_event } : {}),
                         ...(delivForm.note ? { note: delivForm.note } : {}),
                       }),
                     "交付を実行しました",
@@ -710,6 +701,14 @@ function InstancesView({ call, runAction }) {
                   onChange={(e) => setEventForm({ ...eventForm, note: e.target.value })}
                 />
               </label>
+              <label>
+                evidence_file_id（完了イベントには実行証憑が必須）
+                <input
+                  inputMode="numeric"
+                  value={eventForm.evidence_file_id}
+                  onChange={(e) => setEventForm({ ...eventForm, evidence_file_id: e.target.value })}
+                />
+              </label>
               {eventForm.event_type === "CORRECTION" && (
                 <label>
                   corrects_event_id
@@ -733,6 +732,9 @@ function InstancesView({ call, runAction }) {
                         event_type: eventForm.event_type,
                         occurred_at: eventForm.occurred_at.trim(),
                         ...(eventForm.note ? { note: eventForm.note } : {}),
+                        ...(optIntField(eventForm.evidence_file_id, "evidence_file_id") !== undefined
+                          ? { evidence_file_id: optIntField(eventForm.evidence_file_id, "evidence_file_id") }
+                          : {}),
                       };
                       if (eventForm.event_type === "CORRECTION") {
                         payload.corrects_event_id = parseIntField(

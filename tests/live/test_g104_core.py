@@ -141,6 +141,7 @@ s, deliv = manager.call("POST", f"{h.G104}/deliveries/execute", {
 s_ev01, ev01 = manager.call("POST", f"{h.G104}/deliveries/{deliv['id']}/events", {
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
+    "evidence_file_id": h.make_stored_file("dc01-ev")[0],
 })
 assert s_ev01 == 201, (s_ev01, ev01)
 deliv = ev01["delivery"]

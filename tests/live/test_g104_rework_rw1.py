@@ -201,9 +201,13 @@ def execute(instance, method, destination, **extra):
 
 
 def append_event(delivery, event_type):
-    return post(f"/deliveries/{delivery['id']}/events", {
-        "event_type": event_type, "occurred_at": DELIVERY_AT,
-    })
+    # RW2-M02 fixture alignment: system-executed completion events must
+    # carry the execution receipt (evidence file) to count as facts.
+    payload = {"event_type": event_type, "occurred_at": DELIVERY_AT}
+    if event_type in ("RECORD_COMPLETED", "DELIVERED_BASIS",
+                      "VIEW_AVAILABLE", "RECEIPT_CONFIRMED"):
+        payload["evidence_file_id"] = ev_file
+    return post(f"/deliveries/{delivery['id']}/events", payload)
 
 
 def manual(instance, method, destination, event_type, occurred_at, **extra):

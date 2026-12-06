@@ -343,6 +343,7 @@ assert s_drep == 201
 s_evrep, _evrep = manager.call("POST", f"{h.G104}/deliveries/{d_rep['id']}/events", {
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
+    "evidence_file_id": h.make_stored_file("dc03-ev")[0],
 })
 assert s_evrep == 201, (s_evrep, _evrep)
 
@@ -488,6 +489,7 @@ def _issue_deliver_explain_report(doc_type, v_id, cid, pid, ps, pe):
     manager.call("POST", f"{h.G104}/deliveries/{d['id']}/events", {
         "event_type": "DELIVERED_BASIS",
         "occurred_at": "2026-11-20T01:00:00Z",
+        "evidence_file_id": h.make_stored_file("dc33-ev")[0],
     })
     manager.call("POST", f"{h.G104}/explanations", {
         "instance_id": inst["id"],
@@ -582,6 +584,7 @@ _, d_chg = manager.call("POST", f"{h.G104}/deliveries/execute", {
 manager.call("POST", f"{h.G104}/deliveries/{d_chg['id']}/events", {
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
+    "evidence_file_id": h.make_stored_file("dc24-ev")[0],
 })
 manager.call("POST", f"{h.G104}/explanations", {
     "instance_id": inst_chg["id"],
@@ -624,6 +627,7 @@ _, _d25 = manager.call("GET", f"{h.G104}/instances/{inst_concl['id']}/delivery-s
 manager.call("POST", f"{h.G104}/deliveries/{_d25['attempts'][-1]['id']}/events", {
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-26T01:00:00Z",
+    "evidence_file_id": h.make_stored_file("dc25-ev")[0],
 })
 _, duty_after = manager.call("GET", f"{h.G104}/criteria/conclusion-duty?conclusion_event_id={ce_chg['id']}")
 h.check("DC-25 conclusion-duty tracks CHANGE event: exists false -> true after CONCL instance -> complete after delivery",
