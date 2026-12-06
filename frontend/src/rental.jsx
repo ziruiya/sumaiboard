@@ -16,6 +16,26 @@ export const rentalPages = [
   ["owner-portal", "オーナーマイページ"],
 ];
 
+// Unbuilt modules shown as honest "in preparation" pages on the public
+// sample / demo deployments only (never in the product profile).
+export const sampleExtraPages = [
+  ["legal-documents", "法令書類"],
+  ["data-exchange", "データ連携"],
+];
+
+function ComingSoonPanel({ title, intro, items }) {
+  return <div className="rental-stack">
+    <div className="panel coming-soon-panel">
+      <h2>{title} <span className="coming-soon-badge">準備中</span></h2>
+      <p className="muted">{intro}</p>
+      <table className="data-table"><tbody>
+        {items.map(([name, note]) => <tr key={name}><td>{name}</td><td>{note}</td><td>準備中</td></tr>)}
+      </tbody></table>
+      <p className="muted">この画面の機能は現在開発中のため、操作できません。完成後に公開します。</p>
+    </div>
+  </div>;
+}
+
 const number = new Intl.NumberFormat("ja-JP");
 const yen = new Intl.NumberFormat("ja-JP", { style: "currency", currency: "JPY" });
 const percent = new Intl.NumberFormat("ja-JP", { style: "percent", maximumFractionDigits: 1 });
@@ -98,20 +118,22 @@ function RentalDashboard({ apiBase, onNavigate }) {
   </div>}</RentalResult>;
 }
 
-export default function RentalPage({ page, apiBase, accountRole, userId, view, onNavigate }) {
-  const title = rentalPages.find(([id]) => id === page)?.[1];
+export default function RentalPage({ page, apiBase, accountRole, userId, view, onNavigate, sampleMode }) {
+  const title = (sampleMode ? [...rentalPages, ...sampleExtraPages] : rentalPages).find(([id]) => id === page)?.[1];
   if (!title) return null;
   return <section className="rental-page">
     <h1>{page === "dashboard" ? "管理業務ダッシュボード" : title}</h1>
     {page === "dashboard" ? <RentalDashboard apiBase={apiBase} onNavigate={onNavigate}/>
       : page === "properties" ? <RentalProperties apiBase={apiBase}/>
-        : page === "applications" ? <RentalPipeline apiBase={apiBase}/>
+        : page === "applications" ? <RentalPipeline apiBase={apiBase} sampleMode={sampleMode}/>
           : page === "rent" ? <RentalRent apiBase={apiBase} initialView={view === "入金" ? view : "請求"}/>
             : page === "repairs" ? <RentalRepairs apiBase={apiBase} initialTab={view === "complaints" ? view : "work-orders"}/>
             : page === "settlements" ? <RentalSettlements apiBase={apiBase} accountRole={accountRole} userId={userId}/>
               : page === "funds" ? <RentalFunds apiBase={apiBase}/>
               : page === "g102" ? <G102Admin apiBase={apiBase} accountRole={accountRole}/>
               : page === "g103" ? <G103Admin apiBase={apiBase} accountRole={accountRole}/>
+              : page === "legal-documents" ? <ComingSoonPanel title="法令書類" intro="法令で定められた書類の作成・交付・保管に対応する機能です。現在は準備中です。" items={[["重要事項説明書", "賃貸住宅管理業法第13条"], ["契約締結時書面", "賃貸住宅管理業法第14条"], ["管理業務報告書", "賃貸住宅管理業法第20条"]]} />
+              : page === "data-exchange" ? <ComingSoonPanel title="データ連携" intro="外部データの取込・出力に対応する機能です。現在は準備中です。" items={[["Excel 一括取込", "物件・契約・入居者データの移行"], ["期初資金移行", "移行時点の資金残高"], ["仕訳データ出力", "弥生・勘定奉行向け"], ["データ返還エクスポート", "解約時の全データ返却"], ["操作マニュアル・ヘルプ", "導入時の案内資料"]]} />
               : accountRole === "owner" ? <OwnerPortal apiBase={apiBase}/> : null}
   </section>;
 }
@@ -184,7 +206,7 @@ function G102Admin({ apiBase, accountRole }) {
   const tabs = [["branches", "店舗"], ["accounts", "資金口座"], ["destinations", "送金先"],
     ["shares", "共有持分"], ["versions", "条項バージョン・変更"], ["batches", "移行バッチ"]];
   return <div className="rental-stack">
-    <p className="muted">G1-02 基盤管理：店舗・資金口座・送金先・共有持分・条項バージョン・移行バッチ（権限は役割マトリクスに従います）</p>
+    <p className="muted">基盤管理：店舗・資金口座・送金先・共有持分・条項バージョン・移行バッチを管理します（操作できる範囲は役割により異なります）</p>
     <div className="trend-controls">
       {tabs.map(([id, label]) => <button type="button" key={id}
         className={`secondary-btn view-tab${section === id ? " is-active" : ""}`}
@@ -404,11 +426,11 @@ function G103Admin({ apiBase, accountRole }) {
   const [feeForm, setFeeForm] = useState({ period_month: "", management_contract_id: "" });
   const [settleForm, setSettleForm] = useState({ period_month: "", management_contract_id: "" });
   const [execForm, setExecForm] = useState({ amount: "", paid_date: "", bank_evidence_ref: "" });
-  const tabs = [["accounts", "口座"], ["reconciliations", "口座照合"], ["transfers", "振替"], ["imports", "明細取込"], ["allocations", "帰属・消込"], ["refunds", "借主返還"], ["fees", "管理費"], ["expenses", "費用・付款指示"], ["settlements", "精算"], ["remittance", "送金・月締め・検針"], ["cutover", "切替・期初"], ["reports", "帳票"]];
+  const tabs = [["accounts", "口座"], ["reconciliations", "口座照合"], ["transfers", "振替"], ["imports", "明細取込"], ["allocations", "帰属・消込"], ["refunds", "借主返還"], ["fees", "管理費"], ["expenses", "費用・支払指示"], ["settlements", "精算"], ["remittance", "送金・月締め・検針"], ["cutover", "切替・期初"], ["reports", "帳票"]];
   return <div className="rental-stack">
-    <p className="muted">G1-03 資金実務：実銀行口座・口座照合・人工振替（指示／発生分離）・跨性质转换。残高は台帳からの派生表示です。</p>
-    {period && <p className="muted">対象月 {period.period}：期間状態 {period.status}
-      {!writable && "（PREPARED／CLOSED の月は書き込みできません。更正は開放月に origin を対象月として記帳してください）"}</p>}
+    <p className="muted">資金実務：実銀行口座の管理、口座照合、手動振替、性質の異なる資金の変換を行います。残高は台帳から算出した表示です。</p>
+    {period && <p className="muted">対象月 {period.period}：期間状態 {({ OPEN: "未締め", PREPARED: "準備中", CLOSED: "締め済み" })[period.status] || period.status}
+      {!writable && "（準備中・締め済みの月には書き込みできません。訂正は、対象月が開いている月に記帳してください）"}</p>}
     <div className="trend-controls">
       {tabs.map(([id, label]) => <button type="button" key={id}
         className={`secondary-btn view-tab${section === id ? " is-active" : ""}`}
@@ -416,21 +438,21 @@ function G103Admin({ apiBase, accountRole }) {
     </div>
     {notice && <p role="status">{notice}</p>}
     {error && <div className="panel" role="alert">{error}</div>}
-    {blockers.length > 0 && <div className="panel" role="alert"><h3>阻断事由</h3>
+    {blockers.length > 0 && <div className="panel" role="alert"><h3>処理できない事由</h3>
       <ul>{blockers.map((b, i) => <li key={i}>{b}</li>)}</ul></div>}
     {section === "accounts" && <div className="panel">
       <table className="data-table"><tbody>
         {accounts.length === 0 && <tr><td>データがありません</td></tr>}
         {accounts.map((row) => <tr key={row.id}>
           <td>{row.account_code}</td><td>{row.account_name}</td>
-          <td>{row.account_type}</td>
-          <td>{(row.capabilities || []).join("・")}</td>
-          <td>{row.is_default_collect ? "収納デフォルト " : ""}{row.is_default_payout ? "送金デフォルト" : ""}</td>
+          <td>{{ OWNER_FUNDS: "オーナー資金", COMPANY_FUNDS: "自社資金" }[row.account_type] || row.account_type}</td>
+          <td>{(row.capabilities || []).map((cap) => ({ CAN_COLLECT: "収納", CAN_PAYOUT: "送金", CAN_INTERNAL: "内部振替" }[cap] || cap)).join("・")}</td>
+          <td>{row.is_default_collect ? "収納の既定口座 " : ""}{row.is_default_payout ? "送金の既定口座" : ""}</td>
           <td>{row.bank_account_number || ""}</td>
-          <td>{row.status}</td>
+          <td>{{ ACTIVE: "有効", INACTIVE: "無効", SUSPENDED: "停止中", CLOSED: "閉鎖済み" }[row.status] || row.status}</td>
           <td>{typeof row.ledger_balance === "number" ? yen.format(row.ledger_balance) : ""}</td>
           <td>{`未照合 ${row.unreconciled_count ?? 0} 件`}</td>
-          <td>{row.identity_duplicate_warning ? "身份重複の警告" : ""}</td>
+          <td>{row.identity_duplicate_warning ? "同一口座情報の重複警告" : ""}</td>
           <td><button type="button" className="secondary-btn"
             onClick={() => act(async () => setSelected(await call("GET", `fund-accounts/${row.id}`)), "口座詳細を表示しました")}>詳細</button></td>
         </tr>)}
@@ -445,23 +467,23 @@ function G103Admin({ apiBase, accountRole }) {
         </tbody></table>
         {canExecutive && selected.status === "ACTIVE" && <div className="trend-controls">
           <button type="button" className="secondary-btn" disabled={!writable}
-            onClick={() => act(() => call("POST", `fund-accounts/${selected.id}/set-default`, { purpose: "COLLECT" }), "収納デフォルトに指定しました")}>収納デフォルトに指定</button>
+            onClick={() => act(() => call("POST", `fund-accounts/${selected.id}/set-default`, { purpose: "COLLECT" }), "収納の既定口座に指定しました")}>収納の既定口座に指定</button>
           <button type="button" className="secondary-btn" disabled={!writable}
-            onClick={() => act(() => call("POST", `fund-accounts/${selected.id}/set-default`, { purpose: "PAYOUT" }), "送金デフォルトに指定しました")}>送金デフォルトに指定</button>
+            onClick={() => act(() => call("POST", `fund-accounts/${selected.id}/set-default`, { purpose: "PAYOUT" }), "送金の既定口座に指定しました")}>送金の既定口座に指定</button>
           <button type="button" className="secondary-btn" disabled={!writable}
             onClick={() => act(() => call("POST", `fund-accounts/${selected.id}/close`, { version: selected.version }), "口座を閉鎖しました")}>閉鎖</button>
         </div>}
       </div>}
       {canExecutive && <div className="panel"><h3>実口座を登録</h3>
-        {["account_code", "account_name", "bank_code", "branch_code", "bank_account_number", "bank_account_holder", "remitter_code"].map((key) =>
-          <label key={key}>{key} <input value={accountForm[key]}
+        {[["account_code", "口座コード"], ["account_name", "口座名"], ["bank_code", "銀行コード"], ["branch_code", "支店コード"], ["bank_account_number", "口座番号"], ["bank_account_holder", "口座名義"], ["remitter_code", "依頼人コード"]].map(([key, label]) =>
+          <label key={key}>{label} <input value={accountForm[key]}
             onChange={(e) => setAccountForm({ ...accountForm, [key]: e.target.value })}/></label>)}
-        <label>account_type <select value={accountForm.account_type}
+        <label>口座区分 <select value={accountForm.account_type}
           onChange={(e) => setAccountForm({ ...accountForm, account_type: e.target.value })}>
-          <option value="OWNER_FUNDS">OWNER_FUNDS</option><option value="COMPANY_FUNDS">COMPANY_FUNDS</option></select></label>
-        <label>bank_account_type <select value={accountForm.bank_account_type}
+          <option value="OWNER_FUNDS">オーナー資金</option><option value="COMPANY_FUNDS">自社資金</option></select></label>
+        <label>預金種目 <select value={accountForm.bank_account_type}
           onChange={(e) => setAccountForm({ ...accountForm, bank_account_type: e.target.value })}>
-          <option value="ORDINARY">ORDINARY</option><option value="CURRENT">CURRENT</option></select></label>
+          <option value="ORDINARY">普通</option><option value="CURRENT">当座</option></select></label>
         <button type="button" className="primary-btn" disabled={!writable}
           onClick={() => act(() => call("POST", "fund-accounts", {
             ...accountForm, is_simulated: false,
@@ -490,7 +512,7 @@ function G103Admin({ apiBase, accountRole }) {
           onChange={(e) => setReconForm({ ...reconForm, fund_account_id: e.target.value })}/></label>
         <label>対象月（YYYY-MM-01） <input value={reconForm.period_month}
           onChange={(e) => setReconForm({ ...reconForm, period_month: e.target.value })}/></label>
-        <label>月末銀行残高（人工登記時のみ・証拠ファイルID必須） <input value={reconForm.statement_balance} inputMode="numeric"
+        <label>月末銀行残高（手動登記時のみ・証拠ファイルID必須） <input value={reconForm.statement_balance} inputMode="numeric"
           onChange={(e) => setReconForm({ ...reconForm, statement_balance: e.target.value })}/></label>
         <label>証拠ファイルID <input value={reconForm.statement_evidence_file_id} inputMode="numeric"
           onChange={(e) => setReconForm({ ...reconForm, statement_evidence_file_id: e.target.value })}/></label>
@@ -527,7 +549,7 @@ function G103Admin({ apiBase, accountRole }) {
               onClick={() => act(() => call("POST", `bank-imports/${f.id}/cancel`, { reason: "画面から取消" }), "取消しました")}>取消</button></>}
           </td></tr>)}
       </tbody></table>
-      {importDetail && <div className="panel"><h3>{`取込ファイル ${importDetail.id} の行判定（行級人工判定・衝突処置）`}</h3>
+      {importDetail && <div className="panel"><h3>{`取込ファイル ${importDetail.id} の行判定（行ごとの手動判定・衝突処置）`}</h3>
         <table className="data-table"><tbody>
           {(importDetail.lines || []).map((l) => <tr key={l.line_id}>
             <td>{`行 ${l.row_seq}`}</td><td>{l.transaction_date || ""}</td>
@@ -538,7 +560,7 @@ function G103Admin({ apiBase, accountRole }) {
               <select value={judgeForm.decision} onChange={(e) => setJudgeForm({ ...judgeForm, decision: e.target.value })}>
                 <option value="REAL_TRANSACTION">別取引（実在双筆）</option>
                 <option value="CONFIRMED_DUPLICATE">真重複として確定</option>
-                <option value="CONCLUDE_LINK">衝突を關聯付けで結論</option>
+                <option value="CONCLUDE_LINK">衝突を関連付けて結論</option>
                 <option value="CONFIRM_NEEDS">要確認を承認</option></select>
               <input placeholder="根拠メモ（判定により必須）" value={judgeForm.note}
                 onChange={(e) => setJudgeForm({ ...judgeForm, note: e.target.value })}/>
@@ -636,7 +658,7 @@ function G103Admin({ apiBase, accountRole }) {
       {canFinance && <div className="panel"><h3>手動消込（同一検証入口・INV-11 双側上限）</h3>
         <label>入金ID <input value={allocForm.payment_id} inputMode="numeric"
           onChange={(e) => editAlloc({ payment_id: e.target.value })}/></label>
-        <label>請款ID <input value={allocForm.charge_id} inputMode="numeric"
+        <label>請求ID <input value={allocForm.charge_id} inputMode="numeric"
           onChange={(e) => editAlloc({ charge_id: e.target.value })}/></label>
         <label>金額 <input value={allocForm.amount} inputMode="numeric"
           onChange={(e) => editAlloc({ amount: e.target.value })}/></label>
@@ -662,7 +684,7 @@ function G103Admin({ apiBase, accountRole }) {
       {candidates.length > 0 && <div className="panel"><h3>消込候補（承認／拒否）</h3>
         <table className="data-table"><tbody>
           {candidates.map((c, i) => <tr key={i}>
-            <td>{`請款 ${c.charge_id}`}</td><td>{yen.format(c.amount)}</td>
+            <td>{`請求 ${c.charge_id}`}</td><td>{yen.format(c.amount)}</td>
             <td>{c.basis_kind}</td><td>{c.strength || ""}</td>
             <td>{canFinance && <span>
               <button type="button" className="secondary-btn" disabled={!writable}
@@ -693,7 +715,7 @@ function G103Admin({ apiBase, accountRole }) {
       </div>}
     </div>}
     {section === "fees" && <div className="panel">
-      <h3>管理費（発生・内訳・超收義務・処置）</h3>
+      <h3>管理費（発生・内訳・過収納の義務・処置）</h3>
       {freshness && <p className="muted">{`集計カットオフ ${freshness}`}</p>}
       <table className="data-table"><tbody>
         {fees.length === 0 && <tr><td>データがありません</td></tr>}
@@ -720,7 +742,7 @@ function G103Admin({ apiBase, accountRole }) {
             onClick={() => act(() => call("POST", `fee-plans/${pl.id}/activate`, {}), "プラン版を有効化しました")}>有効化</button>}</td>
         </tr>)}
       </tbody></table>
-      {canFinance && <div className="panel"><h3>差額・更正／処置／返還（対象は上の発生行・超收行の ID）</h3>
+      {canFinance && <div className="panel"><h3>差額・更正／処置／返還（対象は上の発生行・過収納の行の ID）</h3>
         <label>発生ルートID <input value={feeOpForm.root_id} inputMode="numeric"
           onChange={(e) => setFeeOpForm({ ...feeOpForm, root_id: e.target.value })}/></label>
         <label>金額 <input value={feeOpForm.amount} inputMode="numeric"
@@ -748,7 +770,7 @@ function G103Admin({ apiBase, accountRole }) {
             reason: "画面からの処置", idempotency_key: `ui-disp-${Date.now()}`,
           }), "処置を起票しました")}>処置起票</button>
       </div>}
-      <h3>終止処置（承認／冲销）</h3>
+      <h3>終了処置（承認／取消）</h3>
       <table className="data-table"><tbody>
         {dispositions.length === 0 && <tr><td>処置がありません</td></tr>}
         {dispositions.map((d) => <tr key={d.id}>
@@ -757,10 +779,10 @@ function G103Admin({ apiBase, accountRole }) {
           <td>{canExecutive && !d.approved_by && <button type="button" className="secondary-btn" disabled={!writable}
             onClick={() => act(() => call("POST", `management-fee-dispositions/${d.id}/approve`, {}), "処置を承認しました")}>承認</button>}
             {canExecutive && d.approved_by && <button type="button" className="secondary-btn" disabled={!writable}
-            onClick={() => act(() => call("POST", `management-fee-dispositions/${d.id}/reverse`, { reason: "画面からの冲销" }), "処置を冲销しました")}>冲销</button>}</td>
+            onClick={() => act(() => call("POST", `management-fee-dispositions/${d.id}/reverse`, { reason: "画面からの取消" }), "処置を取り消しました")}>取消</button>}</td>
         </tr>)}
       </tbody></table>
-      <h3>超收義務（credits）</h3>
+      <h3>過収納の義務</h3>
       <table className="data-table"><tbody>
         {credits.length === 0 && <tr><td>未清償の義務はありません</td></tr>}
         {credits.map((row) => <tr key={row.id}>
@@ -805,7 +827,7 @@ function G103Admin({ apiBase, accountRole }) {
       </div>}
     </div>}
     {section === "expenses" && <div className="panel">
-      <h3>費用・付款指示（起票・承認・実行・行状態）</h3>
+      <h3>費用・支払指示（起票・承認・実行・行状態）</h3>
       <table className="data-table"><tbody>
         {expenses.length === 0 && <tr><td>データがありません</td></tr>}
         {expenses.map((row) => <tr key={row.id}>
@@ -829,7 +851,7 @@ function G103Admin({ apiBase, accountRole }) {
           onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })}/></label>
         <label>税額 <input value={expenseForm.tax_amount} inputMode="numeric"
           onChange={(e) => setExpenseForm({ ...expenseForm, tax_amount: e.target.value })}/></label>
-        <label>来源参照 <input value={expenseForm.source_reference}
+        <label>参照元 <input value={expenseForm.source_reference}
           onChange={(e) => setExpenseForm({ ...expenseForm, source_reference: e.target.value })}/></label>
         <button type="button" className="primary-btn" disabled={!writable}
           onClick={() => act(() => call("POST", "expenses", {
@@ -849,7 +871,7 @@ function G103Admin({ apiBase, accountRole }) {
             liabilities: JSON.parse(liabForm.liabilities || "[]"),
           }), "責任分配を登記しました")}>分配を登記</button>
       </div>}
-      <h3>付款指示</h3>
+      <h3>支払指示</h3>
       <table className="data-table"><tbody>
         {instructions.length === 0 && <tr><td>データがありません</td></tr>}
         {instructions.map((row) => <tr key={row.id}>
@@ -894,7 +916,7 @@ function G103Admin({ apiBase, accountRole }) {
           <button type="button" className="secondary-btn" disabled={!writable}
             onClick={() => act(() => call("POST", `payment-instructions/${row.id}/lines/${l.id}/bank-result`, { result: bankResultForm.result, evidence_ref: bankResultForm.evidence_ref }), "銀行結果を登記しました")}>{`行 ${l.id} の結果登記`}</button></span>))}
       </div>}
-      {canFinance && <div className="panel"><h3>付款指示を作成（証拠登記は実行時に銀行事実で必須）</h3>
+      {canFinance && <div className="panel"><h3>支払指示を作成（証拠登記は実行時に銀行事実で必須）</h3>
         <label>指示コード <input value={insForm.instruction_code}
           onChange={(e) => setInsForm({ ...insForm, instruction_code: e.target.value })}/></label>
         <label>支払先関係者ID <input value={insForm.payee_party_id} inputMode="numeric"
@@ -914,7 +936,7 @@ function G103Admin({ apiBase, accountRole }) {
             payer_fund_source: insForm.payer_fund_source, fund_account_id: Number(insForm.fund_account_id),
             scheduled_date: insForm.scheduled_date, idempotency_key: `ui-ins-${Date.now()}`,
             lines: JSON.parse(insForm.lines || "[]"),
-          }), "付款指示を作成しました")}>作成</button>
+          }), "支払指示を作成しました")}>作成</button>
       </div>}
     </div>}
     {section === "settlements" && <div className="panel">
@@ -1043,21 +1065,21 @@ function G103Admin({ apiBase, accountRole }) {
         </tbody></table>
       </div>}
       {exceptions && <p className="muted">{`照合異常キュー：結果不明 ${(exceptions.unknown_attempts || []).length} 件／未処置差額 ${(exceptions.open_differences || []).length} 件（自動再送はしません）`}</p>}
-      <h3>月締め（§10）</h3>
+      <h3>月締め</h3>
       <label>対象月（YYYY-MM） <input value={closeForm.month}
         onChange={(e) => setCloseForm({ month: e.target.value })}/></label>
       <div className="trend-controls">
         <button type="button" className="secondary-btn"
           onClick={() => act(async () => setMonthClose(await call("GET", `month-closes/${closeForm.month}`)), "月締め状態を表示しました")}>状態</button>
         {canFinance && <button type="button" className="secondary-btn"
-          onClick={() => act(() => call("POST", `month-closes/${closeForm.month}/prepare`, {}), "prepare しました")}>prepare</button>}
+          onClick={() => act(() => call("POST", `month-closes/${closeForm.month}/prepare`, {}), "締め準備をしました")}>締め準備</button>}
         {canFinance && <button type="button" className="secondary-btn"
-          onClick={() => act(() => call("POST", `month-closes/${closeForm.month}/cancel-prepare`, { reason: "画面からの取消" }), "prepare を取消し origin へ復元しました")}>prepare取消</button>}
+          onClick={() => act(() => call("POST", `month-closes/${closeForm.month}/cancel-prepare`, { reason: "画面からの取消" }), "準備を取り消し、元の状態に戻しました")}>準備を取消</button>}
         {canExecutive && <button type="button" className="secondary-btn"
-          onClick={() => act(() => call("POST", `month-closes/${closeForm.month}/close`, {}), "close しました")}>close</button>}
+          onClick={() => act(() => call("POST", `month-closes/${closeForm.month}/close`, {}), "月を締めました")}>月を締める</button>}
       </div>
-      {monthClose && <p>{`状態 ${monthClose.status}（origin: ${monthClose.origin_period_status || "—"}）`}</p>}
-      <h3>検針（§11）</h3>
+      {monthClose && <p>{`状態 ${({ OPEN: "未締め", PREPARED: "準備済み", CLOSED: "締め済み" })[monthClose.status] || monthClose.status}（元の期間状態：${({ OPEN: "未締め", PREPARED: "準備済み", CLOSED: "締め済み" })[monthClose.origin_period_status] || monthClose.origin_period_status || "—"}）`}</p>}
+      <h3>検針</h3>
       <table className="data-table"><tbody>
         {meters.length === 0 && <tr><td>メーターがありません</td></tr>}
         {meters.map((row) => <tr key={row.id}>
@@ -1176,12 +1198,12 @@ function G103Admin({ apiBase, accountRole }) {
           <td>{row.instruction_code}</td>
           <td>{`${row.from_account_id} → ${row.to_account_id}`}</td>
           <td>{yen.format(row.amount)}</td>
-          <td>{row.cross_nature ? "跨性质" : "同性質"}</td>
+          <td>{row.cross_nature ? "性質変更" : "同性質"}</td>
           <td>{row.status}</td>
           <td>{row.business_ref || ""}</td>
           <td>{canExecutive && row.cross_nature && row.status === "INSTRUCTED" &&
             <button type="button" className="secondary-btn" disabled={!writable}
-              onClick={() => act(() => call("POST", `transfers/${row.id}/confirm`, {}), "跨性质振替を executive 確認しました")}>跨性质確認</button>}
+              onClick={() => act(() => call("POST", `transfers/${row.id}/confirm`, {}), "性質変更振替を承認しました")}>性質変更確認</button>}
           {canFinance && (row.status === "INSTRUCTED" || row.status === "CONFIRMED" || row.status === "IN_TRANSIT") &&
             <span>
               <select value={legForm.leg} onChange={(e) => setLegForm({ ...legForm, leg: e.target.value })}>
@@ -1201,7 +1223,7 @@ function G103Admin({ apiBase, accountRole }) {
             </span>}</td>
         </tr>)}
       </tbody></table>
-      {canFinance && <div className="panel"><h3>振替指示を起票（分录は生成されません）</h3>
+      {canFinance && <div className="panel"><h3>振替指示を起票（仕訳は生成されません）</h3>
         <label>出口座ID <input value={transferForm.from_account_id} inputMode="numeric"
           onChange={(e) => setTransferForm({ ...transferForm, from_account_id: e.target.value })}/></label>
         <label>入口座ID <input value={transferForm.to_account_id} inputMode="numeric"
@@ -1210,7 +1232,7 @@ function G103Admin({ apiBase, accountRole }) {
           onChange={(e) => setTransferForm({ ...transferForm, amount: e.target.value })}/></label>
         <label>契約ID（同性質時必須） <input value={transferForm.management_contract_id} inputMode="numeric"
           onChange={(e) => setTransferForm({ ...transferForm, management_contract_id: e.target.value })}/></label>
-        <label>業務事実（跨性质時必須 SETTLEMENT:id 等） <input value={transferForm.business_ref}
+        <label>業務事実（性質変更時は必須。形式：SETTLEMENT:精算ID） <input value={transferForm.business_ref}
           onChange={(e) => setTransferForm({ ...transferForm, business_ref: e.target.value })}/></label>
         <label>事由 <input value={transferForm.reason}
           onChange={(e) => setTransferForm({ ...transferForm, reason: e.target.value })}/></label>
@@ -1227,7 +1249,7 @@ function G103Admin({ apiBase, accountRole }) {
       </div>}
     </div>}
     {section === "cutover" && <div className="panel">
-      <h3>領域別切替（状態機・双算闸门）</h3>
+      <h3>領域別切替（状態遷移・二重計算防止）</h3>
       <table className="data-table"><tbody>
         {cutoverItems.map((c) => <tr key={c.domain}>
           <td>{c.domain}</td><td>{c.state}</td><td>{c.first_month || ""}</td></tr>)}
@@ -1827,7 +1849,7 @@ function RentalList({ apiBase, resource, open, create, createApplicant }) {
   </div>;
 }
 
-function RentalWorkspace({ apiBase, tabs, pipeline }) {
+function RentalWorkspace({ apiBase, tabs, pipeline, sampleNote }) {
   const [tab, setTab] = useState(tabs[0]);
   const [history, setHistory] = useState([]);
   const view = history.at(-1);
@@ -1843,6 +1865,7 @@ function RentalWorkspace({ apiBase, tabs, pipeline }) {
   });
   return <div className="rental-stack">
     {(pipeline || pipelineStates[view?.resource]) && <p className="panel rental-disclaimer">{disclaimer}</p>}
+    {sampleNote && <p className="panel rental-disclaimer">{sampleNote}</p>}
     <nav className="rental-controls" aria-label="表示対象">{tabs.map((resource) =>
       <button className="secondary-btn" type="button" key={resource} aria-pressed={!view && resource === tab}
         onClick={() => { setTab(resource); setHistory([]); }}>{resources[resource].label}</button>)}</nav>
@@ -1860,8 +1883,9 @@ function RentalProperties({ apiBase }) {
   return <RentalWorkspace apiBase={apiBase} tabs={["buildings", "units", "parties", "management-contracts", "fee-plans"]}/>;
 }
 
-function RentalPipeline({ apiBase }) {
-  return <RentalWorkspace apiBase={apiBase} tabs={["applications", "leases"]} pipeline/>;
+function RentalPipeline({ apiBase, sampleMode }) {
+  return <RentalWorkspace apiBase={apiBase} tabs={["applications", "leases"]} pipeline
+    sampleNote={sampleMode ? "準備中：更新手続き・退去手続きは今後のアップデートで拡充予定です。申込から契約までの一覧と状態遷移はご覧いただけます。" : null}/>;
 }
 
 const moneyStatuses = {
@@ -1986,7 +2010,7 @@ function RentCharges({ apiBase }) {
       <MoneyList rows={rows} render={(row) => <MoneyRow
         title={`${row.tenant_name} · ${row.charge_name}`}
         description={`${row.lease_code} · 期限 ${row.due_date} · 請求 ${yen.format(row.amount)} · ${moneyStatuses[row.status]}`}
-        balance={`未収 ${yen.format(row.remaining_amount)}`}
+        balance={row.remaining_amount > 0 ? `未収 ${yen.format(row.remaining_amount)}` : (moneyStatuses[row.status] || "未収 ¥0")}
         onClick={!row.allocated_amount && row.status === "UNPAID" ? () => setCancel(row) : undefined}
         selected={cancel?.id === row.id}
         actionLabel="請求を取り消す"
@@ -2510,12 +2534,17 @@ function RentalFunds({ apiBase }) {
           <span>照合差額</span><strong>{yen.format(data.reconciliation_difference)}</strong>
         </div>
       </div>
-      {data.accounts.map((account) => <div className="panel" key={account.id}>
-        <h2>{account.account_name}の内訳</h2>
-        <RecordValues row={account.categories}
-          fields={Object.entries(fundCategoryNames).filter(([key]) => key in account.categories)
-            .map(([key, label]) => [key, label, "money"])}/>
-      </div>)}
+      {data.accounts.map((account) => {
+        const categoryFields = Object.entries(fundCategoryNames)
+          .filter(([key]) => key in account.categories)
+          .map(([key, label]) => [key, label, "money"]);
+        return <div className="panel" key={account.id}>
+          <h2>{account.account_name}の内訳</h2>
+          {categoryFields.length
+            ? <RecordValues row={account.categories} fields={categoryFields}/>
+            : <p className="muted">内訳はありません</p>}
+        </div>;
+      })}
       <div className="panel">
         <h2>業務データとの照合</h2>
         <label>管理契約<select value={contract} onChange={(event) => setContract(event.target.value)}>

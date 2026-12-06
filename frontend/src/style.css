@@ -748,7 +748,16 @@
 }
 
 /* Public sample watermark (rendered only in PUBLIC_SAMPLE_MODE): fixed tiled diagonal SAMPLE above page background, below menus/modals; never intercepts clicks */
-.sample-watermark{position:fixed;inset:0;z-index:1;pointer-events:none;background-repeat:repeat;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='560' height='380'><text x='280' y='190' font-family='Arial,Helvetica,sans-serif' font-size='84' font-weight='700' letter-spacing='8' fill='%234a5568' fill-opacity='0.13' text-anchor='middle' dominant-baseline='middle' transform='rotate(-26 280 190)'>SAMPLE</text></svg>")}
+.sample-watermark{position:fixed;inset:0;z-index:1;pointer-events:none;background-repeat:repeat;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='820' height='560'><text x='410' y='280' font-family='Arial,Helvetica,sans-serif' font-size='76' font-weight='700' letter-spacing='8' fill='%234a5568' fill-opacity='0.06' text-anchor='middle' dominant-baseline='middle' transform='rotate(-26 410 280)'>SAMPLE</text></svg>")}
+
+/* Rental pages: bare form controls previously fell back to browser defaults; unify them with the app design */
+.rental-page select,.rental-page input:not([type="checkbox"]):not([type="radio"]),.rental-page textarea{min-height:34px;max-width:100%;border:1px solid #d6dce5;border-radius:6px;padding:6px 9px;background:#fff;color:#39475d;font-size:13px}
+.rental-page select:focus,.rental-page input:focus,.rental-page textarea:focus{outline:0;border-color:#879cf0;box-shadow:0 0 0 3px #5675ed15}
+.rental-page input[type="file"]{border:0;padding:4px 0;background:transparent;min-height:0}
+
+/* "In preparation" placeholder panel for unbuilt modules (sample/demo profiles) */
+.coming-soon-panel{background:#f1f5f9;border:1px dashed #94a3b8}
+.coming-soon-badge{display:inline-block;background:#64748b;color:#fff;font-size:12px;border-radius:999px;padding:2px 10px;vertical-align:middle}
 
 .rental-nav {
   display: flex;

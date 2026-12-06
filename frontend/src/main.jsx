@@ -9,7 +9,7 @@ import {
 import "./style.css";
 import { apiFetch } from "./api.js";
 import CollaborationWorkspace from "./collaboration.jsx";
-import RentalPage, { rentalPages } from "./rental.jsx";
+import RentalPage, { rentalPages, sampleExtraPages } from "./rental.jsx";
 import { todayJst } from "./jst-date.js";
 
 const COPY = {
@@ -94,7 +94,7 @@ const COPY = {
     stage_fp_diagnosis: "FP診断済", stage_introduction: "紹介済",
     stage_negotiation: "訪問・商談中", stage_contract: "契約", stage_construction: "着工",
     roi: "集客チャネルROI", risk: "争議・既存顧客", ruleVersions: "報酬ルール履歴",
-    demoWarning: "デモデータ（仮データ）は全て架空です。", prototype: "非公式プロトタイプ",
+    demoWarning: "デモデータ（仮データ）は全て架空です。", prototype: "サンプル環境",
     roleAdvisor: "顧問", roleManager: "店長", roleFinance: "本社・経理",
     roleExecutive: "社長", taskQueues: "優先対応", overdueLabel: "期限超過",
     counter_today_followups: "今日フォロー", counter_overdue: "期限超過",
@@ -247,9 +247,9 @@ const COPY = {
     opsOutbox: "監査 Outbox", opsDeadLetters: "デッドレター", opsExpiredExports: "期限切れ出力",
     opsSessionCount: "有効セッション", opsEmail: "メール連携", opsConfigured: "未設定・タスクへフォールバック",
     opsAuditChain: "監査チェーン", opsFallbackTasks: "通知フォールバックタスク",
-    opsSeedBatch: "デモデータバッチ", opsOk: "正常", opsDegraded: "要確認",
+    opsSeedBatch: "デモデータバッチ", opsSeedBatchSample: "サンプルデータ（毎日自動リセット）", opsOk: "正常", opsDegraded: "要確認",
     opsNotConfigured: "未設定", opsRefreshTime: "最終確認",
-    expenses: "経費申請", expenseCategory: "経費区分", expenseAmount: "金額（円）",
+    expenses: "経費申請", expenseSampleNotice: "サンプル環境では経費申請は利用できません。", expenseCategory: "経費区分", expenseAmount: "金額（円）",
     expenseDescription: "内容", expenseDate: "利用日", attachReceipt: "証憑（PDF・画像）",
     appliedAt: "申請日", consumptionTax: "消費税額", taxCategory: "税区分",
     recordedProof: "計上根拠", taxInclusive: "税込",
@@ -309,7 +309,7 @@ const COPY = {
     queueRisk: "リスク", riskNone: "通常", riskWatch: "要確認", riskHigh: "優先",
     saveQueueAction: "行動を保存", noNegotiations: "対応対象の商談はありません。",
     systemManagement: "\u30b7\u30b9\u30c6\u30e0\u7ba1\u7406", descHouseholds: "\u9867\u5ba2\u30fb\u4e16\u5e2f\u306e\u4e00\u89a7\u3001\u8a73\u7d30\u3001\u5c65\u6b74", descIntroductions: "\u7d39\u4ecb\u3068\u5546\u8ac7\u306e\u9032\u6357\u7ba1\u7406", descRevenue: "\u7740\u5de5\u78ba\u8a8d\u3068\u5831\u916c\u306e\u51e6\u7406\u72b6\u6cc1", descTeam: "\u5168\u54e1\u306e\u65e5\u7a0b\u3001\u63b2\u793a\u677f\u3001\u5546\u8ac7\u30ad\u30e5\u30fc", descManagement: "\u7d4c\u55b6\u6307\u6a19\u3068\u5e97\u8217\u904b\u55b6\u306e\u72b6\u6cc1", descSettings: "\u8868\u793a\u3001\u901a\u77e5\u3001\u696d\u52d9\u306e\u8a2d\u5b9a", descAccounts: "\u30a2\u30ab\u30a6\u30f3\u30c8\u3068\u6a29\u9650\u306e\u7ba1\u7406",
-    copyright: "© 2026 SUZIRUI · V3.3.0",
+    copyright: "© 2026 SUZIRUI · V3.3.1",
   },
   zh: {
     summaryOriginal: "原文",
@@ -391,7 +391,7 @@ const COPY = {
     stage_fp_diagnosis: "FP 诊断完成", stage_introduction: "已介绍",
     stage_negotiation: "访问・洽谈中", stage_contract: "已签约", stage_construction: "已开工",
     risk: "争议与既有客户", ruleVersions: "报酬规则版本", demoWarning: "演示数据（假数据）全部为虚构。",
-    prototype: "非正式原型", roleAdvisor: "顾问", roleManager: "店长", roleFinance: "总部·财务",
+    prototype: "示例环境", roleAdvisor: "顾问", roleManager: "店长", roleFinance: "总部·财务",
     roleExecutive: "社长", taskQueues: "优先处理", overdueLabel: "超期",
     counter_today_followups: "今日跟进", counter_overdue: "超期",
     counter_appointments: "今日到店", counter_unassigned: "未分配负责人",
@@ -541,9 +541,9 @@ const COPY = {
     opsOutbox: "审计 Outbox", opsDeadLetters: "死信", opsExpiredExports: "过期导出",
     opsSessionCount: "有效会话", opsEmail: "邮件集成", opsConfigured: "未配置，改为待办任务",
     opsAuditChain: "审计链", opsFallbackTasks: "通知兜底任务",
-    opsSeedBatch: "演示数据批次", opsOk: "正常", opsDegraded: "需检查",
+    opsSeedBatch: "演示数据批次", opsSeedBatchSample: "示例数据（每日自动重置）", opsOk: "正常", opsDegraded: "需检查",
     opsNotConfigured: "未配置", opsRefreshTime: "最近检查",
-    expenses: "费用申请", expenseCategory: "费用类别", expenseAmount: "金额（日元）",
+    expenses: "费用申请", expenseSampleNotice: "示例环境中无法使用费用申请。", expenseCategory: "费用类别", expenseAmount: "金额（日元）",
     expenseDescription: "内容", expenseDate: "发生日期", attachReceipt: "凭证（PDF/图片）",
     appliedAt: "申请日期", consumptionTax: "消费税额", taxCategory: "税区分",
     recordedProof: "记账依据", taxInclusive: "含税",
@@ -602,7 +602,7 @@ const COPY = {
     queueAction: "下一步行动", queueOwner: "负责人", queueStage: "洽谈阶段",
     queueRisk: "风险", riskNone: "正常", riskWatch: "需关注", riskHigh: "优先",
     saveQueueAction: "保存行动", noNegotiations: "暂无待处理洽谈。",
-    copyright: "© 2026 SUZIRUI · V3.3.0",
+    copyright: "© 2026 SUZIRUI · V3.3.1",
   },
 };
 
@@ -1202,9 +1202,14 @@ function App() {
     if (identity && !identity.user.must_change_password && identity.user.auth_stage !== "MFA_ENROLLMENT_REQUIRED")
       setPage(identity.account_role === "hr" ? "accounts" : "dashboard");
   }}/>;
+  const rentalNav = rentalPages.filter(([id]) => id !== "owner-portal");
+  if (sampleMode) {
+    const g103Index = rentalNav.findIndex(([id]) => id === "g103");
+    if (g103Index >= 0) rentalNav.splice(g103Index + 1, 0, ...sampleExtraPages);
+  }
   const navItems = data.account_role === "owner" ? rentalPages.slice(-1)
     : data.account_role === "hr" ? [["accounts", t("accounts")]]
-      : [...rentalPages.filter(([id]) => id !== "owner-portal"), ["team", t("collaboration")], ["management", t("management")],
+      : [...rentalNav, ["team", t("collaboration")], ["management", t("management")],
         ["settings", t("settings")],
         ...(data.account_role === "administrator" ? [["accounts", t("accounts")]] : [])];
   const homePage = navItems[0][0];
@@ -1309,6 +1314,7 @@ function App() {
         accountRole={data.account_role}
         userId={data.user.id}
         view={workspaceView}
+        sampleMode={sampleMode}
         onNavigate={(target, view = "home") => { setWorkspaceView(view); setPage(target); }}
       />
       {page === "households" && <Households locale={locale} items={filtered} stores={data.stores} t={t} onOpen={openHousehold} businessFilter={businessFilter} matchedTasks={matchedTasks} terminalExcludedTaskCount={terminalExcludedTaskCount} onClearBusinessFilter={() => setBusinessFilter("")} searchFeedback={searchFeedback}/>}
@@ -1324,7 +1330,7 @@ function App() {
         {!sampleMode && <MonthClosePanel accountRole={data.account_role} userId={data.user.id} t={t}/>}
       </div>}
       {page === "settings" && <SettingsPage data={data} t={t} role={role} locale={locale} onLocaleChange={setLocale} onReset={async()=>{if(window.confirm(t("resetConfirm"))){await api("/api/reset");setToast(t("resetDone"));}}} onConfigSaved={()=>{load().catch(()=>setToast("API connection failed"));setToast(t("configSaved"));}} preferences={preferences} onSavePreferences={(next)=>api("/api/preferences","PUT",next)} sampleMode={sampleMode} api={api}/>}
-    </>}<footer className="app-footer"><ShieldCheck size={14}/>{t("prototype")} ? {t("demoWarning")}<span>{t("copyright")}</span></footer></div></main>
+    </>}<footer className="app-footer"><ShieldCheck size={14}/>{t("prototype")} ・ {t("demoWarning")}<span>{t("copyright")}</span></footer></div></main>
     {modal === "household" && selected && <HouseholdModal locale={locale} household={selected} t={t} role={role}
       onClose={() => setModal("")} onActivity={() => setModal("activity")} api={api}/>}
     {modal === "activity" && <ActivityModal households={data?.households || []} initialHouseholdId={selected?.id} t={t} onClose={() => setModal("")}
@@ -2239,6 +2245,7 @@ const AUDIT_ACTION_LABELS = {
   PASSWORD_RESET_REQUESTED: ["パスワード再設定を申請", "申请重置密码"],
   PASSWORD_RESET: ["パスワードを再設定", "重置密码"],
   DEMO_DATA_RESET: ["デモデータを初期化", "重置演示数据"],
+  SAMPLE_GUEST_LOGIN: ["サンプルゲストログイン", "示例访客登录"],
   "account.handoff": ["アカウント業務を引継ぎ", "交接账号业务"],
   "account.status_changed": ["アカウント状態を変更", "更改账号状态"],
   "account.role_transferred": ["アカウント権限を移管", "移交账号权限"],
@@ -2294,6 +2301,14 @@ const AUDIT_ACTION_LABELS = {
   "kintone.import_completed": ["kintone取込を完了", "完成 kintone 导入"],
 };
 
+const AUDIT_TARGET_LABELS = {
+  user: ["ユーザー", "用户"], seed: ["初期データ", "初始数据"],
+  store: ["店舗", "门店"], household: ["世帯", "家庭"], account: ["アカウント", "账户"],
+};
+function auditTargetLabel(type, id, locale) {
+  const label = AUDIT_TARGET_LABELS[type]?.[locale === "zh" ? 1 : 0];
+  return `${label || type} #${id ?? "—"}`;
+}
 function AuditOperation({ action, locale, t }) {
   const label = action === "DEMO_ROLE_SWITCH" ? t("auditDemoRoleSwitch")
     : Object.hasOwn(AUDIT_ACTION_LABELS, action) ? AUDIT_ACTION_LABELS[action][locale === "zh" ? 1 : 0] : null;
@@ -2457,7 +2472,7 @@ function Management({ locale, data, t, role, onReminder, onException }) {
     </section></>}
     <section className="panel governance-panel"><div className="panel-head"><div><div className="eyebrow">{t("governance")}</div><h2>{t("audit")}</h2></div><span className="pill pill-green"><ShieldCheck size={13}/>{t("audit")}</span></div>
       <div className="table-scroll"><table><thead><tr><th>{t("dateLabel")}</th><th>{t("userLabel")}</th><th>{t("actionLabel")}</th><th>{t("targetLabel")}</th><th>{t("detailLabel")}</th></tr></thead><tbody>
-        {data.audit_logs.map((row) => <tr key={row.id}><td>{displayDate(row.at)}</td><td>{row.user_name || "—"}</td><td><AuditOperation action={row.action} locale={locale} t={t}/></td><td>{row.target_type} #{row.target_id}</td><td>{row.detail}</td></tr>)}
+        {data.audit_logs.map((row) => <tr key={row.id}><td>{displayDate(row.at)}</td><td>{row.user_name || "—"}</td><td><AuditOperation action={row.action} locale={locale} t={t}/></td><td>{auditTargetLabel(row.target_type, row.target_id, locale)}</td><td>{row.detail}</td></tr>)}
       </tbody></table>{!data.audit_logs.length && <div className="empty-state">{t("noRows")}</div>}</div></section>
   </div>;
 }
@@ -2499,7 +2514,7 @@ function AuditTrailPanel({ t, userId, locale }) {
       <th>{t("actionLabel")}</th><th>{t("targetLabel")}</th><th>{t("detailLabel")}</th></tr></thead>
       <tbody>{items.map((item) => <tr key={item.id}><td>{displayDate(item.event_at)}</td>
         <td>{roleLabel(locale, item.actor_role)} #{item.actor_id ?? "—"}</td><td><AuditOperation action={item.action} locale={locale} t={t}/></td>
-        <td>{item.object_type} #{item.object_id_text || item.object_id || "—"}</td>
+        <td>{auditTargetLabel(item.object_type, item.object_id_text || item.object_id, locale)}</td>
         <td><button className="text-button" onClick={() => showDetails(item.id)}>{t("detailLabel")}</button></td>
       </tr>)}</tbody></table>
       {!items.length && !error && <div className="empty-state">{t("noRows")}</div>}</div>
@@ -2526,6 +2541,7 @@ function ExpensePanel({ data, t, role, accountRole, locale }) {
   const [rejectReason, setRejectReason] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [sampleBlocked, setSampleBlocked] = useState(false);
   async function load() {
     const response = await apiFetch(`${API_BASE}/api/expenses`, { credentials: "include" });
     if (!response.ok) throw new Error(t("configLoadError"));
@@ -2540,7 +2556,14 @@ function ExpensePanel({ data, t, role, accountRole, locale }) {
     setError("");
     apiFetch(`${API_BASE}/api/expenses`, { credentials: "include" })
       .then(async (response) => {
-        if (!response.ok) throw new Error(t("configLoadError"));
+        if (!response.ok) {
+          const detail = await response.json().catch(() => null);
+          if (typeof detail?.detail === "string" && detail.detail.includes("公開サンプル")) {
+            if (active) setSampleBlocked(true);
+            return;
+          }
+          throw new Error(t("configLoadError"));
+        }
         const result = await response.json();
         if (!active) return;
         setItems(result.items || []);
@@ -2601,7 +2624,8 @@ function ExpensePanel({ data, t, role, accountRole, locale }) {
   return <section className="panel expense-panel"><div className="panel-head"><div>
     <div className="eyebrow">{t("settings")}</div><h2>{t("expenses")}</h2></div></div>
     {error && <p className="config-error" role="alert">{error}</p>}
-    {maySubmit && <form className="expense-form" onSubmit={create}>
+    {sampleBlocked && <p className="muted">{t("expenseSampleNotice")}</p>}
+    {!sampleBlocked && maySubmit && <form className="expense-form" onSubmit={create}>
       <label>{t("expenseCategory")}<select value={category} onChange={(event) => setCategory(event.target.value)} required>
         {categories.map((item) => <option value={item} key={item}>{categoryLabel(item)}</option>)}</select></label>
       <label>{t("expenseAmount")}<input type="number" min="1" max="100000000" value={amount}
@@ -2614,9 +2638,9 @@ function ExpensePanel({ data, t, role, accountRole, locale }) {
         onChange={(event) => setReceipt(event.target.files?.[0] || null)}/></label>
       <button className="primary-btn" disabled={busy || !categories.length}>{t("createDraft")}</button>
     </form>}
-    {mayApprove && <label className="expense-reason">{t("expenseReason")}<input value={rejectReason}
+    {!sampleBlocked && mayApprove && <label className="expense-reason">{t("expenseReason")}<input value={rejectReason}
       onChange={(event) => setRejectReason(event.target.value)}/></label>}
-    <div className="table-scroll"><table><thead><tr><th>{t("userLabel")}</th><th>{t("expenseCategory")}</th>
+    {!sampleBlocked && <div className="table-scroll"><table><thead><tr><th>{t("userLabel")}</th><th>{t("expenseCategory")}</th>
       <th>{t("expenseAmount")}（{t("taxInclusive")}）</th><th>{t("consumptionTax")}</th>
       <th>{t("expenseDate")} / {t("appliedAt")}</th><th>{t("status")}</th>
       <th>{t("recordedProof")}</th><th>{t("actionLabel")}</th></tr></thead>
@@ -2642,7 +2666,7 @@ function ExpensePanel({ data, t, role, accountRole, locale }) {
           {item.status === "APPROVED" && mayRecord &&
             <button disabled={busy} onClick={() => action(item, "record")}>{t("recordExpense")}</button>}
         </td></tr>)}</tbody></table>
-      {!items.length && !error && <div className="empty-state">{t("noRows")}</div>}</div>
+      {!items.length && !error && <div className="empty-state">{t("noRows")}</div>}</div>}
   </section>;
 }
 function DataExchangePanel({ data, t, locale }) {
@@ -3040,7 +3064,7 @@ function OperationsPanel({ accountRole, locale, t }) {
     [t("opsSessionCount"), status.active_sessions],
     [t("opsFallbackTasks"), status.notification_fallback_tasks],
     [t("opsEmail"), t("opsNotConfigured")],
-    [t("opsSeedBatch"), status.seed_batch || "—"],
+    [t("opsSeedBatch"), status.seed_batch?.includes("demo") ? t("opsSeedBatchSample") : (status.seed_batch || "—")],
   ] : [];
   return <section className="panel operations-status-panel">
     <div className="panel-head"><div><div className="eyebrow">{t("governance")}</div><h2>{t("dataOps")}</h2></div>
