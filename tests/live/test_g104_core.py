@@ -136,15 +136,9 @@ s, deliv = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "destination_snapshot": {"party_id": dc01_party, "address": "現地手交"},
     "execution_idempotency_key": f"dc01-hand-{uuid.uuid4().hex[:8]}",
 })
-# RW-1 M-03: completion facts are appended as separate events, not
-# declared on the execute request.
-s_ev01, ev01 = manager.call("POST", f"{h.G104}/deliveries/{deliv['id']}/events", {
-    "event_type": "DELIVERED_BASIS",
-    "occurred_at": "2026-11-20T01:00:00Z",
-    "evidence_file_id": h.make_stored_file("dc01-ev")[0],
-})
-assert s_ev01 == 201, (s_ev01, ev01)
-deliv = ev01["delivery"]
+# RW-3 fixture alignment: the (test) executor performs the hand delivery
+# at execute time and the completion event is issued with its receipt;
+# callers no longer append completion facts.
 h.check("DC-01e HAND delivery with DELIVERED_BASIS executed",
         s == 201 and deliv["completed"] is True, f"{s} {deliv}")
 
@@ -169,7 +163,10 @@ h.check("DC-01g explanation COMPLETED (IN_PERSON)",
 s, ce = manager.call("POST", f"{h.G104}/conclusion-events", {
     "contract_id": dc01_contract,
     "event_kind": "INITIAL",
-    "fact_at": "2026-11-25T05:00:00Z",
+    # RW-3 fixture alignment: delivery completion is stamped by the
+    # executor at server time (2026-11-30 in the test stack), so the
+    # conclusion fact must be after it for branch A timing.
+    "fact_at": "2026-12-01T05:00:00Z",
     "source": "MANUAL",
 })
 h.check("DC-01h conclusion event INITIAL created after explanation",

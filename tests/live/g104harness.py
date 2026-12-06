@@ -265,10 +265,16 @@ def ensure_active_template(manager, exec_c, doc_type, items=None, planned_from="
     legal_class = LEGAL_CLASS_BY_DOC_TYPE[doc_type]
     ensure_doc_type(manager, doc_type)
     if items is None:
+        # RW-3 fixture alignment: baseline items carry the supplement's
+        # item_kind classification. For STATUTORY_REPORT the default
+        # items are entrusted-business implementation items (the report
+        # required set); for other classes they are document items.
+        kind = ("IMPLEMENTATION_ITEM" if legal_class == "STATUTORY_REPORT"
+                else "DOCUMENT_ITEM")
         items = [
-            {"item_key": "item1", "label": "項目1"},
-            {"item_key": "item2", "label": "項目2"},
-            {"item_key": "item3", "label": "項目3"},
+            {"item_key": "item1", "label": "項目1", "item_kind": kind},
+            {"item_key": "item2", "label": "項目2", "item_kind": kind},
+            {"item_key": "item3", "label": "項目3", "item_kind": kind},
         ]
     s, bases = manager.call("GET", f"{G104}/baselines?legal_class={legal_class}&status=ACTIVE")
     assert s == 200, (s, bases)

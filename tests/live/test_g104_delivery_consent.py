@@ -158,17 +158,33 @@ h.check("S2-12 executed electronic delivery carries consent_id & authorized_at",
         and row_em_auth not in ("", "NULL"),
         f"{s_em} {d_em} sql=({row_em_cid},{row_em_auth})")
 
-# DC-11: EMAIL_SEND with no completion event -> delivery-status not complete; add RECORD_COMPLETED -> complete
-s, ds_before = manager.call("GET", f"{h.G104}/instances/{inst1['id']}/delivery-status")
-h.check("DC-11a EMAIL_SEND without completion event -> delivered=false",
-        s == 200 and ds_before["delivered"] is False, f"{s} {ds_before}")
-
-s_ev, b_ev = manager.call("POST", f"{h.G104}/deliveries/{d_em['id']}/events", {
-    "event_type": "RECORD_COMPLETED",
-    "occurred_at": "2026-11-20T03:00:00Z",
-    "evidence_file_id": ev_file_id,
+# DC-11 (RW-3 fixture alignment): completion is a receipt-bound executor
+# fact. A FAILED execution leaves the instance undelivered; a SUCCESS
+# execution's receipt-bound RECORD_COMPLETED delivers it. (Pre-RW-3 this
+# appended a caller event; the public API can no longer create system
+# completion events.)
+inst_dc11 = h.create_and_issue_doc(manager, exec1, "EXPLANATION_INITIAL", expl_ver_id, c1, p1)
+s_fail11, d_fail11 = manager.call("POST", f"{h.G104}/deliveries/execute", {
+    "instance_id": inst_dc11["id"],
+    "method": "EMAIL_SEND",
+    "record_format": "PDF",
+    "destination_snapshot": {"party_id": p1, "email": "p1@example.test",
+                             "simulated_result": "FAILED"},
+    "execution_idempotency_key": f"dc11-fail-{uuid.uuid4().hex[:8]}",
 })
-s, ds_after = manager.call("GET", f"{h.G104}/instances/{inst1['id']}/delivery-status")
+s, ds_before = manager.call("GET", f"{h.G104}/instances/{inst_dc11['id']}/delivery-status")
+h.check("DC-11a EMAIL_SEND without completion event -> delivered=false",
+        s_fail11 == 201 and s == 200 and ds_before["delivered"] is False,
+        f"fail={s_fail11} {d_fail11} ds={ds_before}")
+
+s_ev, b_ev = manager.call("POST", f"{h.G104}/deliveries/execute", {
+    "instance_id": inst_dc11["id"],
+    "method": "EMAIL_SEND",
+    "record_format": "PDF",
+    "destination_snapshot": {"party_id": p1, "email": "p1@example.test"},
+    "execution_idempotency_key": f"dc11-ok-{uuid.uuid4().hex[:8]}",
+})
+s, ds_after = manager.call("GET", f"{h.G104}/instances/{inst_dc11['id']}/delivery-status")
 h.check("DC-11b adding RECORD_COMPLETED event -> delivered=true",
         s_ev == 201 and s == 200 and ds_after["delivered"] is True,
         f"{s_ev} {b_ev} ds={ds_after}")
@@ -198,15 +214,8 @@ s_hand_post, d_hand_post = manager.call("POST", f"{h.G104}/deliveries/execute", 
     "destination_snapshot": {"party_id": p1, "address": "手交"},
     "execution_idempotency_key": f"dc06-hand-{uuid.uuid4().hex[:8]}",
 })
-# RW-1 M-03: append the completion event separately.
-if s_hand_post == 201:
-    _s_ev06, _ev06 = manager.call("POST", f"{h.G104}/deliveries/{d_hand_post['id']}/events", {
-        "event_type": "DELIVERED_BASIS",
-        "occurred_at": "2026-11-21T01:00:00Z",
-        "evidence_file_id": ev_file_id,
-    })
-    assert _s_ev06 == 201, (_s_ev06, _ev06)
-    d_hand_post = _ev06["delivery"]
+# RW-3 fixture alignment: HAND completion is the executor's
+# receipt-bound event at execute time; nothing is appended.
 h.check("DC-06b after withdraw EMAIL_SEND & MEDIA rejected (422), paper HAND succeeds",
         s_em_post == 422 and s_med_post == 422 and s_hand_post == 201 and d_hand_post["completed"] is True,
         f"em={s_em_post} med={s_med_post} hand={s_hand_post}")
@@ -453,27 +462,33 @@ h.check("DC-18 concurrent withdraw vs EMAIL_SEND: no delivery created after with
 
 # ---------------------------------------------------------------------------
 # S2-17: DELIVERED_BASIS -> CORRECTION(INVALIDATE) -> not complete -> fresh DELIVERED_BASIS -> complete; REPLACE rejected
-# ---------------------------------------------------------------------------
+# RW-3 fixture alignment: the attempt is a MANUAL_REGISTERED delivery whose
+# completion is established by a bound verification (RW3-M03 model);
+# CORRECTION semantics are unchanged.
 p17 = h.clone_party("S217")
 c17 = h.clone_contract("S217", owner_party_id=p17)
 inst17 = h.create_and_issue_doc(manager, exec1, "EXPLANATION_INITIAL", expl_ver_id, c17, p17)
-s, d17 = manager.call("POST", f"{h.G104}/deliveries/execute", {
+s, d17 = manager.call("POST", f"{h.G104}/deliveries/register-manual", {
     "instance_id": inst17["id"],
     "method": "HAND",
     "destination_snapshot": {"party_id": p17, "address": "手交"},
     "execution_idempotency_key": f"s217-{uuid.uuid4().hex[:8]}",
-})
-# RW-1 M-03: append the completion event separately.
-assert s == 201, (s, d17)
-s_ev17, ev17 = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events", {
-    "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
-    "evidence_file_id": ev_file_id,
+    "events": [{"event_type": "DELIVERED_BASIS",
+                "occurred_at": "2026-11-20T01:00:00Z",
+                "evidence_file_id": ev_file_id}],
 })
-assert s_ev17 == 201, (s_ev17, ev17)
-d17 = ev17["delivery"]
-assert d17["completed"] is True, d17
+assert s == 201, (s, d17)
 basis_ev_id = d17["events"][0]["id"]
+s_v17, _v17 = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/verifications", {
+    "event_id": basis_ev_id,
+    "evidence_file_id": ev_file_id,
+    "verification_result": "PASSED",
+})
+assert s_v17 == 201, (s_v17, _v17)
+_, ds17_v = manager.call("GET", f"{h.G104}/instances/{inst17['id']}/delivery-status")
+d17 = [a for a in ds17_v["attempts"] if a["id"] == d17["id"]][0]
+assert d17["completed"] is True, d17
 
 # REPLACE must be rejected (422)
 s_rep_bad, _ = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events", {
@@ -489,12 +504,22 @@ s_inv, res_inv = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events",
     "correction_effect": "INVALIDATE",
     "occurred_at": "2026-11-20T02:00:00Z",
 })
-# Fresh DELIVERED_BASIS -> complete again
-s_fresh, res_fresh = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events", {
+# Fresh DELIVERED_BASIS + verification -> complete again
+s_fresh, res_fresh_ev = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events", {
     "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T03:00:00Z",
     "evidence_file_id": ev_file_id,
 })
+assert s_fresh == 201, (s_fresh, res_fresh_ev)
+fresh_ev_id = res_fresh_ev["event"]["id"]
+s_v17b, _v17b = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/verifications", {
+    "event_id": fresh_ev_id,
+    "evidence_file_id": ev_file_id,
+    "verification_result": "PASSED",
+})
+assert s_v17b == 201, (s_v17b, _v17b)
+_, ds17_f = manager.call("GET", f"{h.G104}/instances/{inst17['id']}/delivery-status")
+res_fresh = {"delivery": [a for a in ds17_f["attempts"] if a["id"] == d17["id"]][0]}
 h.check("S2-17 CORRECTION(INVALIDATE) clears completion, fresh DELIVERED_BASIS restores; REPLACE rejected",
         s_rep_bad == 422
         and s_inv == 201 and res_inv["delivery"]["completed"] is False
@@ -504,18 +529,19 @@ h.check("S2-17 CORRECTION(INVALIDATE) clears completion, fresh DELIVERED_BASIS r
 # ---------------------------------------------------------------------------
 # DC-22: after completed attempt, second attempt that fails does not revoke completion
 # ---------------------------------------------------------------------------
-s_att2, att2 = manager.call("POST", f"{h.G104}/deliveries/execute", {
+s_att2, att2 = manager.call("POST", f"{h.G104}/deliveries/register-manual", {
     "instance_id": inst17["id"],
     "method": "HAND",
     "destination_snapshot": {"party_id": p17, "address": "再送手交"},
     "execution_idempotency_key": f"dc22-att2-{uuid.uuid4().hex[:8]}",
+    "occurred_at": "2026-11-21T01:00:00Z",
+    "events": [{"event_type": "FAILED",
+                "occurred_at": "2026-11-21T01:00:00Z",
+                "note": "不在のため持ち戻り"}],
 })
 assert s_att2 == 201, (s_att2, att2)
-s_fail, res_fail = manager.call("POST", f"{h.G104}/deliveries/{att2['id']}/events", {
-    "event_type": "FAILED",
-    "occurred_at": "2026-11-21T01:00:00Z",
-    "note": "不在のため持ち戻り",
-})
+s_fail = 201
+res_fail = {"delivery": att2}
 _, ds22 = manager.call("GET", f"{h.G104}/instances/{inst17['id']}/delivery-status")
 h.check("DC-22 second attempt FAILED does not revoke completion of attempt 1",
         s_fail == 201
@@ -525,17 +551,19 @@ h.check("DC-22 second attempt FAILED does not revoke completion of attempt 1",
 
 # ---------------------------------------------------------------------------
 # DC-23: PAPER_MAIL DISPATCHED -> BOUNCED -> DELIVERED_BASIS on same attempt
+# RW-3 fixture alignment: paper mail is registered manually (no postal
+# executor exists); completion is established by bound verification.
 # ---------------------------------------------------------------------------
 p23 = h.clone_party("DC23")
 c23 = h.clone_contract("DC23", owner_party_id=p23)
 inst23 = h.create_and_issue_doc(manager, exec1, "EXPLANATION_INITIAL", expl_ver_id, c23, p23)
-s, d23 = manager.call("POST", f"{h.G104}/deliveries/execute", {
+s, d23 = manager.call("POST", f"{h.G104}/deliveries/register-manual", {
     "instance_id": inst23["id"],
     "method": "PAPER_MAIL",
     "destination_snapshot": {"party_id": p23, "address": "東京都千代田区1-1"},
     "execution_idempotency_key": f"dc23-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DISPATCHED",
     "occurred_at": "2026-11-18T01:00:00Z",
+    "events": [{"event_type": "DISPATCHED", "occurred_at": "2026-11-18T01:00:00Z"}],
 })
 assert s == 201 and d23["completed"] is False, (s, d23)
 _, ds23_1 = manager.call("GET", f"{h.G104}/instances/{inst23['id']}/delivery-status")
@@ -556,7 +584,15 @@ s_del23, b_del23 = manager.call("POST", f"{h.G104}/deliveries/{d23['id']}/events
     "note": "再郵送到達確認",
     "evidence_file_id": ev_file_id,
 })
+assert s_del23 == 201, (s_del23, b_del23)
+s_v23, _v23 = manager.call("POST", f"{h.G104}/deliveries/{d23['id']}/verifications", {
+    "event_id": b_del23["event"]["id"],
+    "evidence_file_id": ev_file_id,
+    "verification_result": "PASSED",
+})
+assert s_v23 == 201, (s_v23, _v23)
 _, ds23_2 = manager.call("GET", f"{h.G104}/instances/{inst23['id']}/delivery-status")
+b_del23 = {"delivery": [a for a in ds23_2["attempts"] if a["id"] == d23["id"]][0]}
 h.check("DC-23 PAPER_MAIL DISPATCHED->BOUNCED->DELIVERED_BASIS on same attempt completes with 1 attempt",
         ds23_1["delivered"] is False
         and s_ret_spec == 422

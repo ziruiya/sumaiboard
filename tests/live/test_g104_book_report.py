@@ -325,7 +325,13 @@ h.check("DC-03b report with UNRECORDED implementation item is report-valid=false
 # Valid report instance -> deliver -> check DC-32 (no explanation -> report-valid false) -> explain -> true
 snap_ok = h.build_snapshot_for_baseline(
     manager, "STATUTORY_REPORT", title="定期報告書",
-    extra={"implementation_items": [{"item": "定期巡回", "status": "DONE"}]},
+    # RW-3 fixture alignment: implementation_items now cover the
+    # independently resolved required set (classified baseline items).
+    extra={"implementation_items": [
+        {"item": "item1", "status": "DONE"},
+        {"item": "item2", "status": "DONE"},
+        {"item": "item3", "status": "DONE"},
+    ]},
 )
 rep_ok = h.create_and_issue_doc(
     manager, exec1, "PERIODIC_REPORT", rep_ver_id, c_rep, p_rep,
@@ -338,14 +344,9 @@ s_drep, d_rep = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "destination_snapshot": {"party_id": p_rep, "address": "手交"},
     "execution_idempotency_key": f"dc03-hand-{uuid.uuid4().hex[:8]}",
 })
-assert s_drep == 201
-# RW-1 M-03: append the completion event separately.
-s_evrep, _evrep = manager.call("POST", f"{h.G104}/deliveries/{d_rep['id']}/events", {
-    "event_type": "DELIVERED_BASIS",
-    "occurred_at": "2026-11-20T01:00:00Z",
-    "evidence_file_id": h.make_stored_file("dc03-ev")[0],
-})
-assert s_evrep == 201, (s_evrep, _evrep)
+assert s_drep == 201 and d_rep["completed"] is True, (s_drep, d_rep)
+# RW-3 fixture alignment: completion is the executor's receipt-bound
+# event at execute time; no caller append is possible or needed.
 
 _, rv_no_expl = manager.call("GET", f"{h.G104}/criteria/report-valid?instance_id={rep_ok['id']}")
 h.check("DC-32 report issued+delivered without explanation -> report-valid=false",
@@ -472,7 +473,12 @@ c_half = h.clone_contract("DC33", owner_party_id=p_half, extra_overrides={"start
 def _issue_deliver_explain_report(doc_type, v_id, cid, pid, ps, pe):
     snap = h.build_snapshot_for_baseline(
         manager, "STATUTORY_REPORT", title=f"{doc_type} ({ps}..{pe})",
-        extra={"implementation_items": [{"item": "業務実施", "status": "DONE"}]},
+        # RW-3 fixture alignment: cover the classified required set.
+        extra={"implementation_items": [
+            {"item": "item1", "status": "DONE"},
+            {"item": "item2", "status": "DONE"},
+            {"item": "item3", "status": "DONE"},
+        ]},
     )
     inst = h.create_and_issue_doc(
         manager, exec1, doc_type, v_id, cid, pid,
@@ -485,12 +491,8 @@ def _issue_deliver_explain_report(doc_type, v_id, cid, pid, ps, pe):
         "destination_snapshot": {"party_id": pid, "address": "手交"},
         "execution_idempotency_key": f"rep-{inst['id']}-{uuid.uuid4().hex[:8]}",
     })
-    # RW-1 M-03: append the completion event separately.
-    manager.call("POST", f"{h.G104}/deliveries/{d['id']}/events", {
-        "event_type": "DELIVERED_BASIS",
-        "occurred_at": "2026-11-20T01:00:00Z",
-        "evidence_file_id": h.make_stored_file("dc33-ev")[0],
-    })
+    # RW-3 fixture alignment: the executor's receipt-bound event at
+    # execute time completes the delivery (d["completed"] is True).
     manager.call("POST", f"{h.G104}/explanations", {
         "instance_id": inst["id"],
         "delivery_id": d["id"],
@@ -580,12 +582,7 @@ _, d_chg = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "destination_snapshot": {"party_id": p_chg, "address": "手交"},
     "execution_idempotency_key": f"dc24-hand-{uuid.uuid4().hex[:8]}",
 })
-# RW-1 M-03: append the completion event separately.
-manager.call("POST", f"{h.G104}/deliveries/{d_chg['id']}/events", {
-    "event_type": "DELIVERED_BASIS",
-    "occurred_at": "2026-11-20T01:00:00Z",
-    "evidence_file_id": h.make_stored_file("dc24-ev")[0],
-})
+# RW-3 fixture alignment: executor completion at execute time (above).
 manager.call("POST", f"{h.G104}/explanations", {
     "instance_id": inst_chg["id"],
     "delivery_id": d_chg["id"],
@@ -622,13 +619,7 @@ manager.call("POST", f"{h.G104}/deliveries/execute", {
     "destination_snapshot": {"party_id": p_chg, "address": "手交"},
     "execution_idempotency_key": f"dc25-hand-{uuid.uuid4().hex[:8]}",
 })
-# RW-1 M-03: append the completion event separately.
-_, _d25 = manager.call("GET", f"{h.G104}/instances/{inst_concl['id']}/delivery-status")
-manager.call("POST", f"{h.G104}/deliveries/{_d25['attempts'][-1]['id']}/events", {
-    "event_type": "DELIVERED_BASIS",
-    "occurred_at": "2026-11-26T01:00:00Z",
-    "evidence_file_id": h.make_stored_file("dc25-ev")[0],
-})
+# RW-3 fixture alignment: executor completion at execute time (above).
 _, duty_after = manager.call("GET", f"{h.G104}/criteria/conclusion-duty?conclusion_event_id={ce_chg['id']}")
 h.check("DC-25 conclusion-duty tracks CHANGE event: exists false -> true after CONCL instance -> complete after delivery",
         duty_before["exists"] is False

@@ -11,7 +11,13 @@ REPORT = "PERIODIC_REPORT"
 DELIVERY_AT = "2026-11-20T01:00:00Z"
 PERIOD_START = "2026-04-01"
 ANNUAL_END = "2027-03-31"
-DONE_ITEMS = {"implementation_items": [{"item": "定期巡回", "status": "DONE"}]}
+# RW-3 fixture alignment: the validating report must cover the
+# independently resolved required set (classified baseline items).
+DONE_ITEMS = {"implementation_items": [
+    {"item": "item1", "status": "DONE"},
+    {"item": "item2", "status": "DONE"},
+    {"item": "item3", "status": "DONE"},
+]}
 
 
 def unique_key(tag):
@@ -247,17 +253,21 @@ def system_delivery_fact(party, instance):
                            initial_event="DELIVERED_BASIS", occurred_at=DELIVERY_AT)
     h.check("RW1-M03 HAND rejects initial completion event", client_error(status), f"{status} {body}")
 
-    status, delivery = execute(instance, "EMAIL_SEND", email)
+    # RW-3 fixture alignment: a FAILED executor outcome starts (and
+    # stays) incomplete; completion is the executor's receipt-bound
+    # event, which callers cannot append.
+    failed_dest = dict(email, simulated_result="FAILED")
+    status, delivery = execute(instance, "EMAIL_SEND", failed_dest)
     h.check("RW1-M03 email execution starts incomplete",
             status == 201 and delivery.get("completed") is False, f"{status} {delivery}")
     if status != 201:
         return
-    status, body = append_event(delivery, "RECORD_COMPLETED")
+    status, body = execute(instance, "EMAIL_SEND", email)
     read_status, delivery_status = get(path)
     h.check("RW1-M03 appended completion event completes email delivery",
-            status == 201 and body.get("delivery", {}).get("completed") is True
+            status == 201 and body.get("completed") is True
             and read_status == 200 and delivery_status.get("delivered") is True,
-            f"event={status} {body}; delivery-status={read_status} {delivery_status}")
+            f"execute={status} {body}; delivery-status={read_status} {delivery_status}")
 
 
 def delivery_method_binding(party, instance):
@@ -296,7 +306,28 @@ def manual_legality_proof():
         "RW1-M05", party, "2026-09-01T01:00:00Z", "2026-09-02T01:00:00Z",
     ):
         return
-    status, body = manual(instance, "EMAIL_SEND", email, "RECORD_COMPLETED", occurred_at)
+    # RW-3 fixture alignment: LEGAL for a manual electronic delivery is
+    # derived from a bound verification PLUS the historical consent gate
+    # at occurred_at (supplement item 4).
+    status, body = post("/deliveries/register-manual", {
+        "instance_id": instance["id"],
+        "method": "EMAIL_SEND",
+        "destination_snapshot": email,
+        "execution_idempotency_key": unique_key("manual"),
+        "occurred_at": occurred_at,
+        "events": [{"event_type": "RECORD_COMPLETED",
+                    "occurred_at": occurred_at,
+                    "evidence_file_id": ev_file}],
+    })
+    if status == 201:
+        ev_id = body["events"][0]["id"]
+        post(f"/deliveries/{body['id']}/verifications", {
+            "event_id": ev_id,
+            "evidence_file_id": ev_file,
+            "verification_result": "PASSED",
+        })
+        _, dstat = get(f"/instances/{instance['id']}/delivery-status")
+        body = [a for a in dstat["attempts"] if a["id"] == body["id"]][0]
     h.check("RW1-M05 historical consent proves legal completed manual email",
             status == 201 and body.get("legality_assessment") == "LEGAL"
             and body.get("completed") is True, f"{status} {body}")
@@ -330,11 +361,10 @@ def make_report(contract, party, period_start, period_end, extra, *, check_name)
     executed = execute(instance, "HAND", {"party_id": party, "address": "手交"})
     if not setup_ok(f"{check_name} execute HAND", executed, 201):
         return None
-    appended = append_event(executed[1], "DELIVERED_BASIS")
-    if not setup_ok(f"{check_name} append delivery event", appended, 201):
-        return None
-    if appended[1].get("delivery", {}).get("completed") is not True:
-        h.check(f"{check_name} complete HAND delivery setup", False, str(appended[1]))
+    # RW-3 fixture alignment: the executor's receipt-bound event at
+    # execute time completes the delivery.
+    if executed[1].get("completed") is not True:
+        h.check(f"{check_name} complete HAND delivery setup", False, str(executed[1]))
         return None
     explained = post("/explanations", {
         "instance_id": instance["id"],

@@ -116,11 +116,17 @@ def recipient_relation_proof():
     # Established relation: party_b is registered as principal of another
     # management contract whose owner is party_a (pre-existing contract
     # registration in the system, independent of this document).
+    # RW-3 SUPERSESSION (GPT R3 ruling, T15): cross-contract inheritance
+    # of recipient eligibility is prohibited; this former positive
+    # example is now judged negative.
     h.clone_contract("RW2-REL", owner_party_id=party_a,
                      extra_overrides={"principal_party_id": str(party_b)})
-    issued = issue_explanation(contract_a, party_b)
-    h.check("RW2-M01 recipient with established contract relation can be issued",
-            issued["status"] == "ISSUED", str(issued))
+    if not check_blocked_issue(
+        "RW2-M01 cross-contract relation no longer establishes eligibility (RW3-M01)",
+        expl_payload(contract_a, party_b),
+        allow_create_rejection=True,
+    ):
+        return
 
     issued = issue_explanation(contract_a, party_a)
     h.check("RW2-M01 contract owner path still issues",
@@ -178,7 +184,12 @@ def delivery_event_provenance():
         return
     email = {"party_id": party, "email": "d@example.test"}
 
-    status, delivery = execute(instance, "EMAIL_SEND", email)
+    # RW-3 fixture alignment: system completion is the executor's
+    # receipt-bound event. A FAILED outcome cannot be completed by a
+    # caller-appended event (with or without a file); a SUCCESS outcome
+    # completes at execute time.
+    status, delivery = execute(instance, "EMAIL_SEND",
+                               dict(email, simulated_result="FAILED"))
     if not setup_ok("RW2-M02 execute email", (status, delivery), 201):
         return
     status, body = append_event(delivery, "RECORD_COMPLETED")
@@ -186,23 +197,26 @@ def delivery_event_provenance():
             not delivery_completed_flag(instance),
             f"append={status} {body}")
 
-    status, body = append_event(delivery, "RECORD_COMPLETED", evidence=True)
+    status, body = execute(instance, "EMAIL_SEND", email)
     h.check("RW2-M02 RECORD_COMPLETED with execution receipt evidence completes",
-            status == 201 and delivery_completed_flag(instance),
-            f"append={status} {body}")
+            status == 201 and body.get("completed") is True
+            and delivery_completed_flag(instance),
+            f"execute={status} {body}")
 
     # Fresh instance: HAND system execution follows the same provenance rule.
     instance2 = issue_explanation(contract, party)
-    status, delivery2 = execute(instance2, "HAND", {"party_id": party})
+    status, delivery2 = execute(instance2, "HAND",
+                                {"party_id": party, "simulated_result": "FAILED"})
     if not setup_ok("RW2-M02 execute hand", (status, delivery2), 201):
         return
     append_event(delivery2, "DELIVERED_BASIS")
     h.check("RW2-M02 caller-appended DELIVERED_BASIS without receipt does not complete HAND",
             not delivery_completed_flag(instance2), "")
-    status, body = append_event(delivery2, "DELIVERED_BASIS", evidence=True)
+    status, body = execute(instance2, "HAND", {"party_id": party})
     h.check("RW2-M02 DELIVERED_BASIS with receipt evidence completes HAND",
-            status == 201 and delivery_completed_flag(instance2),
-            f"append={status} {body}")
+            status == 201 and body.get("completed") is True
+            and delivery_completed_flag(instance2),
+            f"execute={status} {body}")
 
 
 def manual(instance, method, destination, events, occurred_at, **extra):
@@ -238,6 +252,9 @@ def manual_legality_preservation():
 
     # Paper manual delivery with verified delivery evidence can reach
     # LEGAL without any electronic grant (RW2-M03-2 positive path).
+    # RW-3 fixture alignment: LEGAL is derived from a bound verification
+    # record (RW3-M03), so the registration is verified first and the
+    # attempt is then read back.
     party2, contract2 = clone_pair("RW2-PAPER")
     instance2 = issue_explanation(contract2, party2)
     status, body = manual(
@@ -246,6 +263,14 @@ def manual_legality_preservation():
           "evidence_file_id": ev_file}],
         "2026-10-03T00:00:00Z",
     )
+    if status == 201:
+        post(f"/deliveries/{body['id']}/verifications", {
+            "event_id": body["events"][0]["id"],
+            "evidence_file_id": ev_file,
+            "verification_result": "PASSED",
+        })
+        _, dstat = get(f"/instances/{instance2['id']}/delivery-status")
+        body = [a for a in dstat["attempts"] if a["id"] == body["id"]][0]
     h.check("RW2-M03 paper manual delivery with evidence reaches LEGAL and completes",
             status == 201 and body.get("legality_assessment") == "LEGAL"
             and body.get("completed") is True, f"{status} {body}")
@@ -272,8 +297,9 @@ def make_report(contract, party, extra, *, check_name):
     executed = execute(instance, "HAND", {"party_id": party, "address": "手交"})
     if not setup_ok(f"{check_name} execute HAND", executed, 201):
         return None
-    appended = append_event(executed[1], "DELIVERED_BASIS", evidence=True)
-    if not setup_ok(f"{check_name} append delivery event", appended, 201):
+    # RW-3 fixture alignment: executor completion at execute time.
+    if executed[1].get("completed") is not True:
+        h.check(f"{check_name} complete HAND delivery setup", False, str(executed[1]))
         return None
     explained = post("/explanations", {
         "instance_id": instance["id"],
@@ -319,8 +345,9 @@ def required_item_set_validation():
     h.check("RW2-M04 duplicated item cannot impersonate coverage",
             valid is False, f"valid={valid}")
     valid = report_validity({"implementation_items": [
-        {"item": "定期巡回", "status": "IMPLEMENTED"},
-        {"item": "清掃確認", "status": "NOT_IMPLEMENTED"},
+        {"item": "item1", "status": "IMPLEMENTED"},
+        {"item": "item2", "status": "NOT_IMPLEMENTED"},
+        {"item": "item3", "status": "DONE"},
     ]})
     h.check("RW2-M04 identified items with allowed statuses validate report",
             valid is True, f"valid={valid}")
