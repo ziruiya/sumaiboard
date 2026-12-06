@@ -135,9 +135,15 @@ s, deliv = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "method": "HAND",
     "destination_snapshot": {"party_id": dc01_party, "address": "現地手交"},
     "execution_idempotency_key": f"dc01-hand-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DELIVERED_BASIS",
+})
+# RW-1 M-03: completion facts are appended as separate events, not
+# declared on the execute request.
+s_ev01, ev01 = manager.call("POST", f"{h.G104}/deliveries/{deliv['id']}/events", {
+    "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
 })
+assert s_ev01 == 201, (s_ev01, ev01)
+deliv = ev01["delivery"]
 h.check("DC-01e HAND delivery with DELIVERED_BASIS executed",
         s == 201 and deliv["completed"] is True, f"{s} {deliv}")
 
@@ -467,7 +473,6 @@ s_deliv_old, b_deliv_old = manager.call("POST", f"{h.G104}/deliveries/execute", 
     "method": "HAND",
     "destination_snapshot": {"party_id": dc01_party},
     "execution_idempotency_key": f"dc07-old-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DELIVERED_BASIS",
 })
 h.check("DC-07 rev1 becomes CORRECTED and new formal delivery for rev1 is rejected",
         r1_after["status"] == "CORRECTED"

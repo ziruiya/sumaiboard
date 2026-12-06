@@ -196,9 +196,15 @@ s_hand_post, d_hand_post = manager.call("POST", f"{h.G104}/deliveries/execute", 
     "method": "HAND",
     "destination_snapshot": {"party_id": p1, "address": "手交"},
     "execution_idempotency_key": f"dc06-hand-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DELIVERED_BASIS",
-    "occurred_at": "2026-11-21T01:00:00Z",
 })
+# RW-1 M-03: append the completion event separately.
+if s_hand_post == 201:
+    _s_ev06, _ev06 = manager.call("POST", f"{h.G104}/deliveries/{d_hand_post['id']}/events", {
+        "event_type": "DELIVERED_BASIS",
+        "occurred_at": "2026-11-21T01:00:00Z",
+    })
+    assert _s_ev06 == 201, (_s_ev06, _ev06)
+    d_hand_post = _ev06["delivery"]
 h.check("DC-06b after withdraw EMAIL_SEND & MEDIA rejected (422), paper HAND succeeds",
         s_em_post == 422 and s_med_post == 422 and s_hand_post == 201 and d_hand_post["completed"] is True,
         f"em={s_em_post} med={s_med_post} hand={s_hand_post}")
@@ -454,10 +460,16 @@ s, d17 = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "method": "HAND",
     "destination_snapshot": {"party_id": p17, "address": "手交"},
     "execution_idempotency_key": f"s217-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DELIVERED_BASIS",
+})
+# RW-1 M-03: append the completion event separately.
+assert s == 201, (s, d17)
+s_ev17, ev17 = manager.call("POST", f"{h.G104}/deliveries/{d17['id']}/events", {
+    "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
 })
-assert s == 201 and d17["completed"] is True, (s, d17)
+assert s_ev17 == 201, (s_ev17, ev17)
+d17 = ev17["delivery"]
+assert d17["completed"] is True, d17
 basis_ev_id = d17["events"][0]["id"]
 
 # REPLACE must be rejected (422)

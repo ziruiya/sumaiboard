@@ -337,10 +337,14 @@ s_drep, d_rep = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "method": "HAND",
     "destination_snapshot": {"party_id": p_rep, "address": "手交"},
     "execution_idempotency_key": f"dc03-hand-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DELIVERED_BASIS",
-    "occurred_at": "2026-11-20T01:00:00Z",
 })
 assert s_drep == 201
+# RW-1 M-03: append the completion event separately.
+s_evrep, _evrep = manager.call("POST", f"{h.G104}/deliveries/{d_rep['id']}/events", {
+    "event_type": "DELIVERED_BASIS",
+    "occurred_at": "2026-11-20T01:00:00Z",
+})
+assert s_evrep == 201, (s_evrep, _evrep)
 
 _, rv_no_expl = manager.call("GET", f"{h.G104}/criteria/report-valid?instance_id={rep_ok['id']}")
 h.check("DC-32 report issued+delivered without explanation -> report-valid=false",
@@ -479,7 +483,10 @@ def _issue_deliver_explain_report(doc_type, v_id, cid, pid, ps, pe):
         "method": "HAND",
         "destination_snapshot": {"party_id": pid, "address": "手交"},
         "execution_idempotency_key": f"rep-{inst['id']}-{uuid.uuid4().hex[:8]}",
-        "initial_event": "DELIVERED_BASIS",
+    })
+    # RW-1 M-03: append the completion event separately.
+    manager.call("POST", f"{h.G104}/deliveries/{d['id']}/events", {
+        "event_type": "DELIVERED_BASIS",
         "occurred_at": "2026-11-20T01:00:00Z",
     })
     manager.call("POST", f"{h.G104}/explanations", {
@@ -570,7 +577,10 @@ _, d_chg = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "method": "HAND",
     "destination_snapshot": {"party_id": p_chg, "address": "手交"},
     "execution_idempotency_key": f"dc24-hand-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DELIVERED_BASIS",
+})
+# RW-1 M-03: append the completion event separately.
+manager.call("POST", f"{h.G104}/deliveries/{d_chg['id']}/events", {
+    "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-20T01:00:00Z",
 })
 manager.call("POST", f"{h.G104}/explanations", {
@@ -608,7 +618,11 @@ manager.call("POST", f"{h.G104}/deliveries/execute", {
     "method": "HAND",
     "destination_snapshot": {"party_id": p_chg, "address": "手交"},
     "execution_idempotency_key": f"dc25-hand-{uuid.uuid4().hex[:8]}",
-    "initial_event": "DELIVERED_BASIS",
+})
+# RW-1 M-03: append the completion event separately.
+_, _d25 = manager.call("GET", f"{h.G104}/instances/{inst_concl['id']}/delivery-status")
+manager.call("POST", f"{h.G104}/deliveries/{_d25['attempts'][-1]['id']}/events", {
+    "event_type": "DELIVERED_BASIS",
     "occurred_at": "2026-11-26T01:00:00Z",
 })
 _, duty_after = manager.call("GET", f"{h.G104}/criteria/conclusion-duty?conclusion_event_id={ce_chg['id']}")
