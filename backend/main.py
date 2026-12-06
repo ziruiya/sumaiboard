@@ -37,6 +37,7 @@ from backend.pdf_export import PDF_TEMPLATE_VERSION, build_pdf_isolated
 from backend import rental
 from backend import domain_g102
 from backend import domain_g103
+from backend import domain_g104
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +55,7 @@ DB_CONFIG = {
 REFERRAL_STORAGE_DIR = Path(os.getenv(
     "REFERRAL_STORAGE_DIR", "/app/private_storage/referral-documents"
 ))
-APP_VERSION = os.getenv("APP_VERSION", "3.3.0").strip() or "3.3.0"
+APP_VERSION = os.getenv("APP_VERSION", "3.4.0").strip() or "3.4.0"
 MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
@@ -402,6 +403,9 @@ CREATE TABLE IF NOT EXISTS company_settings (
   address VARCHAR(500) NULL, phone VARCHAR(40) NULL, fax VARCHAR(40) NULL,
   email VARCHAR(255) NULL, representative_name VARCHAR(120) NULL,
   registration_number VARCHAR(20) NULL,
+  management_license_authority VARCHAR(120) NULL,
+  management_license_number VARCHAR(32) NULL,
+  management_license_date DATE NULL,
   fiscal_year_start_month INT NULL, closing_day INT NULL, default_payout_day INT NULL,
   bank_name VARCHAR(120) NULL, bank_branch VARCHAR(120) NULL, account_type VARCHAR(40) NULL,
   account_number VARCHAR(7) NULL, account_holder VARCHAR(160) NULL,
@@ -8322,6 +8326,8 @@ domain_g103.register_g103_routes(app, connect, require_actor, audit,
                                  normalize_role=_normalized_role,
                                  step_up_check=_g103_step_up_check,
                                  verify_audit_chain=verify_audit_chain)
+domain_g104.register_g104_routes(app, connect, require_actor, audit,
+                                 normalize_role=_normalized_role)
 
 
 @app.get("/api/rental/g102/fund-accounts/{account_id}/reveal")

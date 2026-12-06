@@ -50,10 +50,10 @@ ADDED_COLUMNS = [
     ("bank_evidences", "summary"),
 ]
 # Startup side effects that legitimately add rows on the upgrade boot:
-# one audit event chain entry and the v6 through v13 migration records.
-# RW-13 fixture alignment: count the v13 migration record.
+# one audit event chain entry and the v6 through v14 migration records.
+# G1-04 alignment: count the v14 migration record too.
 ALLOWED_COUNT_DIFFS = {"audit_events": 1, "audit_logs": 1,
-                       "audit_outbox": 1, "rental_schema_migrations": 8}
+                       "audit_outbox": 1, "rental_schema_migrations": 9}
 
 
 def check(name, condition, detail=""):
@@ -126,13 +126,13 @@ table_count = int(sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE()"))
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S01 fresh install has 137 tables", table_count == 137,
+check("S01 fresh install has 163 tables", table_count == 163,
       str(table_count))
 versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
                "FROM rental_schema_migrations")
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S02 migrations are exactly {1..13}",
-      versions == "1,2,3,4,5,6,7,8,9,10,11,12,13", versions)
+check("S02 migrations are exactly {1..14}",
+      versions == "1,2,3,4,5,6,7,8,9,10,11,12,13,14", versions)
 for table in NEW_TABLES:
     exists = sql(f"""SELECT COUNT(*) FROM information_schema.TABLES
                      WHERE TABLE_SCHEMA=DATABASE()
@@ -210,9 +210,9 @@ after_versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
 after_facts = (sql("SELECT COUNT(*) FROM fund_ledger_entries"),
                sql("SELECT COUNT(*) FROM payments"))
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S08 rerun keeps 137 tables and migrations {1..13}",
-      after_tables == before_tables == "137"
-      and after_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13",
+check("S08 rerun keeps 163 tables and migrations {1..14}",
+      after_tables == before_tables == "163"
+      and after_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13,14",
       f"{after_tables} / {after_versions}")
 check("S09 rerun changes no ledger/payment rows",
       after_facts == before_facts, f"{before_facts} -> {after_facts}")
@@ -288,13 +288,13 @@ check("S18 RW-6 upgraded DB carries the M-34 FK set incl. composite",
       up_fk_ok and up_composite_cols == "3",
       f"{up_fk_ok}/{up_composite_cols}")
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S13 upgraded DB has 137 tables", up_tables == 137, str(up_tables))
+check("S13 upgraded DB has 163 tables", up_tables == 163, str(up_tables))
 up_versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
                   "FROM rental_schema_migrations", db="sb_g103up_b",
                   root=True)
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S14 upgraded migrations are {1..13}",
-      up_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13", up_versions)
+check("S14 upgraded migrations are {1..14}",
+      up_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13,14", up_versions)
 up_baseline = (sql("SELECT COUNT(*) FROM buildings", db="sb_g103up_b",
                    root=True),
                sql("SELECT COUNT(*) FROM units", db="sb_g103up_b",

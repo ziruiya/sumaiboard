@@ -164,7 +164,12 @@ TABLE_DEFINITIONS = {
         complaint_code VARCHAR(40) NOT NULL, building_id BIGINT NOT NULL, unit_id BIGINT, reporter_party_id BIGINT,
         received_at DATETIME(6) NOT NULL, category VARCHAR(32) NOT NULL, urgency VARCHAR(24) NOT NULL,
         description TEXT NOT NULL, assigned_user_id INT NOT NULL, resolved_at DATETIME(6),
-        resolution_summary TEXT, status VARCHAR(24) NOT NULL, UNIQUE (tenant_id, complaint_code)
+        resolution_summary TEXT, status VARCHAR(24) NOT NULL,
+        statutory_class VARCHAR(24) NOT NULL DEFAULT 'UNCLASSIFIED',
+        classification_note TEXT NULL, reporter_attribute VARCHAR(16) NULL,
+        management_contract_id BIGINT NULL, occurred_at DATETIME(6) NULL,
+        occurred_unknown TINYINT NOT NULL DEFAULT 0, classification_history JSON NULL,
+        UNIQUE (tenant_id, complaint_code)
     """,
     "work_orders": """
         work_order_code VARCHAR(40) NOT NULL, building_id BIGINT NOT NULL, unit_id BIGINT,
@@ -732,6 +737,227 @@ TABLE_DEFINITIONS = {
         status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
         consumed_instruction_id BIGINT NULL, consumed_leg VARCHAR(8) NULL,
         INDEX (tenant_id, status), INDEX (tenant_id, account_id)
+    """,
+    # ---- G1-04 statutory document/book/complaint tables (migration v14) ----
+    "doc_number_sequences": """
+        fiscal_year INT NOT NULL, last_seq INT NOT NULL,
+        UNIQUE (tenant_id, fiscal_year)
+    """,
+    "document_types": """
+        document_type VARCHAR(48) NOT NULL, legal_class VARCHAR(32) NOT NULL,
+        default_template_id BIGINT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        UNIQUE (tenant_id, document_type)
+    """,
+    "document_templates": """
+        document_type VARCHAR(48) NOT NULL, template_name VARCHAR(160) NOT NULL,
+        description TEXT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        default_version_id BIGINT NULL
+    """,
+    "document_template_versions": """
+        template_id BIGINT NOT NULL, version_no INT NOT NULL,
+        body_definition JSON NOT NULL, layout_file_id BIGINT NULL,
+        content_hash CHAR(64) NOT NULL, legal_source_refs JSON NOT NULL,
+        planned_from DATE NOT NULL, planned_to DATE NULL,
+        actual_from DATE NULL, actual_to DATE NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        approved_by INT NULL, approved_at DATETIME(6) NULL,
+        superseded_by_version_id BIGINT NULL, activated_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, template_id, version_no)
+    """,
+    "statutory_baselines": """
+        legal_class VARCHAR(32) NOT NULL, law_source_ref VARCHAR(32) NOT NULL,
+        items JSON NOT NULL, effective_from DATE NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        registered_by INT NOT NULL, confirmed_by INT NULL,
+        UNIQUE (tenant_id, legal_class, version)
+    """,
+    "applicability_determinations": """
+        contract_id BIGINT NOT NULL, duty_kind VARCHAR(24) NOT NULL,
+        conclusion VARCHAR(24) NOT NULL, basis TEXT NOT NULL,
+        determined_by INT NOT NULL, determined_at DATETIME(6) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'
+    """,
+    "legal_confirmation_records": """
+        lq_id VARCHAR(16) NOT NULL, status VARCHAR(16) NOT NULL,
+        owner VARCHAR(120) NOT NULL, basis_ref TEXT NOT NULL,
+        scope TEXT NOT NULL, decided_by INT NULL,
+        decided_at DATETIME(6) NULL, history JSON NULL,
+        UNIQUE (tenant_id, lq_id)
+    """,
+    "document_instances": """
+        doc_number VARCHAR(32) NULL, document_type VARCHAR(48) NOT NULL,
+        legal_class VARCHAR(32) NOT NULL, legal_applicability VARCHAR(24) NOT NULL,
+        applicability_mode VARCHAR(8) NULL,
+        intake_kind VARCHAR(24) NOT NULL DEFAULT 'NORMAL',
+        template_version_id BIGINT NOT NULL, management_contract_id BIGINT NOT NULL,
+        recipient_party_id BIGINT NOT NULL, subject_refs JSON NOT NULL,
+        business_root_key VARCHAR(191) NOT NULL, revision_no INT NOT NULL DEFAULT 1,
+        supersedes_instance_id BIGINT NULL, content_snapshot JSON NOT NULL,
+        content_hash CHAR(64) NOT NULL, approval_hash CHAR(64) NULL,
+        package_manifest JSON NULL, package_hash CHAR(64) NULL,
+        source_fact_type VARCHAR(16) NULL, source_event_id VARCHAR(120) NULL,
+        file_id BIGINT NULL, status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        issued_by INT NULL, issued_at DATETIME(6) NULL,
+        second_confirmer_id INT NULL, second_confirmed_at DATETIME(6) NULL,
+        void_reason TEXT NULL, voided_by INT NULL, voided_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, doc_number),
+        UNIQUE (tenant_id, business_root_key, revision_no)
+    """,
+    "document_deliveries": """
+        instance_id BIGINT NOT NULL, attempt_no INT NOT NULL,
+        method VARCHAR(24) NOT NULL, destination_snapshot JSON NOT NULL,
+        package_hash CHAR(64) NOT NULL, consent_id BIGINT NULL,
+        authorized_at DATETIME(6) NULL, method_type VARCHAR(24) NULL,
+        record_format VARCHAR(64) NULL, qualification_check VARCHAR(24) NULL,
+        initiated_by INT NOT NULL, initiated_at DATETIME(6) NOT NULL,
+        channel VARCHAR(24) NOT NULL, execution_idempotency_key VARCHAR(120) NOT NULL,
+        historical_copy_ref VARCHAR(120) NULL, legality_assessment VARCHAR(24) NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'INITIATED',
+        UNIQUE (tenant_id, execution_idempotency_key),
+        UNIQUE (tenant_id, instance_id, attempt_no)
+    """,
+    "delivery_events": """
+        delivery_id BIGINT NOT NULL, event_type VARCHAR(32) NOT NULL,
+        corrects_event_id BIGINT NULL, correction_effect VARCHAR(16) NULL,
+        occurred_at DATETIME(6) NOT NULL, recorded_by INT NOT NULL,
+        evidence_file_id BIGINT NULL, note TEXT NULL
+    """,
+    "electronic_consents": """
+        party_id BIGINT NOT NULL, scope_type VARCHAR(16) NOT NULL,
+        scope_types JSON NULL, method_types JSON NOT NULL,
+        record_format VARCHAR(64) NOT NULL, presentation_snapshot JSON NOT NULL,
+        acquisition_channel VARCHAR(16) NOT NULL, acquired_at DATETIME(6) NULL,
+        consent_obtained_at DATETIME(6) NULL, system_activated_at DATETIME(6) NULL,
+        acquired_by INT NOT NULL, confirmer_evidence TEXT NULL,
+        evidence_file_id BIGINT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING_EVIDENCE',
+        valid_from DATETIME(6) NULL, valid_to DATETIME(6) NULL,
+        withdrawn_at DATETIME(6) NULL, withdrawal_channel VARCHAR(24) NULL,
+        withdrawal_evidence_file_id BIGINT NULL
+    """,
+    "consent_grants": """
+        consent_id BIGINT NOT NULL, document_type VARCHAR(48) NOT NULL,
+        method_type VARCHAR(24) NOT NULL,
+        grant_status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        grant_valid_from DATETIME(6) NOT NULL, grant_valid_to DATETIME(6) NULL,
+        end_reason VARCHAR(24) NULL, superseded_by_grant_id BIGINT NULL
+    """,
+    "provision_blocks": """
+        party_id BIGINT NOT NULL, scope JSON NOT NULL,
+        received_at DATETIME(6) NOT NULL, recorded_at DATETIME(6) NOT NULL,
+        source_note TEXT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE_BLOCK',
+        recorded_by INT NOT NULL
+    """,
+    "portal_grants": """
+        instance_id BIGINT NOT NULL, party_id BIGINT NOT NULL,
+        granted_at DATETIME(6) NOT NULL, revoked_at DATETIME(6) NULL,
+        granted_by INT NOT NULL
+    """,
+    "explanation_records": """
+        instance_id BIGINT NOT NULL, delivery_id BIGINT NULL,
+        party_id BIGINT NOT NULL, explainer_user_id INT NOT NULL,
+        method VARCHAR(16) NOT NULL, method_conditions JSON NULL,
+        started_at DATETIME(6) NULL, ended_at DATETIME(6) NULL,
+        outcome VARCHAR(16) NOT NULL,
+        understanding_confirmed TINYINT NOT NULL DEFAULT 0,
+        incomplete_reason TEXT NULL, continuation_of BIGINT NULL,
+        recorded_by INT NOT NULL
+    """,
+    "explanation_exemptions": """
+        party_id BIGINT NOT NULL, legal_basis VARCHAR(64) NOT NULL,
+        qualification_evidence TEXT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'PENDING_CONFIRMATION',
+        end_kind VARCHAR(24) NULL, confirmed_by INT NULL,
+        confirmed_at DATETIME(6) NULL, valid_from DATETIME(6) NULL,
+        valid_to DATETIME(6) NULL, end_reason TEXT NULL,
+        registered_by INT NOT NULL
+    """,
+    "conclusion_events": """
+        contract_id BIGINT NOT NULL, event_kind VARCHAR(16) NOT NULL,
+        fact_at DATETIME(6) NOT NULL,
+        fact_precision VARCHAR(8) NOT NULL DEFAULT 'DATETIME',
+        terms_version_id BIGINT NULL, source VARCHAR(24) NOT NULL,
+        source_ref VARCHAR(120) NULL, equivalence_evidence TEXT NULL,
+        recorded_by INT NOT NULL,
+        UNIQUE (tenant_id, contract_id, event_kind, fact_at, terms_version_id)
+    """,
+    "fiscal_years": """
+        fiscal_year INT NOT NULL, start_date DATE NOT NULL,
+        end_date DATE NOT NULL,
+        UNIQUE (tenant_id, fiscal_year)
+    """,
+    "statutory_book_entries": """
+        recorded_branch_id BIGINT NOT NULL, recorded_fiscal_year INT NOT NULL,
+        origin_branch_id BIGINT NOT NULL, origin_fiscal_year INT NOT NULL,
+        entry_kind VARCHAR(16) NOT NULL, management_contract_id BIGINT NOT NULL,
+        owner_party_id BIGINT NOT NULL, statutory_items JSON NOT NULL,
+        source_event_ref VARCHAR(191) NOT NULL, terms_version_id BIGINT NULL,
+        corrects_entry_id BIGINT NULL, supplement_kind VARCHAR(16) NULL,
+        correction_reason TEXT NULL, correction_event_ref VARCHAR(191) NULL,
+        correction_seq INT NULL, original_fact_date DATE NULL,
+        recorded_by INT NOT NULL,
+        UNIQUE (tenant_id, source_event_ref, entry_kind),
+        UNIQUE (tenant_id, correction_event_ref),
+        UNIQUE (tenant_id, corrects_entry_id, correction_seq)
+    """,
+    "statutory_book_closures": """
+        branch_id BIGINT NOT NULL, fiscal_year INT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PREPARED',
+        prepared_by INT NOT NULL, prepared_at DATETIME(6) NOT NULL,
+        closed_by INT NULL, closed_at DATETIME(6) NULL,
+        closure_base_date DATE NOT NULL, original_set_hash CHAR(64) NULL,
+        export_file_id BIGINT NULL, export_hash CHAR(64) NULL,
+        entry_count INT NOT NULL DEFAULT 0, retention_until DATE NULL,
+        UNIQUE (tenant_id, branch_id, fiscal_year)
+    """,
+    "closure_gap_dispositions": """
+        closure_id BIGINT NULL, branch_id BIGINT NOT NULL,
+        fiscal_year INT NOT NULL, fact_ref VARCHAR(191) NOT NULL,
+        gap_reason TEXT NOT NULL, supplement_plan TEXT NULL,
+        disposition_status VARCHAR(24) NOT NULL DEFAULT 'PENDING_SUPPLEMENT',
+        supplement_entry_id BIGINT NULL, final_disposition_basis TEXT NULL,
+        disposed_by INT NOT NULL
+    """,
+    "report_exemption_determinations": """
+        contract_id BIGINT NOT NULL, determination VARCHAR(16) NOT NULL,
+        basis_evidence TEXT NOT NULL, determined_by INT NOT NULL,
+        determined_at DATETIME(6) NOT NULL, applicable_period VARCHAR(64) NULL,
+        invalidated_at DATETIME(6) NULL, invalidation_reason TEXT NULL
+    """,
+    "complaint_actions": """
+        complaint_id BIGINT NOT NULL, action_type VARCHAR(24) NOT NULL,
+        occurred_at DATETIME(6) NULL,
+        occurred_unknown TINYINT NOT NULL DEFAULT 0,
+        actor INT NULL, summary TEXT NOT NULL,
+        evidence_ref VARCHAR(191) NULL, corrects_action_id BIGINT NULL
+    """,
+    "complaint_attribution_history": """
+        complaint_id BIGINT NOT NULL, from_contract_id BIGINT NULL,
+        to_contract_id BIGINT NULL, effective_at DATETIME(6) NOT NULL,
+        reason TEXT NOT NULL, changed_by INT NOT NULL
+    """,
+    "complaint_case_links": """
+        case_id VARCHAR(64) NOT NULL, complaint_id BIGINT NOT NULL,
+        management_contract_id BIGINT NOT NULL,
+        UNIQUE (tenant_id, complaint_id, management_contract_id)
+    """,
+    "external_document_receipts": """
+        subject_type VARCHAR(24) NOT NULL, subject_id BIGINT NOT NULL,
+        instance_id BIGINT NULL, file_id BIGINT NOT NULL,
+        returned_file_hash CHAR(64) NOT NULL,
+        source_document_hash CHAR(64) NULL,
+        service_name VARCHAR(120) NOT NULL,
+        external_namespace VARCHAR(120) NOT NULL,
+        external_reference VARCHAR(191) NOT NULL,
+        verification_level VARCHAR(24) NOT NULL DEFAULT 'REGISTERED_ONLY',
+        executive_confirmed_by INT NULL,
+        executive_confirmed_at DATETIME(6) NULL,
+        signed_at_external DATETIME(6) NULL, obtained_at DATETIME(6) NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        void_reason TEXT NULL, superseded_by_receipt_id BIGINT NULL,
+        registered_by INT NOT NULL,
+        UNIQUE (tenant_id, external_namespace, external_reference, returned_file_hash)
     """,
 }
 
@@ -2478,6 +2704,205 @@ def verify_g103_schema(db):
     return True
 
 
+_G104_BASE_COLUMNS = (
+    "id", "tenant_id", "created_at", "updated_at",
+    "created_by", "updated_by", "version",
+)
+
+G104_TABLE_COLUMNS = {
+    "doc_number_sequences": _G104_BASE_COLUMNS + (
+        "fiscal_year", "last_seq",
+    ),
+    "document_types": _G104_BASE_COLUMNS + (
+        "document_type", "legal_class", "default_template_id", "status",
+    ),
+    "document_templates": _G104_BASE_COLUMNS + (
+        "document_type", "template_name", "description",
+        "status", "default_version_id",
+    ),
+    "document_template_versions": _G104_BASE_COLUMNS + (
+        "template_id", "version_no", "body_definition", "layout_file_id",
+        "content_hash", "legal_source_refs", "planned_from", "planned_to",
+        "actual_from", "actual_to", "status", "approved_by", "approved_at",
+        "superseded_by_version_id", "activated_at",
+    ),
+    "statutory_baselines": _G104_BASE_COLUMNS + (
+        "legal_class", "law_source_ref", "items", "effective_from",
+        "status", "registered_by", "confirmed_by",
+    ),
+    "applicability_determinations": _G104_BASE_COLUMNS + (
+        "contract_id", "duty_kind", "conclusion", "basis",
+        "determined_by", "determined_at", "status",
+    ),
+    "legal_confirmation_records": _G104_BASE_COLUMNS + (
+        "lq_id", "status", "owner", "basis_ref", "scope",
+        "decided_by", "decided_at", "history",
+    ),
+    "document_instances": _G104_BASE_COLUMNS + (
+        "doc_number", "document_type", "legal_class", "legal_applicability",
+        "applicability_mode", "intake_kind", "template_version_id",
+        "management_contract_id", "recipient_party_id", "subject_refs",
+        "business_root_key", "revision_no", "supersedes_instance_id",
+        "content_snapshot", "content_hash", "approval_hash",
+        "package_manifest", "package_hash", "source_fact_type",
+        "source_event_id", "file_id", "status", "issued_by", "issued_at",
+        "second_confirmer_id", "second_confirmed_at",
+        "void_reason", "voided_by", "voided_at",
+    ),
+    "document_deliveries": _G104_BASE_COLUMNS + (
+        "instance_id", "attempt_no", "method", "destination_snapshot",
+        "package_hash", "consent_id", "authorized_at", "method_type",
+        "record_format", "qualification_check", "initiated_by",
+        "initiated_at", "channel", "execution_idempotency_key",
+        "historical_copy_ref", "legality_assessment", "status",
+    ),
+    "delivery_events": _G104_BASE_COLUMNS + (
+        "delivery_id", "event_type", "corrects_event_id",
+        "correction_effect", "occurred_at", "recorded_by",
+        "evidence_file_id", "note",
+    ),
+    "electronic_consents": _G104_BASE_COLUMNS + (
+        "party_id", "scope_type", "scope_types", "method_types",
+        "record_format", "presentation_snapshot", "acquisition_channel",
+        "acquired_at", "consent_obtained_at", "system_activated_at",
+        "acquired_by", "confirmer_evidence", "evidence_file_id", "status",
+        "valid_from", "valid_to", "withdrawn_at", "withdrawal_channel",
+        "withdrawal_evidence_file_id",
+    ),
+    "consent_grants": _G104_BASE_COLUMNS + (
+        "consent_id", "document_type", "method_type", "grant_status",
+        "grant_valid_from", "grant_valid_to", "end_reason",
+        "superseded_by_grant_id",
+    ),
+    "provision_blocks": _G104_BASE_COLUMNS + (
+        "party_id", "scope", "received_at", "recorded_at",
+        "source_note", "status", "recorded_by",
+    ),
+    "portal_grants": _G104_BASE_COLUMNS + (
+        "instance_id", "party_id", "granted_at", "revoked_at", "granted_by",
+    ),
+    "explanation_records": _G104_BASE_COLUMNS + (
+        "instance_id", "delivery_id", "party_id", "explainer_user_id",
+        "method", "method_conditions", "started_at", "ended_at", "outcome",
+        "understanding_confirmed", "incomplete_reason", "continuation_of",
+        "recorded_by",
+    ),
+    "explanation_exemptions": _G104_BASE_COLUMNS + (
+        "party_id", "legal_basis", "qualification_evidence", "status",
+        "end_kind", "confirmed_by", "confirmed_at", "valid_from", "valid_to",
+        "end_reason", "registered_by",
+    ),
+    "conclusion_events": _G104_BASE_COLUMNS + (
+        "contract_id", "event_kind", "fact_at", "fact_precision",
+        "terms_version_id", "source", "source_ref",
+        "equivalence_evidence", "recorded_by",
+    ),
+    "fiscal_years": _G104_BASE_COLUMNS + (
+        "fiscal_year", "start_date", "end_date",
+    ),
+    "statutory_book_entries": _G104_BASE_COLUMNS + (
+        "recorded_branch_id", "recorded_fiscal_year",
+        "origin_branch_id", "origin_fiscal_year", "entry_kind",
+        "management_contract_id", "owner_party_id", "statutory_items",
+        "source_event_ref", "terms_version_id", "corrects_entry_id",
+        "supplement_kind", "correction_reason", "correction_event_ref",
+        "correction_seq", "original_fact_date", "recorded_by",
+    ),
+    "statutory_book_closures": _G104_BASE_COLUMNS + (
+        "branch_id", "fiscal_year", "status", "prepared_by", "prepared_at",
+        "closed_by", "closed_at", "closure_base_date", "original_set_hash",
+        "export_file_id", "export_hash", "entry_count", "retention_until",
+    ),
+    "closure_gap_dispositions": _G104_BASE_COLUMNS + (
+        "closure_id", "branch_id", "fiscal_year", "fact_ref", "gap_reason",
+        "supplement_plan", "disposition_status", "supplement_entry_id",
+        "final_disposition_basis", "disposed_by",
+    ),
+    "report_exemption_determinations": _G104_BASE_COLUMNS + (
+        "contract_id", "determination", "basis_evidence", "determined_by",
+        "determined_at", "applicable_period", "invalidated_at",
+        "invalidation_reason",
+    ),
+    "complaint_actions": _G104_BASE_COLUMNS + (
+        "complaint_id", "action_type", "occurred_at", "occurred_unknown",
+        "actor", "summary", "evidence_ref", "corrects_action_id",
+    ),
+    "complaint_attribution_history": _G104_BASE_COLUMNS + (
+        "complaint_id", "from_contract_id", "to_contract_id",
+        "effective_at", "reason", "changed_by",
+    ),
+    "complaint_case_links": _G104_BASE_COLUMNS + (
+        "case_id", "complaint_id", "management_contract_id",
+    ),
+    "external_document_receipts": _G104_BASE_COLUMNS + (
+        "subject_type", "subject_id", "instance_id", "file_id",
+        "returned_file_hash", "source_document_hash", "service_name",
+        "external_namespace", "external_reference", "verification_level",
+        "executive_confirmed_by", "executive_confirmed_at",
+        "signed_at_external", "obtained_at", "status", "void_reason",
+        "superseded_by_receipt_id", "registered_by",
+    ),
+}
+
+G104_NEW_TABLES = tuple(G104_TABLE_COLUMNS)
+
+G104_ADDED_COLUMNS = (
+    ("company_settings", "management_license_authority",
+     "management_license_authority VARCHAR(120) NULL"),
+    ("company_settings", "management_license_number",
+     "management_license_number VARCHAR(32) NULL"),
+    ("company_settings", "management_license_date",
+     "management_license_date DATE NULL"),
+    ("complaints", "statutory_class",
+     "statutory_class VARCHAR(24) NOT NULL DEFAULT 'UNCLASSIFIED'"),
+    ("complaints", "classification_note",
+     "classification_note TEXT NULL"),
+    ("complaints", "reporter_attribute",
+     "reporter_attribute VARCHAR(16) NULL"),
+    ("complaints", "management_contract_id",
+     "management_contract_id BIGINT NULL"),
+    ("complaints", "occurred_at",
+     "occurred_at DATETIME(6) NULL"),
+    ("complaints", "occurred_unknown",
+     "occurred_unknown TINYINT NOT NULL DEFAULT 0"),
+    ("complaints", "classification_history",
+     "classification_history JSON NULL"),
+)
+
+
+def add_g104_schema(db):
+    """G1-04 migration v14: statutory document, statutory book, complaint
+    extension tables, and additive columns on company_settings/complaints."""
+    for table in G104_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    for table, column, definition in G104_ADDED_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+def verify_g104_schema(db):
+    """Startup gate for the G1-04 v14 objects (same discipline as v6-v13)."""
+    missing = []
+    for table in G104_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    for table, column, _definition in G104_ADDED_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-04 migration v14 blocked: missing schema objects: "
+            + ", ".join(missing))
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -2496,7 +2921,8 @@ def ensure_rental_schema(db):
                              (10, add_g103_rw4_schema),
                              (11, add_g103_rw5_schema),
                              (12, add_g103_rw6_schema),
-                             (13, add_g103_rw13_schema)):
+                             (13, add_g103_rw13_schema),
+                             (14, add_g104_schema)):
         if version in applied:
             continue
         if migrate:
@@ -2520,6 +2946,7 @@ def ensure_rental_schema(db):
     verify_g103_rw5_schema(db)
     verify_g103_rw6_schema(db)
     verify_g103_rw13_schema(db)
+    verify_g104_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):

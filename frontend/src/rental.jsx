@@ -2,6 +2,7 @@ import React from "react";
 import { useEffect, useState } from "react";
 import { apiFetch } from "./api.js";
 import { todayJst } from "./jst-date.js";
+import G104Admin from "./g104.jsx";
 
 export const rentalPages = [
   ["dashboard", "ダッシュボード"],
@@ -13,6 +14,7 @@ export const rentalPages = [
   ["funds", "分別管理"],
   ["g102", "基盤管理"],
   ["g103", "資金実務"],
+  ["g104", "文書・法令"],
   ["owner-portal", "オーナーマイページ"],
 ];
 
@@ -112,6 +114,7 @@ export default function RentalPage({ page, apiBase, accountRole, userId, view, o
               : page === "funds" ? <RentalFunds apiBase={apiBase}/>
               : page === "g102" ? <G102Admin apiBase={apiBase} accountRole={accountRole}/>
               : page === "g103" ? <G103Admin apiBase={apiBase} accountRole={accountRole}/>
+              : page === "g104" ? <G104Admin apiBase={apiBase} accountRole={accountRole}/>
               : accountRole === "owner" ? <OwnerPortal apiBase={apiBase}/> : null}
   </section>;
 }
