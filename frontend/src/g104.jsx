@@ -581,9 +581,10 @@ function InstancesView({ call, runAction }) {
                 />
               </label>
               <p className="hint">
-                交付実行は試行の開始のみを行います。完了イベントは実行結果の証憑
-                （evidence_file_id）とともに下の「イベント追加」から記録してください
-                （RW2-M02/M06）。
+                現在のバージョンではシステム実行（SYSTEM_EXECUTED）は利用できません：
+                登録済みの実行器が存在しないため、実行リクエストはサーバ側で
+                拒否されます。交付は下の「人工交付登記（MANUAL_REGISTERED）」から
+                登記してください（RW3-M02）。
               </p>
             </div>
             <label>
@@ -598,6 +599,8 @@ function InstancesView({ call, runAction }) {
               <button
                 type="button"
                 className="primary-btn"
+                disabled
+                title="現在のバージョンではシステム実行は利用できません（人工交付登記のみ）"
                 onClick={() =>
                   runAction(
                     () =>
