@@ -86,9 +86,20 @@ def app_running():
     return out.stdout.strip() == "true"
 
 
-def app_logs(tail=60):
-    return run(f"docker logs {APP} --tail {tail}").stdout + \
-        run(f"docker logs {APP} --tail {tail}").stderr
+def wait_rejection(phase, expected_reason, seconds=120):
+    deadline = time.monotonic() + seconds
+    while True:
+        out = run(f"docker logs {APP} --tail 120", timeout=10)
+        logs = out.stdout + out.stderr
+        reason = next((line for line in logs.splitlines()
+                       if line.startswith("RuntimeError: ")
+                       and expected_reason in line), None)
+        if reason:
+            print(f"{phase} captured rejection: {reason}")
+            return True, logs
+        if time.monotonic() >= deadline:
+            return False, logs
+        time.sleep(2)
 
 
 CORE_TABLES = ["parties", "units", "leases", "management_contracts",
@@ -175,12 +186,12 @@ sql("""INSERT INTO owner_settlements (tenant_id, settlement_code,
               (1, 'UP-DUP-2', 2, '2026-05-01', '2026-05-31', 0, 0, 0, 0, 0,
                0, 0, 0, '{}', 'FINALIZED', 4, 4)""")
 compose(CAND_YML, "up", "-d", "--build")
-time.sleep(20)
+rejected, logs = wait_rejection(
+    "P2", "duplicate effective periodic settlements")
 check("P2 candidate refuses duplicate effective settlements",
       wait_health(30, want_ok=False))
-logs = app_logs()
 check("P2 refusal message names the duplicate settlements",
-      "duplicate effective" in logs, logs[-400:])
+      rejected, logs[-400:])
 compose(CAND_YML, "stop", "app")
 sql("DELETE FROM owner_settlements WHERE settlement_code='UP-DUP-2'")
 
@@ -232,10 +243,10 @@ check("P4 lease_parties backfill valid_from = lease start_date", lp == "0", lp)
 sql("DELETE FROM rental_schema_migrations WHERE version=5")
 sql("ALTER TABLE fund_accounts MODIFY bank_account_holder VARCHAR(100)")
 compose(CAND_YML, "up", "-d", "--force-recreate", "app")
-time.sleep(15)
-logs = app_logs()
+rejected, logs = wait_rejection(
+    "P3", "fund_accounts.bank_account_holder type is")
 check("P3 v5 re-run refuses wrong-type residual column",
-      wait_health(30, want_ok=False) and "bank_account_holder" in logs, logs[-300:])
+      wait_health(30, want_ok=False) and rejected, logs[-300:])
 compose(CAND_YML, "stop", "app")
 sql("ALTER TABLE fund_accounts MODIFY bank_account_holder VARCHAR(200)")
 compose(CAND_YML, "up", "-d", "--force-recreate", "app")
@@ -272,10 +283,10 @@ check("P6 candidate healthy before SELF-COMPANY corruption", wait_health())
 sql("DELETE FROM rental_schema_migrations WHERE version IN (4, 5)")
 sql("UPDATE parties SET party_type='individual' WHERE party_code='SELF-COMPANY'")
 compose(CAND_YML, "up", "-d", "--force-recreate", "app")
-time.sleep(15)
-logs = app_logs()
+rejected, logs = wait_rejection(
+    "P6", "existing SELF-COMPANY party fails identity verification")
 check("P6 v4 re-run refuses wrong-subject SELF-COMPANY party (M-21)",
-      wait_health(30, want_ok=False) and "SELF-COMPANY" in logs, logs[-300:])
+      wait_health(30, want_ok=False) and rejected, logs[-300:])
 compose(CAND_YML, "stop", "app")
 sql("UPDATE parties SET party_type='company' WHERE party_code='SELF-COMPANY'")
 compose(CAND_YML, "up", "-d", "--force-recreate", "app")

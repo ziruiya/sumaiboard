@@ -44,7 +44,7 @@ services:
       BACKUP_DIR: /app/backups
       OPS_STATUS_TOKEN: ${OPS_STATUS_TOKEN:-}
       BUILD_REVISION: ${BUILD_REVISION:-}
-      APP_VERSION: ${APP_VERSION:-3.2.0}
+      APP_VERSION: ${APP_VERSION:-3.3.0}
       MAINTENANCE_FLAG_FILE: /app/run/maintenance.flag
       # Token for the controlled internal acceptance entry (deploy smoke
       # while the maintenance flag is up). Deployment-local secret from

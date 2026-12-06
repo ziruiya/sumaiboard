@@ -36,6 +36,7 @@ from backend.deployment_context import (
 from backend.pdf_export import PDF_TEMPLATE_VERSION, build_pdf_isolated
 from backend import rental
 from backend import domain_g102
+from backend import domain_g103
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,7 +54,7 @@ DB_CONFIG = {
 REFERRAL_STORAGE_DIR = Path(os.getenv(
     "REFERRAL_STORAGE_DIR", "/app/private_storage/referral-documents"
 ))
-APP_VERSION = os.getenv("APP_VERSION", "3.2.0").strip() or "3.2.0"
+APP_VERSION = os.getenv("APP_VERSION", "3.3.0").strip() or "3.3.0"
 MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
@@ -705,8 +706,12 @@ _SAMPLE_EXACT = {
     },
     "PUT": {"/api/preferences"},
 }
+_AUDIT_EVENT_PATH = re.compile(r"/api/audit-events/[^/]+")
 _SAMPLE_PARAMETERIZED = {
-    "GET": re.compile(r"/api/audit-events/[^/]+"),
+    "GET": _AUDIT_EVENT_PATH,
+    # These routes only return the audit journal's immutable-record error.
+    "PATCH": _AUDIT_EVENT_PATH,
+    "DELETE": _AUDIT_EVENT_PATH,
     "PUT": re.compile(r"/api/(?:notifications/[^/]+/(?:read|archive)|calendar/[^/]+)"),
 }
 _SAMPLE_WRITES = {"POST", "PUT", "PATCH", "DELETE"}
@@ -1383,6 +1388,13 @@ def audit_event_detail(event_id: int, actor: CurrentActor = Depends(require_acto
         if not row:
             raise HTTPException(404, "監査イベントが見つかりません")
     return dict(row)
+
+
+@app.api_route("/api/audit-events/{event_id}", methods=["PATCH", "DELETE"],
+               dependencies=[Depends(require_actor)])
+def reject_audit_event_mutation(event_id: int):
+    raise HTTPException(405, "監査イベントは変更・削除できません",
+                        headers={"Allow": "GET"})
 
 
 def create_notification(db, user_id, notification_type, title, message, related_type=None,
@@ -2875,9 +2887,18 @@ def sync_sla_settings(db):
         )
 
 
-def verify_audit_chain(db):
+def verify_audit_chain(db, *, action=None):
+    # Read the records and head in the same snapshot under READ COMMITTED.
     previous_hash = "0" * 64
-    for row in db.execute("SELECT * FROM audit_events ORDER BY id"):
+    head = None
+    matching_events = []
+    for row in db.execute(
+            """SELECT events.*, chain.last_hash AS chain_head
+               FROM audit_chain chain LEFT JOIN audit_events events ON 1=1
+               WHERE chain.id=1 ORDER BY events.id"""):
+        head = row["chain_head"]
+        if row["id"] is None:
+            continue
         event_at = row["event_at"]
         if isinstance(event_at, datetime):
             event_at = event_at.isoformat(timespec="seconds")
@@ -2899,9 +2920,11 @@ def verify_audit_chain(db):
         if row["previous_hash"] != previous_hash or row["event_hash"] != expected_hash:
             raise RuntimeError(f"Audit event chain verification failed at event {row['id']}")
         previous_hash = expected_hash
-    head = db.execute("SELECT last_hash FROM audit_chain WHERE id=1").fetchone()
-    if not head or head["last_hash"] != previous_hash:
+        if action is not None and row["action"] == action:
+            matching_events.append(row)
+    if head != previous_hash:
         raise RuntimeError("Audit event chain head does not match the recorded events")
+    return matching_events
 
 
 def ensure_schema(db):
@@ -8279,6 +8302,26 @@ def ops_status_detail(request: Request):
 
 rental.register_rental_routes(app, connect, require_actor, audit)
 domain_g102.register_g102_routes(app, connect, require_actor, audit, normalize_role=_normalized_role)
+
+
+def _g103_step_up_check(request: Request) -> bool:
+    """G1-03 section 2.1 reveal: the step-up is valid for THIS request
+    only -- a successful check consumes it (clears step_up_at), so the
+    next reveal needs a fresh step-up authentication."""
+    with connect() as db:
+        session = _session_row(db, request)
+        if not _step_up_valid(session):
+            return False
+        db.execute("UPDATE auth_sessions SET step_up_at=NULL WHERE id=?",
+                   (session["session_id"],))
+        db.commit()
+        return True
+
+
+domain_g103.register_g103_routes(app, connect, require_actor, audit,
+                                 normalize_role=_normalized_role,
+                                 step_up_check=_g103_step_up_check,
+                                 verify_audit_chain=verify_audit_chain)
 
 
 @app.get("/api/rental/g102/fund-accounts/{account_id}/reveal")

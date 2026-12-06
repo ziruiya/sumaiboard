@@ -259,6 +259,23 @@ sql(f"""INSERT INTO management_fee_accruals (tenant_id, management_contract_id,
               'r5-m14-rev', 4, 4
        FROM management_fee_accruals WHERE id={root14}""")
 rev14 = int(sql("SELECT id FROM management_fee_accruals WHERE idempotency_key='r5-m14-rev'"))
+# M-17 (RW-3): each correction claims its OWN domain reversal fact --
+# a second correction reusing the same fact is a duplicate claim.
+sql(f"""INSERT INTO management_fee_accruals (tenant_id, management_contract_id,
+       fee_plan_id, fee_plan_version, contract_terms_version, accrual_kind,
+       original_accrual_id, period_month, posted_month, basis_type,
+       basis_amount, basis_detail, rate_snapshot, tax_rate_snapshot,
+       tax_inclusive_snapshot, minimum_fee_snapshot, rounding_snapshot,
+       included_charge_types_snapshot, accrued_amount, tax_amount,
+       idempotency_key, created_by, updated_by)
+       SELECT 1, 2, fee_plan_id, fee_plan_version, contract_terms_version,
+              'REVERSAL', {root14}, '2028-01-01', '2028-01-01', basis_type,
+              basis_amount, basis_detail, rate_snapshot, tax_rate_snapshot,
+              tax_inclusive_snapshot, minimum_fee_snapshot, rounding_snapshot,
+              included_charge_types_snapshot, -400, tax_amount,
+              'r5-m14-rev2', 4, 4
+       FROM management_fee_accruals WHERE id={root14}""")
+rev14b = int(sql("SELECT id FROM management_fee_accruals WHERE idempotency_key='r5-m14-rev2'"))
 status, rbatch = finance.call("POST", "/api/rental/g102/migration-batches", {
     "batch_code": "MB-R5-ROOT", "migration_kind": "INITIAL_ONBOARDING",
     "source_description": "r5 root", "cutoff_date": "2026-11-30",
@@ -283,13 +300,13 @@ status, cbatch = finance.call("POST", "/api/rental/g102/migration-batches", {
     "first_open_month": "2026-12-01", "control_totals": {}})
 cbatch_id = cbatch["id"] if status == 201 else 0
 corr_ids = []
-for seq in (1, 2):
+for seq, rev_id in ((1, rev14), (2, rev14b)):
     status, cit = finance.call(
         "POST", f"/api/rental/g102/migration-batches/{cbatch_id}/items", {
             "source_system": "LEGACY", "source_namespace": "accruals",
             "source_record_key": "A-R5-001", "object_category": "ACCRUAL",
             "source_amount": -400, "target_entity_type": "ACCRUAL",
-            "target_entity_id": rev14, "item_role": "CORRECTION",
+            "target_entity_id": rev_id, "item_role": "CORRECTION",
             "root_item_id": root_item, "correction_seq": seq})
     if status == 201:
         corr_ids.append(cit["id"])
@@ -299,16 +316,16 @@ manager.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition
              {"action": "validate"})
 status, body = exec1.call("POST", f"/api/rental/g102/migration-batches/{cbatch_id}/transition",
                           {"action": "post"})
-check("R5-14c posting a batch containing CORRECTION items is refused at the entry (422, G1-03 deferral)",
-      status == 422 and "CORRECTION" in detail(body) and "G1-03" in detail(body),
+check("R5-14c CORRECTION items post for real against their domain reversal facts (M-17)",
+      status == 200 and body.get("status") == "POSTED",
       f"{status} {body}")
 states = sql(f"""SELECT GROUP_CONCAT(CONCAT(id, '=', result) ORDER BY id)
                  FROM migration_batch_items WHERE batch_id={cbatch_id}""")
-check("R5-14d both correction items stay PENDING (no partial write)",
-      states == f"{corr_ids[0]}=PENDING,{corr_ids[1]}=PENDING", states)
+check("R5-14d both correction items are POSTED (cumulative 800 within root 1000)",
+      states == f"{corr_ids[0]}=POSTED,{corr_ids[1]}=POSTED", states)
 bstate = sql(f"SELECT status FROM migration_batches WHERE id={cbatch_id}")
-check("R5-14e correction batch itself stays VALIDATED",
-      bstate == "VALIDATED", bstate)
+check("R5-14e correction batch itself is POSTED",
+      bstate == "POSTED", bstate)
 rstate = sql(f"SELECT result FROM migration_batch_items WHERE id={root_item}")
 check("R5-14f the POSTED root is untouched", rstate == "POSTED", rstate)
 
