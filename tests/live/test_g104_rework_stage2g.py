@@ -65,11 +65,11 @@ def make_delivery(tag, n_events=1):
     return inst, d, d["events"], evf
 
 
-def verify(delivery_id, event_id, evf, result="PASSED"):
+def verify(delivery_id, event_id, evf, result="PASSED", *, client=None):
     return post(f"/deliveries/{delivery_id}/verifications", {
         "event_id": event_id, "evidence_file_id": evf,
         "verification_result": result,
-    })
+    }, client=client)
 
 
 def attempt_of(inst, delivery_id):
@@ -186,13 +186,22 @@ h.check("M13-02 historical PASSED and FAILED rows are both preserved",
 # ---------------------------------------------------------------------------
 # M13-03: INVALIDATE of one PASSED leaves completion intact when another
 # independent valid PASSED exists for the same event.
+# R4-02 DISCLOSURE (R3 ruling R3-M13-01): as originally written, both
+# PASSED records were created by the SAME verifier over the SAME event
+# and SAME evidence file -- under the R3 ruling that is one common-
+# evidence class, not two independent verifications, and INVALIDATE of
+# one now correctly collapses both (see stage2m R4-02-01). The second
+# verification below is therefore recorded by a DIFFERENT verifier
+# (executive), which is what makes it genuinely independent; the
+# assertions themselves are unchanged in strength.
 # ---------------------------------------------------------------------------
 inst3, d3, evs3, evf3 = make_delivery("M13-03")
 ev3 = evs3[0]
 s, v3a = verify(d3["id"], ev3["id"], evf3, "PASSED")
-s2, v3b = verify(d3["id"], ev3["id"], evf3, "PASSED")
+s2, v3b = verify(d3["id"], ev3["id"], evf3, "PASSED", client=executive)
 h.check("M13-03 setup two independent PASSED verifications",
-        s == 201 and s2 == 201 and v3a["id"] != v3b["id"],
+        s == 201 and s2 == 201 and v3a["id"] != v3b["id"]
+        and int(v3a["verified_by"]) != int(v3b["verified_by"]),
         repr(((s, v3a), (s2, v3b))))
 s, _c = correct(d3["id"], v3a["id"])
 h.check("M13-03 INVALIDATE of first PASSED succeeds", s == 201, repr((s, _c)))

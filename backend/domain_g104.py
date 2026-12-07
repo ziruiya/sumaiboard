@@ -685,6 +685,26 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         os.makedirs(path, exist_ok=True)
         return path
 
+    def _require_physical_evidence(sf):
+        # R4-02 (R3-M13-01, second half): a registered hash in
+        # stored_files is NOT physical verification. Correction
+        # evidence must be an ACTIVE stored file whose physical bytes
+        # hash to the registered sha256 -- the same standard the
+        # R2-03 registration path applies to generated files.
+        if sf["status"] != "ACTIVE":
+            invalid("証憑ファイルが有効な状態ではありません"
+                    "（更正証憑には ACTIVE なファイルが必要です）")
+        physical_path = os.path.join(_storage_dir(), sf["storage_key"])
+        if not os.path.isfile(physical_path):
+            invalid("証憑ファイルの実物が見つかりません")
+        if _g104_file_sha256(physical_path) != sf["sha256"]:
+            invalid("証憑ファイル実物のハッシュが登記ハッシュと一致しません")
+        return sf
+
+    def _physically_verified_evidence_file(db, evidence_file_id):
+        return _require_physical_evidence(
+            get(db, "stored_files", evidence_file_id))
+
     def _store_instance_pdf(db, actor, inst, doc_number, publish):
         pdf, digest = _build_instance_pdf_bytes(inst, doc_number)
         stamp = _now_utc().strftime("%Y%m%d%H%M%S%f")
@@ -982,7 +1002,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("affected_to は affected_from より後である必要があります")
 
         def operation(db):
-            evidence = lq_evidence_file(db, values["evidence_file_id"])
+            evidence = _require_physical_evidence(
+                lq_evidence_file(db, values["evidence_file_id"]))
             correction_id = insert(db, actor, "legal_confirmation_corrections", dict(
                 lq_id=lq_id,
                 correction_kind=values["correction_kind"],
@@ -3375,13 +3396,35 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             and e["correction_effect"] == "INVALIDATE"
             and e["corrects_event_id"] is not None
         }
+        correction_rows = db.execute(
+            """SELECT c.original_verification_id AS orig_id,
+                      v.event_id AS ev_id, v.evidence_file_id AS ef_id,
+                      v.evidence_sha256 AS e_sha, v.verified_by AS v_by
+               FROM manual_verification_corrections c
+               JOIN manual_delivery_verifications v
+                 ON v.tenant_id=c.tenant_id
+                AND v.id=c.original_verification_id
+               WHERE c.tenant_id=? AND c.delivery_id=?
+                 AND c.correction_effect='INVALIDATE'""",
+            (TENANT_ID, delivery["id"]),
+        ).fetchall()
         invalidated_verification_ids = {
-            int(row["original_verification_id"])
-            for row in db.execute(
-                """SELECT original_verification_id FROM manual_verification_corrections
-                   WHERE tenant_id=? AND delivery_id=? AND correction_effect='INVALIDATE'""",
-                (TENANT_ID, delivery["id"]),
-            ).fetchall()
+            int(row["orig_id"]) for row in correction_rows
+        }
+        # R4-02 (R3-M13-01): common-evidence classes. An INVALIDATE
+        # whose ground is that the EVIDENCE itself is discredited
+        # taints the whole equivalence class of PASSED records that
+        # share (event, evidence file, evidence hash, verifier) with
+        # the invalidated record: duplicate records over one piece of
+        # evidence are not independent verifications and cannot keep
+        # or restore credibility. Records outside the class (another
+        # event, another evidence file, or another verifier) are
+        # genuinely independent and keep their effect. This is NOT a
+        # "latest FAILED overturns PASSED" rule: FAILED records never
+        # taint anything; only a formal INVALIDATE correction does.
+        tainted_evidence_keys = {
+            (int(row["ev_id"]), int(row["ef_id"]), row["e_sha"],
+             int(row["v_by"])) for row in correction_rows
         }
         verified = []
         for e in events:
@@ -3397,6 +3440,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchall()
             for v in vers:
                 if int(v["id"]) in invalidated_verification_ids:
+                    continue
+                if (int(v["event_id"]), int(v["evidence_file_id"]),
+                        v["evidence_sha256"], int(v["verified_by"]))                         in tainted_evidence_keys:
                     continue
                 if v["package_hash"] != delivery["package_hash"]:
                     continue
@@ -4200,7 +4246,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchone()
             if existing is not None:
                 conflict("この核査記録は既に訂正されています")
-            sf = get(db, "stored_files", values["evidence_file_id"])
+            sf = _physically_verified_evidence_file(
+                db, values["evidence_file_id"])
             row_id = insert(db, actor, "manual_verification_corrections", dict(
                 delivery_id=delivery_id,
                 event_id=ver["event_id"],
@@ -4252,23 +4299,40 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def list_verification_review_queue():
         with connect() as db:
             rows = db.execute(
-                """SELECT id, delivery_id, event_id, verification_result
+                """SELECT id, delivery_id, event_id, verification_result,
+                          evidence_file_id, evidence_sha256, verified_by
                    FROM manual_delivery_verifications WHERE tenant_id=? ORDER BY id""",
                 (TENANT_ID,),
             ).fetchall()
+            correction_rows = db.execute(
+                """SELECT c.original_verification_id AS orig_id,
+                          c.delivery_id AS c_delivery_id,
+                          v.event_id AS ev_id, v.evidence_file_id AS ef_id,
+                          v.evidence_sha256 AS e_sha, v.verified_by AS v_by
+                   FROM manual_verification_corrections c
+                   JOIN manual_delivery_verifications v
+                     ON v.tenant_id=c.tenant_id
+                    AND v.id=c.original_verification_id
+                   WHERE c.tenant_id=? AND c.correction_effect='INVALIDATE'""",
+                (TENANT_ID,),
+            ).fetchall()
             invalidated_ids = {
-                int(row["original_verification_id"])
-                for row in db.execute(
-                    """SELECT original_verification_id FROM manual_verification_corrections
-                       WHERE tenant_id=? AND correction_effect='INVALIDATE'""",
-                    (TENANT_ID,),
-                ).fetchall()
+                int(row["orig_id"]) for row in correction_rows
+            }
+            tainted_evidence_keys = {
+                (int(row["c_delivery_id"]), int(row["ev_id"]),
+                 int(row["ef_id"]), row["e_sha"], int(row["v_by"]))
+                for row in correction_rows
             }
         groups = {}
         for row in rows:
             key = (row["delivery_id"], row["event_id"])
             passed_ids, failed_ids = groups.setdefault(key, ([], []))
-            if row["verification_result"] == "PASSED" and int(row["id"]) not in invalidated_ids:
+            if (row["verification_result"] == "PASSED"
+                    and int(row["id"]) not in invalidated_ids
+                    and (int(row["delivery_id"]), int(row["event_id"]),
+                         int(row["evidence_file_id"]), row["evidence_sha256"],
+                         int(row["verified_by"])) not in tainted_evidence_keys):
                 passed_ids.append(row["id"])
             elif row["verification_result"] == "FAILED":
                 failed_ids.append(row["id"])
