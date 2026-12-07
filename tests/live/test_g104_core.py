@@ -264,6 +264,12 @@ def financial_generation(tag, fact_type, template_version=None, snapshot=None):
         _s, _v = manager.call("GET", f"{h.G104}/template-versions/{template_version}")
         assert _s == 200, (_s, _v)
         tpl_hash = _v["content_hash"]
+        # R4-07 fixture alignment (disclosed): a generation claiming a
+        # template version renders its title FROM body_definition.title
+        # (the real 03 renderer overwrites the title with it), so the
+        # crafted snapshot title must be the body title for the
+        # template_title / snapshot title / body title chain to hold.
+        snapshot = dict(snapshot, title=_v["body_definition"]["title"])
     fact = dict(event_id=event_id, document_type="SETTLEMENT_STATEMENT",
                 source_fact_type=fact_type, template_version_id=template_version,
                 style_version_id="settlement-v1", file_id=file_id, file_sha256=sha,
@@ -317,7 +323,7 @@ s, r_draft2 = h.service03_client().call("POST", f"{h.G104}/instances/register-03
     "file_sha256": fin_sha,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
-    "content_snapshot": {"title": "精算書(案)", "amount": 100000},
+    "content_snapshot": {"title": "SETTLEMENT_STATEMENT", "amount": 100000},
 })
 assert s == 201, (s, r_draft2)
 exec1.call("POST", f"{h.G104}/instances/{r_draft2['id']}/second-confirm", {})
@@ -335,7 +341,7 @@ s, r_conf = h.service03_client().call("POST", f"{h.G104}/instances/register-03",
     "file_sha256": fin_sha,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
-    "content_snapshot": {"title": "精算書(確定)", "amount": 100000},
+    "content_snapshot": {"title": "SETTLEMENT_STATEMENT", "amount": 100000},
 })
 assert s == 201, (s, r_conf)
 exec1.call("POST", f"{h.G104}/instances/{r_conf['id']}/second-confirm", {})
@@ -353,7 +359,7 @@ s1, i1 = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "file_id": fin_file_id,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
-    "content_snapshot": {"title": "冪等テスト"},
+    "content_snapshot": {"title": "SETTLEMENT_STATEMENT"},
 })
 s2, i2 = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_idem,
@@ -363,7 +369,7 @@ s2, i2 = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "file_id": fin_file_id,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
-    "content_snapshot": {"title": "冪等テスト"},
+    "content_snapshot": {"title": "SETTLEMENT_STATEMENT"},
 })
 dup_cnt = int(h.sql(
     f"SELECT COUNT(*) FROM document_instances WHERE tenant_id=1 AND source_event_id='{h.sql_escape(ev_idem)}'"
@@ -383,7 +389,7 @@ sa, ia = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "file_id": file_a,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
-    "content_snapshot": {"title": "A"},
+    "content_snapshot": {"title": "SETTLEMENT_STATEMENT"},
 })
 sb, ib = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_b,
@@ -393,7 +399,7 @@ sb, ib = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "file_id": file_b,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
-    "content_snapshot": {"title": "B"},
+    "content_snapshot": {"title": "SETTLEMENT_STATEMENT"},
 })
 coexist_cnt = int(h.sql(
     f"SELECT COUNT(*) FROM document_instances WHERE tenant_id=1 AND source_event_id IN ('{h.sql_escape(ev_a)}','{h.sql_escape(ev_b)}')"

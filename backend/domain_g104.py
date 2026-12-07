@@ -660,6 +660,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             detail["ref"] = ref
         if note is not None:
             detail["note"] = note
+        # R4-07 (R3-R2-03-02): an actor with no user row (the 03 service
+        # identity) must be classified by its explicit account role via
+        # actor_role_override; passing only user_id=None made the public
+        # audit classify register-03 rows as generic 'system' instead of
+        # the distinct 'g103_service' identity.
+        role_override = None
+        if actor is not None and getattr(actor, "user_id", None) is None:
+            role_override = getattr(actor, "account_role", None) or None
         return audit(
             db,
             actor.user_id if actor else None,
@@ -667,6 +675,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             target_type,
             target_id,
             json.dumps(detail, ensure_ascii=False, default=str),
+            actor_role_override=role_override,
         )
 
     def reject_audit(actor, action, target_type, target_id, reason, *,
@@ -2684,6 +2693,31 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if (tpl_ver["status"] not in ("ACTIVE", "SUPERSEDED")
                         or tpl_ver["actual_from"] is None):
                     mismatch("テンプレート版に有効な実適用期間がありません")
+                # R4-07 (R3-R2-04-01): a SUPERSEDED version without
+                # actual_to is the same abnormal state ISSUE Gate 1
+                # rejects; registration must not accept it either.
+                if (tpl_ver["status"] == "SUPERSEDED"
+                        and tpl_ver["actual_to"] is None):
+                    mismatch("テンプレート版が SUPERSEDED なのに実適用期間の終了（actual_to）がありません（Gate 1 と同一の異常状態）")
+                # R4-07 (R3-R2-04-01): template participation consistency.
+                # The claimed template_title, the ACTUAL snapshot title
+                # and the template body_definition.title must be one and
+                # the same title, and rendered_scope must be exactly the
+                # honest scope for TEMPLATE_TITLE (only the title comes
+                # from the template version; headers/rows are the fixed
+                # renderer). A hash/render_mode/date check alone does not
+                # prove the declared participation range.
+                _body_def = _parse_json(tpl_ver["body_definition"], {})
+                _body_title = (_body_def.get("title")
+                               if isinstance(_body_def, dict) else None)
+                if (event.get("template_title") != gen_snapshot.get("title")
+                        or gen_snapshot.get("title") != _body_title):
+                    mismatch("テンプレート題名・生成内容の題名・テンプレート本文の題名が一致しません")
+                if event.get("rendered_scope") != {
+                        "title": "template_version",
+                        "headers": "fixed_renderer",
+                        "rows": "fixed_renderer"}:
+                    mismatch("rendered_scope がテンプレート参加範囲（題名のみ）の申告と一致しません")
                 try:
                     fact_d = _as_date(event.get("fact_date"))
                 except Exception:
@@ -2697,6 +2731,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     mismatch("生成事実日がテンプレート版の実適用期間外です")
             elif event.get("render_mode") != "FIXED_STYLE":
                 mismatch("固定レンダラー様式のバインディングがありません")
+            elif (event.get("rendered_scope") != {
+                    "title": "caller", "headers": "fixed_renderer",
+                    "rows": "fixed_renderer"}
+                    or event.get("template_title") is not None
+                    or event.get("template_content_hash") is not None):
+                # R4-07: a fixed-style generation must declare exactly
+                # the fixed scope and must not claim template title
+                # participation it did not perform.
+                mismatch("固定レンダラー様式の rendered_scope／テンプレート申告が一致しません")
             subject_refs["source_refs"] = gen_source_refs
             subject_refs["statistics_as_of"] = gen_statistics_as_of
             bound_snapshot = gen_snapshot
