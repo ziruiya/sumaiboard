@@ -688,6 +688,34 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ).fetchone()
         return row["status"] if row is not None else "UNRESOLVED"
 
+    def lq_version_at(db, lq_id, when_dt):
+        return db.execute(
+            """SELECT * FROM legal_confirmation_versions
+               WHERE tenant_id=? AND lq_id=? AND applicability='EFFECTIVE'
+                 AND effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)
+               ORDER BY version_no DESC LIMIT 1""",
+            (TENANT_ID, lq_id, when_dt, when_dt),
+        ).fetchone()
+
+    def lq_status_at(db, lq_id, when_dt):
+        version = lq_version_at(db, lq_id, when_dt)
+        if version is not None:
+            return version["status"], "EFFECTIVE", version
+        rows = db.execute(
+            """SELECT DISTINCT applicability FROM legal_confirmation_versions
+               WHERE tenant_id=? AND lq_id=?""",
+            (TENANT_ID, lq_id),
+        ).fetchall()
+        kinds = {row["applicability"] for row in rows}
+        if "HISTORICAL_UNCONFIRMED" in kinds or (
+            "EFFECTIVE" not in kinds and db.execute(
+                "SELECT id FROM legal_confirmation_records WHERE tenant_id=? AND lq_id=?",
+                (TENANT_ID, lq_id),
+            ).fetchone() is not None
+        ):
+            return "UNRESOLVED", "HISTORICAL_UNCONFIRMED", None
+        return "UNRESOLVED", "UNCONFIRMED", None
+
     @router.post("/applicability", status_code=201)
     def create_applicability(payload: dict, actor=Depends(manager)):
         values = body_of(
@@ -763,15 +791,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def upsert_legal_confirmation(payload: dict, actor=Depends(manager)):
         values = body_of(
             payload,
-            ("lq_id", "status", "owner", "basis_ref", "scope"),
+            ("lq_id", "status", "owner", "basis_ref", "scope", "effective_from"),
             required=("lq_id", "status", "owner", "basis_ref", "scope"),
         )
         _check_str(values["lq_id"], "lq_id", 16)
-        if values["status"] not in LQ_STATUSES:
+        if not isinstance(values["status"], str) or values["status"] not in LQ_STATUSES:
             invalid("status が正しくありません")
         _check_str(values["owner"], "owner", 120)
         _check_str(values["basis_ref"], "basis_ref", 10000)
         _check_str(values["scope"], "scope", 10000)
+
+        requested_from = (
+            _check_datetime(values["effective_from"], "effective_from")
+            if "effective_from" in values else None
+        )
 
         def operation(db):
             now = _now_utc()
@@ -780,6 +813,17 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                    WHERE tenant_id=? AND lq_id=? FOR UPDATE""",
                 (TENANT_ID, values["lq_id"]),
             ).fetchone()
+            effective_from = requested_from if requested_from is not None else now
+            versions = db.execute(
+                """SELECT * FROM legal_confirmation_versions
+                   WHERE tenant_id=? AND lq_id=? ORDER BY version_no""",
+                (TENANT_ID, values["lq_id"]),
+            ).fetchall()
+            effective_versions = [v for v in versions if v["applicability"] == "EFFECTIVE"]
+            if effective_versions and effective_from <= max(
+                v["effective_from"] for v in effective_versions
+            ):
+                invalid("effective_from は最新の版の発効時刻より後である必要があります")
             entry = {
                 "status": values["status"],
                 "owner": values["owner"],
@@ -814,14 +858,31 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     history=canonical_json(hist),
                 ))
                 row_id = existing["id"]
+            for version in effective_versions:
+                if version["effective_to"] is None:
+                    update(db, actor, "legal_confirmation_versions", version,
+                           dict(effective_to=effective_from))
+            version_id = insert(db, actor, "legal_confirmation_versions", dict(
+                entry,
+                lq_record_id=row_id,
+                lq_id=values["lq_id"],
+                version_no=(versions[-1]["version_no"] if versions else 0) + 1,
+                decided_at=now,
+                effective_from=effective_from,
+                effective_to=None,
+                applicability="EFFECTIVE",
+            ))
             audit104(
                 db, actor, "g104.legal_confirmations.upsert",
                 "legal_confirmation_records", row_id,
                 ref=f"{values['lq_id']}:{values['status']}",
             )
-            return _deserialize_row(
+            record = _deserialize_row(
                 get(db, "legal_confirmation_records", row_id), ("history",),
             )
+
+            record["current_version"] = dict(get(db, "legal_confirmation_versions", version_id))
+            return record
 
         return write(operation)
 
@@ -829,11 +890,180 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def list_legal_confirmations():
         with connect() as db:
             rows = db.execute(
-                """SELECT * FROM legal_confirmation_records
-                   WHERE tenant_id=? ORDER BY id""",
+                """SELECT r.*, CASE WHEN EXISTS (
+                       SELECT 1 FROM legal_confirmation_versions v
+                       WHERE v.tenant_id=r.tenant_id AND v.lq_id=r.lq_id
+                         AND v.applicability='EFFECTIVE'
+                   ) THEN 'EFFECTIVE' ELSE 'HISTORICAL_UNCONFIRMED' END AS historical_applicability
+                   FROM legal_confirmation_records r WHERE r.tenant_id=? ORDER BY r.id""",
                 (TENANT_ID,),
             ).fetchall()
             return [_deserialize_row(r, ("history",)) for r in rows]
+
+    @router.get("/legal-confirmations/{lq_id}/versions", dependencies=[Depends(g104_read)])
+    def list_legal_confirmation_versions(lq_id: str):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT * FROM legal_confirmation_versions
+                   WHERE tenant_id=? AND lq_id=? ORDER BY version_no""",
+                (TENANT_ID, lq_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    @router.get("/legal-confirmations/{lq_id}/at", dependencies=[Depends(g104_read)])
+    def legal_confirmation_at(lq_id: str, at: Optional[str] = None):
+        when_dt = _check_datetime(at, "at")
+        with connect() as db:
+            status, applicability, version = lq_status_at(db, lq_id, when_dt)
+            return dict(lq_id=lq_id, at=at, status=status, applicability=applicability,
+                        version=dict(version) if version is not None else None)
+
+    def lq_reason_and_evidence(values):
+        if not isinstance(values["reason"], str) or not values["reason"].strip():
+            invalid("理由を入力してください")
+        if not _is_int(values["evidence_file_id"]):
+            invalid("evidence_file_id は整数で指定してください")
+        return values["reason"].strip()
+
+    def lq_evidence_file(db, evidence_file_id):
+        try:
+            return get(db, "stored_files", evidence_file_id)
+        except HTTPException as error:
+            if error.status_code == 404:
+                invalid("指定された証憑ファイルが見つかりません")
+            raise
+
+    @router.post("/legal-confirmations/{lq_id}/corrections", status_code=201)
+    def correct_legal_confirmation(lq_id: str, payload: dict, actor=Depends(manager)):
+        _check_str(lq_id, "lq_id", 16)
+        fields = ("correction_kind", "reason", "evidence_file_id", "affected_from", "affected_to")
+        values = body_of(payload, fields, required=fields)
+        if values["correction_kind"] != "ORIGINAL_DETERMINATION_ERROR":
+            invalid("correction_kind は ORIGINAL_DETERMINATION_ERROR を指定してください")
+        reason = lq_reason_and_evidence(values)
+        affected_from = _check_datetime(values["affected_from"], "affected_from")
+        affected_to = _check_datetime(values["affected_to"], "affected_to")
+        if affected_from >= affected_to:
+            invalid("affected_to は affected_from より後である必要があります")
+
+        def operation(db):
+            evidence = lq_evidence_file(db, values["evidence_file_id"])
+            correction_id = insert(db, actor, "legal_confirmation_corrections", dict(
+                lq_id=lq_id,
+                correction_kind=values["correction_kind"],
+                reason=reason,
+                evidence_file_id=evidence["id"],
+                evidence_sha256=evidence["sha256"],
+                corrected_by=actor.user_id,
+                corrected_at=_now_utc(),
+                affected_from=affected_from,
+                affected_to=affected_to,
+            ))
+            audit104(
+                db, actor, "g104.legal_confirmations.correction",
+                "legal_confirmation_corrections", correction_id, ref=lq_id,
+            )
+            # Lock affected explanations before checking for tasks across corrections.
+            affected = db.execute(
+                """SELECT e.id, e.instance_id FROM explanation_records e
+                   JOIN document_instances i ON i.tenant_id=e.tenant_id AND i.id=e.instance_id
+                   WHERE e.tenant_id=? AND e.method='PHONE' AND e.outcome='COMPLETED'
+                     AND i.document_type='EXPLANATION_CHANGE'
+                     AND COALESCE(e.ended_at, CAST(e.ended_on AS DATETIME(6)), e.started_at) >= ?
+                     AND COALESCE(e.ended_at, CAST(e.ended_on AS DATETIME(6)), e.started_at) < ?
+                   ORDER BY e.id FOR UPDATE OF e""",
+                (TENANT_ID, affected_from, affected_to),
+            ).fetchall()
+            for explanation in affected:
+                task = db.execute(
+                    """SELECT id FROM legal_confirmation_correction_tasks
+                       WHERE tenant_id=? AND explanation_record_id=? LIMIT 1""",
+                    (TENANT_ID, explanation["id"]),
+                ).fetchone()
+                if task is not None:
+                    continue
+                try:
+                    insert(db, actor, "legal_confirmation_correction_tasks", dict(
+                        correction_id=correction_id,
+                        lq_id=lq_id,
+                        explanation_record_id=explanation["id"],
+                        instance_id=explanation["instance_id"],
+                        task_kind="LQ_DETERMINATION_ERROR_REVIEW",
+                        status="OPEN",
+                        detail=reason,
+                    ))
+                except IntegrityError as error:
+                    if error.args[0] != 1062:
+                        raise
+            return dict(get(db, "legal_confirmation_corrections", correction_id))
+
+        return write(operation)
+
+    @router.get("/legal-confirmations/{lq_id}/correction-tasks", dependencies=[Depends(g104_read)])
+    def list_legal_confirmation_correction_tasks(lq_id: str):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT * FROM legal_confirmation_correction_tasks
+                   WHERE tenant_id=? AND lq_id=? ORDER BY id""",
+                (TENANT_ID, lq_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    @router.post("/legal-confirmations/{lq_id}/historical-reviews", status_code=201)
+    def review_legal_confirmation_history(lq_id: str, payload: dict, actor=Depends(manager)):
+        _check_str(lq_id, "lq_id", 16)
+        fields = ("explanation_id", "decision", "reason", "evidence_file_id")
+        values = body_of(payload, fields, required=fields)
+        if values["decision"] not in ("LEGITIMATE", "NOT_LEGITIMATE"):
+            invalid("decision が正しくありません")
+        if not _is_int(values["explanation_id"]):
+            invalid("explanation_id は整数で指定してください")
+        reason = lq_reason_and_evidence(values)
+
+        def operation(db):
+            explanation = db.execute(
+                """SELECT id, instance_id FROM explanation_records
+                   WHERE tenant_id=? AND id=? FOR UPDATE""",
+                (TENANT_ID, values["explanation_id"]),
+            ).fetchone()
+            if explanation is None:
+                invalid("対象の説明記録が見つかりません")
+            existing = db.execute(
+                """SELECT id FROM legal_confirmation_historical_reviews
+                   WHERE tenant_id=? AND explanation_record_id=?""",
+                (TENANT_ID, explanation["id"]),
+            ).fetchone()
+            if existing is not None:
+                conflict("この説明記録の履歴審査は既に登録されています")
+            evidence = lq_evidence_file(db, values["evidence_file_id"])
+            review_id = insert(db, actor, "legal_confirmation_historical_reviews", dict(
+                lq_id=lq_id,
+                explanation_record_id=explanation["id"],
+                instance_id=explanation["instance_id"],
+                decision=values["decision"],
+                reason=reason,
+                evidence_file_id=evidence["id"],
+                evidence_sha256=evidence["sha256"],
+                reviewed_by=actor.user_id,
+                reviewed_at=_now_utc(),
+            ))
+            audit104(
+                db, actor, "g104.legal_confirmations.historical_review",
+                "legal_confirmation_historical_reviews", review_id, ref=lq_id,
+            )
+            return dict(get(db, "legal_confirmation_historical_reviews", review_id))
+
+        return write(operation)
+
+    @router.get("/legal-confirmations/{lq_id}/historical-reviews", dependencies=[Depends(g104_read)])
+    def list_legal_confirmation_historical_reviews(lq_id: str):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT * FROM legal_confirmation_historical_reviews
+                   WHERE tenant_id=? AND lq_id=? ORDER BY id""",
+                (TENANT_ID, lq_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
     # S3: Document types, templates, versions, and statutory baselines
@@ -4350,7 +4580,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if values["outcome"] == "COMPLETED":
                 if values["method"] == "PHONE":
                     if inst["document_type"] == "EXPLANATION_CHANGE":
-                        if lq_status(db, "LQ-02") != "CONFIRMED":
+                        if isinstance(ended, datetime):
+                            fact_dt = ended
+                        elif ended is not None:
+                            fact_dt = datetime(ended.year, ended.month, ended.day)
+                        else:
+                            fact_dt = started_at if started_at is not None else _now_utc()
+                        if lq_status_at(db, "LQ-02", fact_dt)[0] != "CONFIRMED":
                             reject_audit(
                                 actor, "g104.explanation.rejected",
                                 "document_instances", inst["id"],

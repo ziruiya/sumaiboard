@@ -855,6 +855,35 @@ TABLE_DEFINITIONS = {
         detail TEXT NULL,
         UNIQUE (tenant_id, correction_id)
     """,
+    # ---- G1-04 RW-6 M20 legal confirmation intervals (migration v19) ----
+    "legal_confirmation_versions": """
+        lq_record_id BIGINT NOT NULL, lq_id VARCHAR(16) NOT NULL, version_no INT NOT NULL,
+        status VARCHAR(16) NOT NULL, owner VARCHAR(120) NOT NULL, basis_ref TEXT NOT NULL,
+        scope TEXT NOT NULL, decided_by INT NULL, decided_at DATETIME(6) NOT NULL,
+        effective_from DATETIME(6) NULL, effective_to DATETIME(6) NULL,
+        applicability VARCHAR(32) NOT NULL DEFAULT 'EFFECTIVE',
+        UNIQUE (tenant_id, lq_id, version_no)
+    """,
+    "legal_confirmation_corrections": """
+        lq_id VARCHAR(16) NOT NULL, correction_kind VARCHAR(32) NOT NULL,
+        reason TEXT NOT NULL, evidence_file_id BIGINT NOT NULL, evidence_sha256 CHAR(64) NOT NULL,
+        corrected_by INT NOT NULL, corrected_at DATETIME(6) NOT NULL,
+        affected_from DATETIME(6) NULL, affected_to DATETIME(6) NULL
+    """,
+    "legal_confirmation_correction_tasks": """
+        correction_id BIGINT NOT NULL, lq_id VARCHAR(16) NOT NULL,
+        explanation_record_id BIGINT NOT NULL, instance_id BIGINT NOT NULL,
+        task_kind VARCHAR(48) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+        detail TEXT NULL,
+        UNIQUE (tenant_id, correction_id, explanation_record_id)
+    """,
+    "legal_confirmation_historical_reviews": """
+        lq_id VARCHAR(16) NOT NULL, explanation_record_id BIGINT NOT NULL,
+        instance_id BIGINT NOT NULL, decision VARCHAR(24) NOT NULL,
+        reason TEXT NOT NULL, evidence_file_id BIGINT NOT NULL, evidence_sha256 CHAR(64) NOT NULL,
+        reviewed_by INT NOT NULL, reviewed_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, explanation_record_id)
+    """,
     # ---- G1-04 RW-4 required-set persistence (migration v16) ----
     "report_required_sets": """
         instance_id BIGINT NOT NULL, baseline_id BIGINT NULL,
@@ -3252,6 +3281,92 @@ def verify_g104_rw6_m13_schema(db):
     return True
 
 
+G104_RW6_M20_TABLE_COLUMNS = {
+    "legal_confirmation_versions": _G104_BASE_COLUMNS + (
+        "lq_record_id", "lq_id", "version_no", "status", "owner", "basis_ref", "scope",
+        "decided_by", "decided_at", "effective_from", "effective_to", "applicability",
+    ),
+    "legal_confirmation_corrections": _G104_BASE_COLUMNS + (
+        "lq_id", "correction_kind", "reason", "evidence_file_id", "evidence_sha256",
+        "corrected_by", "corrected_at", "affected_from", "affected_to",
+    ),
+    "legal_confirmation_correction_tasks": _G104_BASE_COLUMNS + (
+        "correction_id", "lq_id", "explanation_record_id", "instance_id", "task_kind",
+        "status", "detail",
+    ),
+    "legal_confirmation_historical_reviews": _G104_BASE_COLUMNS + (
+        "lq_id", "explanation_record_id", "instance_id", "decision", "reason",
+        "evidence_file_id", "evidence_sha256", "reviewed_by", "reviewed_at",
+    ),
+}
+
+G104_RW6_M20_NEW_TABLES = tuple(G104_RW6_M20_TABLE_COLUMNS)
+
+
+def add_g104_rw6_m20_schema(db):
+    """G1-04 RW-6 M20 migration v19: preserve stock decisions without effective dates."""
+    for table in G104_RW6_M20_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    db.execute("""
+        INSERT INTO legal_confirmation_versions (
+            tenant_id, lq_record_id, lq_id, version_no, status, owner, basis_ref, scope,
+            decided_by, decided_at, effective_from, effective_to, applicability
+        )
+        SELECT r.tenant_id, r.id, r.lq_id, 1, r.status, r.owner, r.basis_ref, r.scope,
+               r.decided_by, COALESCE(r.decided_at, r.created_at), NULL, NULL,
+               'HISTORICAL_UNCONFIRMED'
+        FROM legal_confirmation_records r
+        WHERE NOT EXISTS (
+            SELECT 1 FROM legal_confirmation_versions v
+            WHERE v.tenant_id=r.tenant_id AND v.lq_id=r.lq_id
+        )
+    """)
+
+
+def verify_g104_rw6_m20_schema(db):
+    """Startup gate for the G1-04 RW-6 M20 v19 objects."""
+    prefix = "G1-04 RW-6 M20 migration v19 blocked: "
+    missing = []
+    for table in G104_RW6_M20_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW6_M20_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: " + ", ".join(missing))
+    try:
+        for table in G104_RW6_M20_NEW_TABLES:
+            _g104_require_engine(db, table)
+        _g104_require_unique(
+            db, "legal_confirmation_versions", ("tenant_id", "lq_id", "version_no"),
+        )
+        _g104_require_unique(
+            db, "legal_confirmation_correction_tasks",
+            ("tenant_id", "correction_id", "explanation_record_id"),
+        )
+        _g104_require_unique(
+            db, "legal_confirmation_historical_reviews", ("tenant_id", "explanation_record_id"),
+        )
+        for table, time_column in (
+            ("legal_confirmation_corrections", "corrected_at"),
+            ("legal_confirmation_historical_reviews", "reviewed_at"),
+        ):
+            _g104_require_column_exact(db, table, "evidence_sha256", "char(64)", "NO")
+            _g104_require_column_exact(db, table, time_column, "datetime(6)", "NO")
+        _g104_require_column_exact(
+            db, "legal_confirmation_versions", "effective_from", "datetime(6)", "YES",
+        )
+    except RuntimeError as error:
+        raise RuntimeError(prefix + str(error)) from error
+    return True
+
+
 def reconcile_g104_stage2a_schema(db):
     # Idempotent additive columns on existing entities, also needed on upgraded databases.
     for table, column, definition, sql_type in (
@@ -3324,7 +3439,8 @@ def ensure_rental_schema(db):
                              (15, add_g104_rw3_schema),
                              (16, add_g104_rw4_schema),
                              (17, add_g104_rw6_schema),
-                             (18, add_g104_rw6_m13_schema)):
+                             (18, add_g104_rw6_m13_schema),
+                             (19, add_g104_rw6_m20_schema)):
         if version in applied:
             continue
         if migrate:
@@ -3354,6 +3470,7 @@ def ensure_rental_schema(db):
     verify_g104_rw4_schema(db)
     verify_g104_rw6_schema(db)
     verify_g104_rw6_m13_schema(db)
+    verify_g104_rw6_m20_schema(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
 
