@@ -1099,16 +1099,35 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "legal_confirmation_corrections", correction_id, ref=lq_id,
             )
             # Lock affected explanations before checking for tasks across corrections.
-            affected = db.execute(
-                """SELECT e.id, e.instance_id FROM explanation_records e
-                   JOIN document_instances i ON i.tenant_id=e.tenant_id AND i.id=e.instance_id
-                   WHERE e.tenant_id=? AND e.method='PHONE' AND e.outcome='COMPLETED'
-                     AND i.document_type='EXPLANATION_CHANGE'
-                     AND COALESCE(e.ended_at, CAST(e.ended_on AS DATETIME(6)), e.started_at) >= ?
-                     AND COALESCE(e.ended_at, CAST(e.ended_on AS DATETIME(6)), e.started_at) < ?
-                   ORDER BY e.id FOR UPDATE OF e""",
-                (TENANT_ID, affected_from, affected_to),
-            ).fetchall()
+            # R4-04 (R3-M20-03): the scan is bound by the corrected
+            # LQ's actual association -- only explanations of the
+            # category this LQ governs, and only those whose fact time
+            # was actually judged under an EFFECTIVE CONFIRMED version
+            # of this LQ. A correction under an LQ with no governed
+            # category sweeps nothing.
+            governed = LQ_GOVERNED.get(lq_id)
+            affected = []
+            if governed is not None:
+                candidates = db.execute(
+                    """SELECT e.id, e.instance_id, e.ended_at, e.ended_on,
+                              e.started_at
+                       FROM explanation_records e
+                       JOIN document_instances i ON i.tenant_id=e.tenant_id AND i.id=e.instance_id
+                       WHERE e.tenant_id=? AND e.method=? AND e.outcome='COMPLETED'
+                         AND i.document_type=?
+                         AND COALESCE(e.ended_at, CAST(e.ended_on AS DATETIME(6)), e.started_at) >= ?
+                         AND COALESCE(e.ended_at, CAST(e.ended_on AS DATETIME(6)), e.started_at) < ?
+                       ORDER BY e.id FOR UPDATE OF e""",
+                    (TENANT_ID, governed[0], governed[1],
+                     affected_from, affected_to),
+                ).fetchall()
+                for candidate in candidates:
+                    fact_dt = _expl_fact_dt(candidate)
+                    if fact_dt is None:
+                        continue
+                    version = lq_version_at(db, lq_id, fact_dt)
+                    if version is not None and version["status"] == "CONFIRMED":
+                        affected.append(candidate)
             for explanation in affected:
                 task = db.execute(
                     """SELECT id FROM legal_confirmation_correction_tasks
@@ -1157,12 +1176,29 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         def operation(db):
             explanation = db.execute(
-                """SELECT id, instance_id FROM explanation_records
-                   WHERE tenant_id=? AND id=? FOR UPDATE""",
+                """SELECT e.id, e.instance_id, e.method,
+                          i.document_type AS instance_type
+                   FROM explanation_records e
+                   JOIN document_instances i
+                     ON i.tenant_id=e.tenant_id AND i.id=e.instance_id
+                   WHERE e.tenant_id=? AND e.id=? FOR UPDATE OF e""",
                 (TENANT_ID, values["explanation_id"]),
             ).fetchone()
             if explanation is None:
                 invalid("対象の説明記録が見つかりません")
+            # R4-04 (R3-M20-03): a historical review is bound to the
+            # LQ that governs the explanation's category. A review
+            # filed under another LQ, or against an explanation of a
+            # category the LQ does not govern, is refused and can
+            # never take effect.
+            governed = LQ_GOVERNED.get(lq_id)
+            if governed is None or (
+                explanation["method"], explanation["instance_type"]
+            ) != governed:
+                invalid(
+                    "履歴審査は、対象の説明区分を統治する法務確認"
+                    "（LQ）に対してのみ登録できます"
+                )
             existing = db.execute(
                 """SELECT id FROM legal_confirmation_historical_reviews
                    WHERE tenant_id=? AND explanation_record_id=?""",
