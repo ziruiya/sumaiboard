@@ -752,9 +752,53 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             (TENANT_ID, lq_id, when_dt, when_dt),
         ).fetchone()
 
+    # R4-03/R4-04 (R3-M20-01..03): exactly one LQ governs a category of
+    # explanations -- LQ-02 governs PHONE explanations of
+    # EXPLANATION_CHANGE documents (see the completion gate in
+    # create_explanation). Corrections and historical reviews filed
+    # under any other LQ have no governed explanations.
+    LQ_GOVERNED = {"LQ-02": ("PHONE", "EXPLANATION_CHANGE")}
+
+    def _lq_correction_covering(db, lq_id, when_dt):
+        return db.execute(
+            """SELECT * FROM legal_confirmation_corrections
+               WHERE tenant_id=? AND lq_id=?
+                 AND (affected_from IS NULL OR affected_from <= ?)
+                 AND (affected_to IS NULL OR affected_to > ?)
+               ORDER BY id LIMIT 1""",
+            (TENANT_ID, lq_id, when_dt, when_dt),
+        ).fetchone()
+
+    def _expl_fact_dt(row):
+        ended = row["ended_at"]
+        if ended is not None:
+            return _check_datetime(ended, "ended_at") \
+                if isinstance(ended, str) else ended
+        ended_on = row["ended_on"]
+        if ended_on is not None:
+            day = ended_on if type(ended_on) is date \
+                else _check_datetime(ended_on, "ended_on")
+            if isinstance(day, datetime):
+                day = day.date()
+            # A DATE fact denotes the whole JST natural day (R4-01);
+            # its interval starts at D-1 15:00 UTC.
+            return datetime(day.year, day.month, day.day) \
+                - timedelta(hours=9)
+        started = row["started_at"]
+        if started is not None:
+            return _check_datetime(started, "started_at") \
+                if isinstance(started, str) else started
+        return None
+
     def lq_status_at(db, lq_id, when_dt):
         version = lq_version_at(db, lq_id, when_dt)
         if version is not None:
+            # R4-03 (R3-M20-02): a confirmed original-determination
+            # error covering this instant withdraws the version's
+            # compliance effect for that interval. The version row
+            # itself is preserved; it just no longer proves CONFIRMED.
+            if _lq_correction_covering(db, lq_id, when_dt) is not None:
+                return "UNRESOLVED", "CORRECTED", version
             return version["status"], "EFFECTIVE", version
         rows = db.execute(
             """SELECT DISTINCT applicability FROM legal_confirmation_versions
@@ -879,6 +923,41 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 v["effective_from"] for v in effective_versions
             ):
                 invalid("effective_from は最新の版の発効時刻より後である必要があります")
+            # R4-03 (R3-M20-01): an ordinary confirmation must not be
+            # backdated over an already-recorded governed explanation
+            # fact that was NOT judged CONFIRMED at its fact time (no
+            # covering CONFIRMED version, or the covering version has
+            # since been impugned by a correction). Such history can
+            # only be legitimised through the dedicated historical
+            # review procedure, never by an ordinary status switch.
+            governed = LQ_GOVERNED.get(values["lq_id"])
+            if governed is not None:
+                fact_rows = db.execute(
+                    """SELECT e.ended_at, e.ended_on, e.started_at
+                       FROM explanation_records e
+                       JOIN document_instances i
+                         ON i.tenant_id=e.tenant_id AND i.id=e.instance_id
+                       WHERE e.tenant_id=? AND e.method=?
+                         AND i.document_type=?""",
+                    (TENANT_ID, governed[0], governed[1]),
+                ).fetchall()
+                for fact_row in fact_rows:
+                    fact_dt = _expl_fact_dt(fact_row)
+                    if fact_dt is None or effective_from > fact_dt:
+                        continue
+                    covering = lq_version_at(db, values["lq_id"], fact_dt)
+                    if (
+                        covering is not None
+                        and covering["status"] == "CONFIRMED"
+                        and _lq_correction_covering(
+                            db, values["lq_id"], fact_dt) is None
+                    ):
+                        continue
+                    invalid(
+                        "effective_from を、記録済みの未確認期間の説明事実"
+                        "より前に遡って設定することはできません"
+                        "（履歴の適法化は履歴審査手続でのみ可能です）"
+                    )
             entry = {
                 "status": values["status"],
                 "owner": values["owner"],
@@ -4808,10 +4887,24 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                                       if version is not None else None)
                             if isinstance(eff_to, str):
                                 eff_to = _check_datetime(eff_to, "effective_to")
+                            # R4-03 (R3-M20-02): a correction whose
+                            # interval overlaps this JST day withdraws
+                            # the CONFIRMED effect for that day.
+                            day_corr = db.execute(
+                                """SELECT id FROM legal_confirmation_corrections
+                                   WHERE tenant_id=? AND lq_id='LQ-02'
+                                     AND (affected_from IS NULL
+                                          OR affected_from < ?)
+                                     AND (affected_to IS NULL
+                                          OR affected_to > ?)
+                                   LIMIT 1""",
+                                (TENANT_ID, day_end, day_start),
+                            ).fetchone()
                             lq_ok = (
                                 version is not None
                                 and version["status"] == "CONFIRMED"
                                 and (eff_to is None or eff_to >= day_end)
+                                and day_corr is None
                             )
                         else:
                             if isinstance(ended, datetime):
@@ -5201,8 +5294,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def _explanation_and_delivery_at(db, inst, fact_filter):
         records = db.execute(
             """SELECT * FROM explanation_records
-               WHERE tenant_id=? AND instance_id=?
-                 AND outcome='COMPLETED' AND understanding_confirmed=1""",
+               WHERE tenant_id=? AND instance_id=?""",
             (TENANT_ID, inst["id"]),
         ).fetchall()
         # R3 R2-02: only the delivery each record is explicitly bound
@@ -5210,7 +5302,37 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         # unbound record (delivery_id NULL) never qualifies, and no
         # other delivery on the instance -- earlier or later, related
         # or not -- may substitute for the bound one.
+        # R4-03 (R3-M20-02): the predicate also consumes LQ correction
+        # and historical-review facts. A record under an OPEN LQ
+        # correction task, or reviewed NOT_LEGITIMATE, keeps its
+        # historical row but loses its compliance effect; a record
+        # reviewed LEGITIMATE through the dedicated historical review
+        # procedure is legitimised even though its stored outcome is
+        # not COMPLETED (re-legitimisation never rewrites the row).
         for record in records:
+            review = db.execute(
+                """SELECT decision FROM legal_confirmation_historical_reviews
+                   WHERE tenant_id=? AND explanation_record_id=?""",
+                (TENANT_ID, record["id"]),
+            ).fetchone()
+            if review is not None and review["decision"] == "NOT_LEGITIMATE":
+                continue
+            open_task = db.execute(
+                """SELECT id FROM legal_confirmation_correction_tasks
+                   WHERE tenant_id=? AND explanation_record_id=?
+                     AND status='OPEN' LIMIT 1""",
+                (TENANT_ID, record["id"]),
+            ).fetchone()
+            if open_task is not None:
+                continue
+            legitimised = (
+                review is not None and review["decision"] == "LEGITIMATE"
+            )
+            if not legitimised and not (
+                record["outcome"] == "COMPLETED"
+                and record["understanding_confirmed"]
+            ):
+                continue
             if not fact_filter(record["ended_at"] or record["ended_on"]):
                 continue
             if not _explanation_confirmations_valid(record):
