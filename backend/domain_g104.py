@@ -19,6 +19,7 @@ import os
 import re
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException
@@ -491,7 +492,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         os.makedirs(path, exist_ok=True)
         return path
 
-    def _store_instance_pdf(db, actor, inst, doc_number):
+    def _build_instance_pdf_bytes(inst, doc_number):
         snapshot = _parse_json(inst["content_snapshot"], {})
         title = (
             (snapshot.get("title") if isinstance(snapshot, dict) else None)
@@ -515,17 +516,19 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     rows.append([str(entry), ""])
             for extra_key in sorted(k for k in snapshot if k not in ("items", "title")):
                 rows.append([extra_key, canonical_json(snapshot[extra_key])])
-        created = _now_utc().isoformat() + "Z"
         pdf = build_pdf_isolated(
             ["項目", "内容"],
             rows,
             "management_report",
-            created,
-            f"user:{actor.user_id}" if actor else "system",
+            inst["issued_at"].isoformat() + "Z",
+            f"user:{inst['issued_by']}",
             30,
             context={"title": title},
         )
-        digest = hashlib.sha256(pdf).hexdigest()
+        return pdf, hashlib.sha256(pdf).hexdigest()
+
+    def _store_instance_pdf(db, actor, inst, doc_number, publish):
+        pdf, digest = _build_instance_pdf_bytes(inst, doc_number)
         stamp = _now_utc().strftime("%Y%m%d%H%M%S%f")
         storage_key = (
             f"g104/instances/{inst['id']}-{stamp}-{uuid.uuid4().hex[:8]}.pdf"
@@ -545,11 +548,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 uploaded_by=actor.user_id,
                 status="ACTIVE",
             ))
-            os.replace(tmp_path, path)
+            publish.append((tmp_path, path))
         except Exception:
-            for stale in (tmp_path, path):
-                if os.path.exists(stale):
-                    os.remove(stale)
+            Path(tmp_path).unlink(missing_ok=True)
             raise
         return file_id, digest
 
@@ -1442,6 +1443,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 blocked([reason])
             exc_fn(reason)
 
+        publish = []
+
         def operation(db):
             inst = get(db, "document_instances", instance_id, lock=True)
             if inst["status"] != "DRAFT":
@@ -1665,13 +1668,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
             doc_number = f"DOC-{year}-{next_seq:06d}"
 
+            issued_at = _now_utc()
             if inst["file_id"] is not None:
                 sf = get(db, "stored_files", int(inst["file_id"]))
                 file_id = sf["id"]
                 file_sha256 = sf["sha256"]
             else:
                 file_id, file_sha256 = _store_instance_pdf(
-                    db, actor, inst, doc_number,
+                    db, actor, dict(inst, issued_at=issued_at, issued_by=actor.user_id),
+                    doc_number, publish,
                 )
 
             # RW4-M03 (scheme 2): for report documents, resolve the
@@ -1736,7 +1741,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 package_hash=package_hash,
                 status="ISSUED",
                 issued_by=actor.user_id,
-                issued_at=_now_utc(),
+                issued_at=issued_at,
             )
             update(db, actor, "document_instances", inst, issue_values)
             if required_set_payload is not None:
@@ -1759,7 +1764,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
             return _instance_view(get(db, "document_instances", instance_id))
 
-        return write(operation)
+        try:
+            result = write(operation)
+        except Exception:
+            for tmp_path, _ in publish:
+                Path(tmp_path).unlink(missing_ok=True)
+            raise
+        for tmp_path, path in publish:
+            os.replace(tmp_path, path)
+        return result
 
     @router.post("/instances/{instance_id}/void")
     def void_instance(instance_id: int, payload: dict,
@@ -3538,7 +3551,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         return NORMALIZED_ROLES.get(role_str, role_str)
 
     def _store_json_export(db, actor, closure_id, branch_id, fiscal_year,
-                           payload_obj):
+                           payload_obj, publish):
         raw = canonical_json(payload_obj).encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
         stamp = _now_utc().strftime("%Y%m%d%H%M%S%f")
@@ -3560,11 +3573,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 uploaded_by=actor.user_id,
                 status="ACTIVE",
             ))
-            os.replace(tmp_path, path)
+            publish.append((tmp_path, path))
         except Exception:
-            for stale in (tmp_path, path):
-                if os.path.exists(stale):
-                    os.remove(stale)
+            Path(tmp_path).unlink(missing_ok=True)
             raise
         return file_id, digest
 
@@ -4240,6 +4251,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     # ------------------------------------------------------------------
     # S8: Conclusion events, conclusion duty criteria, historical accept
     # ------------------------------------------------------------------
+    def _conclusion_event_view(row):
+        return {key: value for key, value in row.items() if key != "terms_version_key"}
+
     @router.post("/conclusion-events", status_code=201)
     def create_conclusion_event(payload: dict, actor=Depends(manager)):
         values = body_of(
@@ -4275,37 +4289,42 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 tv = get(db, "contract_terms_versions", tv_id)
                 if int(tv["contract_id"]) != int(values["contract_id"]):
                     invalid("terms_version_id が contract_id と一致しません")
-            existing = db.execute(
-                """SELECT * FROM conclusion_events
-                   WHERE tenant_id=? AND contract_id=? AND event_kind=?
-                     AND fact_at=?
-                     AND (terms_version_id=? OR (terms_version_id IS NULL AND ? IS NULL))
-                   FOR UPDATE""",
-                (
-                    TENANT_ID, values["contract_id"], values["event_kind"],
-                    fact_at, tv_id, tv_id,
-                ),
-            ).fetchone()
+            identity_sql = """SELECT * FROM conclusion_events
+                WHERE tenant_id=? AND contract_id=? AND event_kind=?
+                  AND fact_at=?
+                  AND (terms_version_id=? OR (terms_version_id IS NULL AND ? IS NULL))"""
+            identity_params = (
+                TENANT_ID, values["contract_id"], values["event_kind"],
+                fact_at, tv_id, tv_id,
+            )
+            existing = db.execute(identity_sql + " FOR UPDATE", identity_params).fetchone()
             if existing is not None:
-                return dict(existing)
+                return _conclusion_event_view(existing)
 
-            row_id = insert(db, actor, "conclusion_events", dict(
-                contract_id=values["contract_id"],
-                event_kind=values["event_kind"],
-                fact_at=fact_at,
-                fact_precision=fact_precision,
-                terms_version_id=tv_id,
-                source=values["source"],
-                source_ref=values.get("source_ref"),
-                equivalence_evidence=values.get("equivalence_evidence"),
-                recorded_by=actor.user_id,
-            ))
+            try:
+                row_id = insert(db, actor, "conclusion_events", dict(
+                    contract_id=values["contract_id"],
+                    event_kind=values["event_kind"],
+                    fact_at=fact_at,
+                    fact_precision=fact_precision,
+                    terms_version_id=tv_id,
+                    source=values["source"],
+                    source_ref=values.get("source_ref"),
+                    equivalence_evidence=values.get("equivalence_evidence"),
+                    recorded_by=actor.user_id,
+                ))
+            except IntegrityError as error:
+                if error.args[0] == 1062:
+                    existing = db.execute(identity_sql, identity_params).fetchone()
+                    if existing is not None:
+                        return _conclusion_event_view(existing)
+                raise
             audit104(
                 db, actor, "g104.conclusion_events.create",
                 "conclusion_events", row_id,
                 ref=f"contract:{values['contract_id']}:{values['event_kind']}",
             )
-            return dict(get(db, "conclusion_events", row_id))
+            return _conclusion_event_view(get(db, "conclusion_events", row_id))
 
         return write(operation)
 
@@ -4322,7 +4341,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     WHERE {' AND '.join(clauses)} ORDER BY id""",
                 tuple(args),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [_conclusion_event_view(row) for row in rows]
 
     def _check_conclusion_duty(db, conclusion_event_id):
         get(db, "conclusion_events", conclusion_event_id)
@@ -4587,6 +4606,132 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     # ------------------------------------------------------------------
     def _book_entry_view(row):
         return _deserialize_row(row, ("statutory_items",))
+
+    def _rebuild_g104_file(db, file_row):
+        key = file_row["storage_key"]
+        owner_params = (TENANT_ID, file_row["id"])
+        if key.startswith("g104/instances/"):
+            instances = db.execute(
+                """SELECT * FROM document_instances WHERE tenant_id=? AND file_id=?
+                   AND issued_at IS NOT NULL AND issued_by IS NOT NULL ORDER BY id""",
+                owner_params,
+            ).fetchall()
+            for inst in instances:
+                raw, digest = _build_instance_pdf_bytes(inst, inst["doc_number"])
+                if digest == file_row["sha256"]:
+                    return raw
+        elif key.startswith("g104/closures/"):
+            closure = db.execute(
+                """SELECT * FROM statutory_book_closures
+                   WHERE tenant_id=? AND export_file_id=? AND status='CLOSED'""",
+                owner_params,
+            ).fetchone()
+            if closure is not None and closure["export_hash"] == file_row["sha256"]:
+                entries = db.execute(
+                    """SELECT * FROM statutory_book_entries
+                       WHERE tenant_id=? AND recorded_branch_id=? AND recorded_fiscal_year=?
+                       ORDER BY id""",
+                    (TENANT_ID, closure["branch_id"], closure["fiscal_year"]),
+                ).fetchall()
+                raw = canonical_json([_book_entry_view(row) for row in entries]).encode("utf-8")
+                if hashlib.sha256(raw).hexdigest() == file_row["sha256"]:
+                    return raw
+        return None
+
+    def _reconcile_g104_files(db, repair: bool):
+        root = Path(_storage_dir())
+        result = dict(
+            checked=0, ok=0, missing=0, repaired=0, repair_refused=0, hash_mismatch=0,
+            orphans=[], stale_tmp=[], details=[],
+        )
+
+        def record(key, status, file_id=None):
+            if len(result["details"]) < 200:
+                result["details"].append(
+                    dict(storage_key=key, status=status, file_id=file_id)
+                )
+
+        query = """SELECT id, storage_key, sha256 FROM stored_files
+                   WHERE tenant_id=? AND storage_key LIKE ? AND status='ACTIVE'
+                   ORDER BY id"""
+        # Serialize repairs of the same stored file.
+        if repair:
+            query += " FOR UPDATE"
+        rows = db.execute(query, (TENANT_ID, "g104/%")).fetchall()
+        for row in rows:
+            result["checked"] += 1
+            key = row["storage_key"]
+            path = root / key
+            try:
+                with path.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            except FileNotFoundError:
+                result["missing"] += 1
+                status = "MISSING"
+                if repair and key.startswith(("g104/instances/", "g104/closures/")):
+                    raw = _rebuild_g104_file(db, row)
+                    if raw is None:
+                        result["repair_refused"] += 1
+                        status = "REPAIR_REFUSED_HASH"
+                    else:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_path = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
+                        try:
+                            tmp_path.write_bytes(raw)
+                            # The post-commit publisher may have filled this path.
+                            if not os.path.lexists(path):
+                                os.replace(tmp_path, path)
+                                result["repaired"] += 1
+                                status = "REPAIRED"
+                        finally:
+                            tmp_path.unlink(missing_ok=True)
+            else:
+                if digest == row["sha256"]:
+                    result["ok"] += 1
+                    status = "OK"
+                else:
+                    result["hash_mismatch"] += 1
+                    status = "HASH_MISMATCH"
+            record(key, status, row["id"])
+
+        referenced = {
+            row["storage_key"] for row in db.execute(
+                "SELECT storage_key FROM stored_files WHERE storage_key LIKE ?", ("g104/%",)
+            ).fetchall()
+        }
+        for subdir in ("g104/instances", "g104/closures"):
+            for directory, dirs, names in os.walk(root / subdir):
+                dirs.sort()
+                for name in sorted(names):
+                    key = (Path(directory) / name).relative_to(root).as_posix()
+                    if ".tmp-" in key:
+                        result["stale_tmp"].append(key)
+                        record(key, "STALE_TMP")
+                    elif key not in referenced:
+                        result["orphans"].append(key)
+                        record(key, "ORPHAN")
+        return result
+
+    @router.get("/files/reconciliation", dependencies=[Depends(g104_read)])
+    def get_files_reconciliation():
+        with connect() as db:
+            return _reconcile_g104_files(db, repair=False)
+
+    @router.post("/files/reconciliation/repair")
+    def repair_files_reconciliation(actor=Depends(executive)):
+        def operation(db):
+            # Repair publishes hash-verified bytes for existing rows. The audit
+            # is the only database write in this transaction.
+            result = _reconcile_g104_files(db, repair=True)
+            audit104(
+                db, actor, "g104.files.reconciliation_repair", "stored_files", None,
+                note=canonical_json({
+                    key: result[key] for key in ("checked", "missing", "repaired", "repair_refused")
+                }),
+            )
+            return result
+
+        return write(operation)
 
     @router.post("/fiscal-years", status_code=201)
     def create_fiscal_year(payload: dict, actor=Depends(manager)):
@@ -5080,6 +5225,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def close_book_closure(closure_id: int,
                            payload: Optional[dict] = Body(default=None),
                            actor=Depends(executive)):
+        publish = []
+
         def operation(db):
             closure = get(db, "statutory_book_closures", closure_id, lock=True)
             if closure["status"] == "CLOSED":
@@ -5161,7 +5308,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
             export_rows = [_book_entry_view(r) for r in recorded_entries]
             export_file_id, export_hash = _store_json_export(
-                db, actor, closure_id, branch_id, fy_num, export_rows,
+                db, actor, closure_id, branch_id, fy_num, export_rows, publish,
             )
             orig_rows = [
                 r for r in recorded_entries if r["entry_kind"] in ("ORIGINAL", "CHANGE")
@@ -5196,7 +5343,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
             return dict(get(db, "statutory_book_closures", closure_id))
 
-        return write(operation)
+        try:
+            result = write(operation)
+        except Exception:
+            for tmp_path, _ in publish:
+                Path(tmp_path).unlink(missing_ok=True)
+            raise
+        for tmp_path, path in publish:
+            os.replace(tmp_path, path)
+        return result
 
     @router.get("/book-closures/{closure_id}", dependencies=[Depends(g104_read)])
     def get_book_closure(closure_id: int):

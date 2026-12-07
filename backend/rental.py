@@ -905,7 +905,10 @@ TABLE_DEFINITIONS = {
         terms_version_id BIGINT NULL, source VARCHAR(24) NOT NULL,
         source_ref VARCHAR(120) NULL, equivalence_evidence TEXT NULL,
         recorded_by INT NOT NULL,
-        UNIQUE (tenant_id, contract_id, event_kind, fact_at, terms_version_id)
+        terms_version_key BIGINT GENERATED ALWAYS AS (COALESCE(terms_version_id, -1)) STORED,
+        UNIQUE (tenant_id, contract_id, event_kind, fact_at, terms_version_id),
+        UNIQUE KEY uq_conclusion_events_identity
+            (tenant_id, contract_id, event_kind, fact_at, terms_version_key)
     """,
     "fiscal_years": """
         fiscal_year INT NOT NULL, start_date DATE NOT NULL,
@@ -2904,6 +2907,84 @@ def add_g104_schema(db):
         _g102_add_column(db, table, column, definition)
 
 
+def _g104_require_unique(db, table, columns):
+    rows = db.execute(
+        """SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
+           FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+           ORDER BY INDEX_NAME, SEQ_IN_INDEX""",
+        (table,),
+    ).fetchall()
+    indexes = {}
+    for row in rows:
+        if int(row["NON_UNIQUE"]) == 0:
+            indexes.setdefault(row["INDEX_NAME"], []).append(row["COLUMN_NAME"])
+    if columns not in {tuple(index_columns) for index_columns in indexes.values()}:
+        raise RuntimeError(f"G1-04 schema verify: missing UNIQUE {table}{columns}")
+
+
+def _g104_require_column_exact(db, table, column, expected_column_type, expected_nullable):
+    row = _g102_column_type(db, table, column)
+    if row is None:
+        raise RuntimeError(f"G1-04 schema verify: missing column {table}.{column}")
+    if (row["COLUMN_TYPE"].lower() != expected_column_type.lower()
+            or row["IS_NULLABLE"] != expected_nullable):
+        raise RuntimeError(
+            f"G1-04 schema verify: {table}.{column} has type "
+            f"{row['COLUMN_TYPE']} and IS_NULLABLE={row['IS_NULLABLE']}, "
+            f"expected {expected_column_type} and IS_NULLABLE={expected_nullable}")
+
+
+def _g104_require_engine(db, table):
+    row = db.execute(
+        """SELECT ENGINE FROM information_schema.TABLES
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+        (table,),
+    ).fetchone()
+    if row is None or row["ENGINE"] != "InnoDB":
+        actual = row["ENGINE"] if row is not None else None
+        raise RuntimeError(
+            f"G1-04 schema verify: {table} engine is {actual}, expected InnoDB")
+
+
+_G104_UNIQUE_KEYS = (
+    ("doc_number_sequences", ("tenant_id", "fiscal_year")),
+    ("document_types", ("tenant_id", "document_type")),
+    ("document_template_versions", ("tenant_id", "template_id", "version_no")),
+    ("statutory_baselines", ("tenant_id", "legal_class", "version")),
+    ("legal_confirmation_records", ("tenant_id", "lq_id")),
+    ("document_instances", ("tenant_id", "doc_number")),
+    ("document_instances", ("tenant_id", "business_root_key", "revision_no")),
+    ("document_deliveries", ("tenant_id", "execution_idempotency_key")),
+    ("document_deliveries", ("tenant_id", "instance_id", "attempt_no")),
+    ("fiscal_years", ("tenant_id", "fiscal_year")),
+    ("statutory_book_entries", ("tenant_id", "source_event_ref", "entry_kind")),
+    ("statutory_book_entries", ("tenant_id", "correction_event_ref")),
+    ("statutory_book_entries", ("tenant_id", "corrects_entry_id", "correction_seq")),
+    ("statutory_book_closures", ("tenant_id", "branch_id", "fiscal_year")),
+    ("complaint_case_links", ("tenant_id", "complaint_id", "management_contract_id")),
+    ("external_document_receipts",
+     ("tenant_id", "external_namespace", "external_reference", "returned_file_hash")),
+)
+
+_G104_EXACT_COLUMNS = (
+    ("document_template_versions", "content_hash", "char(64)", "NO"),
+    ("document_template_versions", "body_definition", "json", "NO"),
+    ("document_instances", "content_snapshot", "json", "NO"),
+    ("document_instances", "content_hash", "char(64)", "NO"),
+    ("document_instances", "issued_at", "datetime(6)", "YES"),
+    ("document_deliveries", "package_hash", "char(64)", "NO"),
+    ("document_deliveries", "initiated_at", "datetime(6)", "NO"),
+    ("delivery_events", "occurred_at", "datetime(6)", "NO"),
+    ("conclusion_events", "fact_at", "datetime(6)", "NO"),
+    ("statutory_baselines", "items", "json", "NO"),
+    ("statutory_book_entries", "statutory_items", "json", "NO"),
+    ("statutory_book_closures", "prepared_at", "datetime(6)", "NO"),
+    ("statutory_book_closures", "original_set_hash", "char(64)", "YES"),
+    ("external_document_receipts", "returned_file_hash", "char(64)", "NO"),
+)
+
+
 def verify_g104_schema(db):
     """Startup gate for the G1-04 v14 objects (same discipline as v6-v13)."""
     missing = []
@@ -2925,6 +3006,12 @@ def verify_g104_schema(db):
         raise RuntimeError(
             "G1-04 migration v14 blocked: missing schema objects: "
             + ", ".join(missing))
+    for table in G104_NEW_TABLES:
+        _g104_require_engine(db, table)
+    for table, columns in _G104_UNIQUE_KEYS:
+        _g104_require_unique(db, table, columns)
+    for column_spec in _G104_EXACT_COLUMNS:
+        _g104_require_column_exact(db, *column_spec)
     return True
 
 
@@ -2979,6 +3066,17 @@ def verify_g104_rw3_schema(db):
         raise RuntimeError(
             "G1-04 RW-3 migration v15 blocked: missing schema objects: "
             + ", ".join(missing))
+    for table in G104_RW3_NEW_TABLES:
+        _g104_require_engine(db, table)
+    _g104_require_unique(db, "delivery_execution_receipts", ("tenant_id", "delivery_id"))
+    for column_spec in (
+        ("delivery_execution_receipts", "package_hash", "char(64)", "NO"),
+        ("delivery_execution_receipts", "destination_hash", "char(64)", "NO"),
+        ("delivery_execution_receipts", "executed_at", "datetime(6)", "NO"),
+        ("manual_delivery_verifications", "evidence_sha256", "char(64)", "NO"),
+        ("manual_delivery_verifications", "occurred_at", "datetime(6)", "NO"),
+    ):
+        _g104_require_column_exact(db, *column_spec)
     return True
 
 
@@ -3018,6 +3116,50 @@ def verify_g104_rw4_schema(db):
         raise RuntimeError(
             "G1-04 RW-4 migration v16 blocked: missing schema objects: "
             + ", ".join(missing))
+    for table in G104_RW4_NEW_TABLES:
+        _g104_require_engine(db, table)
+    _g104_require_unique(db, "report_required_sets", ("tenant_id", "instance_id"))
+    _g104_require_column_exact(db, "report_required_sets", "set_hash", "char(64)", "NO")
+    _g104_require_column_exact(db, "report_required_sets", "required_items", "json", "NO")
+    return True
+
+
+def add_g104_rw6_schema(db):
+    """G1-04 RW-6 migration v17: enforce conclusion identity for NULL terms."""
+    if not _g102_column_exists(db, "conclusion_events", "terms_version_key"):
+        db.execute(
+            """ALTER TABLE conclusion_events ADD COLUMN terms_version_key BIGINT
+               GENERATED ALWAYS AS (COALESCE(terms_version_id, -1)) STORED"""
+        )
+    if not _g102_index_exists(db, "conclusion_events", "uq_conclusion_events_identity"):
+        db.execute(
+            """ALTER TABLE conclusion_events ADD UNIQUE KEY uq_conclusion_events_identity
+               (tenant_id, contract_id, event_kind, fact_at, terms_version_key)"""
+        )
+
+
+def verify_g104_rw6_schema(db):
+    """Startup gate for the G1-04 RW-6 v17 conclusion identity."""
+    prefix = "G1-04 RW-6 migration v17 blocked: "
+    row = db.execute(
+        """SELECT GENERATION_EXPRESSION, EXTRA FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?""",
+        ("conclusion_events", "terms_version_key"),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(prefix + "missing column conclusion_events.terms_version_key")
+    expression = re.sub(r"`|\s+", "", row["GENERATION_EXPRESSION"] or "").lower()
+    expression = expression.replace("-(1)", "-1")
+    if "coalesce(terms_version_id,-1)" not in expression or "STORED GENERATED" not in row["EXTRA"]:
+        raise RuntimeError(prefix + "unexpected generation for conclusion_events.terms_version_key")
+    try:
+        _g104_require_unique(
+            db, "conclusion_events",
+            ("tenant_id", "contract_id", "event_kind", "fact_at", "terms_version_key"),
+        )
+        _g104_require_engine(db, "conclusion_events")
+    except RuntimeError as error:
+        raise RuntimeError(prefix + str(error)) from error
     return True
 
 
@@ -3042,7 +3184,8 @@ def ensure_rental_schema(db):
                              (13, add_g103_rw13_schema),
                              (14, add_g104_schema),
                              (15, add_g104_rw3_schema),
-                             (16, add_g104_rw4_schema)):
+                             (16, add_g104_rw4_schema),
+                             (17, add_g104_rw6_schema)):
         if version in applied:
             continue
         if migrate:
@@ -3069,6 +3212,7 @@ def ensure_rental_schema(db):
     verify_g104_schema(db)
     verify_g104_rw3_schema(db)
     verify_g104_rw4_schema(db)
+    verify_g104_rw6_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):
