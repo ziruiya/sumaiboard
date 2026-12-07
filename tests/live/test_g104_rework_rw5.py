@@ -122,8 +122,13 @@ def make_report(contract, party, impl_items):
     s_e, b_e = post("/explanations", {
         "instance_id": instance["id"], "delivery_id": d["id"],
         "party_id": party, "method": "IN_PERSON",
-        "started_at": "2026-11-20T02:00:00Z",
-        "ended_at": "2026-11-20T02:30:00Z",
+        # R4-H fixture correction: the explanation is placed at the
+        # bound delivery's completion time (was fixed 2026-11-20,
+        # before the execute-time completion -- the R4-05 temporal
+        # relation, same correction as sub-batch D). Assertions
+        # unchanged.
+        "started_at": d["events"][0]["occurred_at"],
+        "ended_at": d["events"][0]["occurred_at"],
         "outcome": "COMPLETED", "understanding_confirmed": True,
     })
     assert s_e == 201, (s_e, b_e)
@@ -242,6 +247,29 @@ def historical_compat():
           "JSON_REMOVE(package_manifest, '$.required_set_hash')"
           f" WHERE id={inst['id']}")
     assert not manifest_of(inst["id"]).get("required_set_hash")
+    # R4-H fixture correction: a genuine pre-binding (historical)
+    # package would carry a package_hash computed over the manifest
+    # WITHOUT the binding, stamped consistently on the instance, its
+    # delivery, the explanation record and the delivery execution
+    # receipt. Removing the binding alone
+    # left canonical_sha256(manifest) != package_hash, so the R4-05
+    # fact-chain predicate (which verifies manifest integrity) failed
+    # for an unrelated reason and masked the live-fallback judgement
+    # under test. Restamp the hash consistently, as the legacy shape
+    # would have it. Assertions unchanged.
+    legacy_hash = canonical_sha256(manifest_of(inst["id"]))
+    h.sql(f"UPDATE document_instances SET package_hash='{legacy_hash}'"
+          f" WHERE id={inst['id']}")
+    h.sql(f"UPDATE document_deliveries SET package_hash='{legacy_hash}'"
+          f" WHERE instance_id={inst['id']}")
+    h.sql("UPDATE explanation_records SET "
+          f"materials_package_hash='{legacy_hash}'"
+          f" WHERE instance_id={inst['id']}"
+          " AND materials_package_hash IS NOT NULL")
+    h.sql(f"UPDATE delivery_execution_receipts "
+          f"SET package_hash='{legacy_hash}'"
+          " WHERE delivery_id IN (SELECT id FROM document_deliveries"
+          f" WHERE instance_id={inst['id']})")
     body = report_valid(inst)
     h.check("RW5-M01 historical (no package binding): live fallback preserved, Valid=true",
             body["valid"] is True, str(body))

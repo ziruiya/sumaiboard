@@ -152,6 +152,35 @@ def report_chain():
     _, _, rep_ver = h.ensure_active_template(
         fixtures.manager, fixtures.executive, "PERIODIC_REPORT")
 
+    # R4-H fixture self-sufficiency: register THIS suite's own
+    # STATUTORY_REPORT baseline (item1..3, exactly the items the
+    # reports below submit) so the required set resolves against a
+    # landscape this suite owns. In canonical order the latest ACTIVE
+    # baseline at this point is inherited from rw3/rw4/rw5
+    # (management.inspection / management.cleaning / ...), which made
+    # the guard reports below invalid for an unrelated reason
+    # (RW3-M04 missing items) and masked the R4-05 predicate under
+    # test. Assertions unchanged.
+    ver_num = h.next_baseline_version("STATUTORY_REPORT")
+    s_b, base = fixtures.manager.call("POST", h.G104 + "/baselines", {
+        "legal_class": "STATUTORY_REPORT",
+        "law_source_ref": f"S2O-REPORT-v{ver_num}"[:32],
+        "items": [
+            {"item_key": "item1", "label": "項目1",
+             "item_kind": "IMPLEMENTATION_ITEM"},
+            {"item_key": "item2", "label": "項目2",
+             "item_kind": "IMPLEMENTATION_ITEM"},
+            {"item_key": "item3", "label": "項目3",
+             "item_kind": "IMPLEMENTATION_ITEM"},
+        ],
+        "version": ver_num,
+        "effective_from": "2026-01-01",
+    })
+    assert s_b == 201, (s_b, base)
+    s_c, _ = fixtures.executive.call(
+        "POST", h.G104 + f"/baselines/{base['id']}/confirm", {})
+    assert s_c == 200, s_c
+
     def make_report():
         contract, party = fixtures.contract_fixture()
         snap = h.build_snapshot_for_baseline(

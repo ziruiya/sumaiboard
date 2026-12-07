@@ -306,8 +306,13 @@ def make_report(contract, party, extra, *, check_name):
         "delivery_id": executed[1]["id"],
         "party_id": party,
         "method": "IN_PERSON",
-        "started_at": "2026-11-20T02:00:00Z",
-        "ended_at": "2026-11-20T02:30:00Z",
+        # R4-H fixture correction: the explanation is placed at the
+        # bound delivery's completion time (was fixed 2026-11-20,
+        # before the execute-time completion -- the R4-05 temporal
+        # relation, same correction as sub-batch D). Assertions
+        # unchanged.
+        "started_at": executed[1]["events"][0]["occurred_at"],
+        "ended_at": executed[1]["events"][0]["occurred_at"],
         "outcome": "COMPLETED",
         "understanding_confirmed": True,
     })

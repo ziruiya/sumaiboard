@@ -338,8 +338,13 @@ def make_report(contract, party, impl_items):
     s_e, b_e = post("/explanations", {
         "instance_id": instance["id"], "delivery_id": d["id"],
         "party_id": party, "method": "IN_PERSON",
-        "started_at": "2026-11-20T02:00:00Z",
-        "ended_at": "2026-11-20T02:30:00Z",
+        # R4-H fixture correction: the explanation is placed at the
+        # bound delivery's completion time (was fixed 2026-11-20,
+        # before the execute-time completion -- the R4-05 temporal
+        # relation, same correction as sub-batch D). Assertions
+        # unchanged.
+        "started_at": d["events"][0]["occurred_at"],
+        "ended_at": d["events"][0]["occurred_at"],
         "outcome": "COMPLETED", "understanding_confirmed": True,
     })
     assert s_e == 201, (s_e, b_e)
@@ -409,8 +414,13 @@ def required_set_persistence():
     s_e, b_e = post("/explanations", {
         "instance_id": inst["id"], "delivery_id": d["id"],
         "party_id": party, "method": "IN_PERSON",
-        "started_at": "2026-11-20T02:00:00Z",
-        "ended_at": "2026-11-20T02:30:00Z",
+        # R4-H fixture correction: the explanation is placed at the
+        # bound delivery's completion time (was fixed 2026-11-20,
+        # before the execute-time completion -- the R4-05 temporal
+        # relation, same correction as sub-batch D). Assertions
+        # unchanged.
+        "started_at": d["events"][0]["occurred_at"],
+        "ended_at": d["events"][0]["occurred_at"],
         "outcome": "COMPLETED", "understanding_confirmed": True,
     })
     assert s_e == 201, (s_e, b_e)
@@ -530,8 +540,14 @@ def required_set_indeterminacy():
         s_e, b_e = post("/explanations", {
             "instance_id": inst_id, "delivery_id": d["id"],
             "party_id": party, "method": "IN_PERSON",
-            "started_at": "2026-11-20T02:00:00Z",
-            "ended_at": "2026-11-20T02:30:00Z",
+            # R4-H fixture correction: explanation at the bound
+            # delivery's completion time (was fixed 2026-11-20, before
+            # the execute-time completion -- R4-05 temporal relation),
+            # so the ONLY remaining validity question here is the
+            # required-set check, as this case intends. Assertions
+            # unchanged.
+            "started_at": d["events"][0]["occurred_at"],
+            "ended_at": d["events"][0]["occurred_at"],
             "outcome": "COMPLETED", "understanding_confirmed": True,
         })
         assert s_e == 201, (s_e, b_e)

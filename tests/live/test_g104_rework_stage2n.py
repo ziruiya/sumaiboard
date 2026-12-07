@@ -22,6 +22,7 @@ GPT R3 ruling (SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R3-20261207 s2.4):
 """
 import json
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import g104harness as h
 
@@ -159,6 +160,49 @@ _, _, rep_ver = h.ensure_active_template(manager, executive, REPORT)
 evf, ev_sha = h.make_stored_file("stage2n-evidence")
 
 # ---------------------------------------------------------------------------
+# R4-H fixture self-sufficiency (canonical-order landscape): earlier
+# suites in the canonical sequence (stage2h, stage2l) already register
+# LQ-02 versions whose latest effective_from is 2026-11-20T15:00:00Z,
+# so this suite's original absolute timeline (CONFIRMED from
+# 2026-09-01) is rejected by the product's monotonic version rule and
+# its confirmed period no longer exists. The scenario is therefore
+# re-anchored relative to the inherited landscape: read the current
+# latest LQ-02 version, open a fresh UNRESOLVED (unconfirmed) period
+# after it, and lay out every scenario instant as a day offset from
+# that anchor, preserving the original relative layout (unconfirmed
+# period opens at anchor+0d, historical fact at anchor+10d, backdate
+# attempt at anchor+1d, CONFIRMED at anchor+32d, corrections and
+# reviews at the same relative offsets as the original
+# 2026-08/09..12 timeline). Check names keep their original date
+# labels as scenario identifiers; assertions unchanged.
+# ---------------------------------------------------------------------------
+_s, _vers = get("/legal-confirmations/LQ-02/versions")
+assert _s == 200 and isinstance(_vers, list), (_s, _vers)
+_eff = [v["effective_from"] for v in _vers if v.get("effective_from")]
+if _eff:
+    _latest = datetime.fromisoformat(max(_eff).replace("Z", "+00:00"))
+    _anchor = (_latest + timedelta(days=11)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+else:
+    _anchor = datetime(2026, 7, 22, tzinfo=timezone.utc)
+
+
+def D(days, hh=0):
+    """Scenario instant `days` (+hh hours) after the R4-H anchor."""
+    return (_anchor + timedelta(days=days, hours=hh)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def DS(days, hh=0):
+    """D() in the naive 'YYYY-MM-DD HH:MM:SS' SQL literal shape."""
+    return (_anchor + timedelta(days=days, hours=hh)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+
+
+s, b = set_lq("UNRESOLVED", D(0))
+assert s in (200, 201), (s, b)
+
+# ---------------------------------------------------------------------------
 # R4-03-01 (R3-M20-01): GPT retroactivity counterexample. The 2026-08-10
 # PHONE explanation sat in an unconfirmed period (recorded INCOMPLETE --
 # the only form such a historical explanation can take). An ordinary
@@ -166,24 +210,24 @@ evf, ev_sha = h.make_stored_file("stage2n-evidence")
 # fact, and the historical explanation must not obtain CONFIRMED.
 # ---------------------------------------------------------------------------
 inst1, _c1, party1 = make_instance("R403-01", CHANGE, chg_ver)
-s, b = explain(inst1, party1, "2026-08-10T10:00:00Z")
+s, b = explain(inst1, party1, D(10, 10))
 h.check("R4-03-01 PHONE change explanation before any LQ-02 confirmation "
         "is rejected (guard)", is_client_error(s), repr((s, b)))
-s, inc1 = explain(inst1, party1, "2026-08-10T10:00:00Z", outcome="INCOMPLETE")
+s, inc1 = explain(inst1, party1, D(10, 10), outcome="INCOMPLETE")
 h.check("R4-03-01 unconfirmed-period PHONE explanation is recorded "
         "INCOMPLETE (guard)", s == 201, repr((s, inc1)))
-s, b = set_lq("CONFIRMED", "2026-08-01T00:00:00Z")
+s, b = set_lq("CONFIRMED", D(1))
 h.check("R4-03-01 ordinary CONFIRMED backdated over an already-recorded "
         "unconfirmed historical fact is rejected",
         is_client_error(s), repr((s, b)))
-s, b = set_lq("CONFIRMED", "2026-09-01T00:00:00Z")
+s, b = set_lq("CONFIRMED", D(32))
 h.check("R4-03-01 CONFIRMED effective after the recorded historical fact "
         "is registered (guard)", s in (200, 201), repr((s, b)))
 h.check("R4-03-01 at-query 2026-08-15 is not upgraded to CONFIRMED by "
         "the later ordinary confirmation",
-        at_status("2026-08-15T00:00:00Z") != "CONFIRMED",
-        repr(at_status("2026-08-15T00:00:00Z")))
-s, b = explain(inst1, party1, "2026-08-10T10:00:00Z")
+        at_status(D(15)) != "CONFIRMED",
+        repr(at_status(D(15))))
+s, b = explain(inst1, party1, D(10, 10))
 h.check("R4-03-01 re-registering the 2026-08-10 historical explanation "
         "does not obtain COMPLETED", is_client_error(s), repr((s, b)))
 
@@ -193,18 +237,18 @@ h.check("R4-03-01 re-registering the 2026-08-10 historical explanation "
 # NEW historical COMPLETED registrations inside that interval, while
 # facts outside the corrected interval keep their judgement.
 # ---------------------------------------------------------------------------
-s, b = correct("LQ-02", "2026-09-01T00:00:00Z", "2026-11-01T00:00:00Z")
+s, b = correct("LQ-02", D(32), D(93))
 h.check("R4-03-02 correction fact for 2026-09-01..2026-11-01 is "
         "registered (guard)", s == 201, repr((s, b)))
 h.check("R4-03-02 at-query inside the corrected interval no longer "
         "returns CONFIRMED",
-        at_status("2026-10-15T00:00:00Z") != "CONFIRMED",
-        repr(at_status("2026-10-15T00:00:00Z")))
+        at_status(D(76)) != "CONFIRMED",
+        repr(at_status(D(76))))
 inst2, _c2, party2 = make_instance("R403-02", CHANGE, chg_ver)
-s, b = explain(inst2, party2, "2026-10-10T10:00:00Z")
+s, b = explain(inst2, party2, D(71, 10))
 h.check("R4-03-02 new historical COMPLETED inside the corrected "
         "interval is rejected", is_client_error(s), repr((s, b)))
-s, b = explain(inst2, party2, "2026-11-15T10:00:00Z")
+s, b = explain(inst2, party2, D(107, 10))
 h.check("R4-03-02 COMPLETED outside the corrected interval still "
         "completes under the CONFIRMED version (guard)",
         s == 201 and b.get("outcome") == "COMPLETED", repr((s, b)))
@@ -215,21 +259,21 @@ h.check("R4-03-02 COMPLETED outside the corrected interval still "
 # its historical COMPLETED row itself is preserved.
 # ---------------------------------------------------------------------------
 inst3, contract3, party3 = make_instance("R403-03", CHANGE, chg_ver)
-d3 = manual_delivery(inst3, party3, "2026-11-15T09:00:00Z")
+d3 = manual_delivery(inst3, party3, D(107, 9))
 mat_file3, _ = h.make_stored_file(
     "stage2n-materials-03",
     json.dumps(inst3["content_snapshot"], sort_keys=True,
                ensure_ascii=False).encode(), "application/json")
-s, expl3 = explain(inst3, party3, "2026-11-15T10:00:00Z",
+s, expl3 = explain(inst3, party3, D(107, 10),
                    delivery_id=d3["id"],
                    materials_content_hash=inst3["content_hash"],
                    materials_evidence_file_id=mat_file3)
 h.check("R4-03-03 setup bound PHONE explanation completes",
         s == 201 and expl3.get("outcome") == "COMPLETED", repr((s, expl3)))
 h.check("R4-03-03 derived qualification holds before the correction "
-        "(guard)", ready(contract3, "2026-12-01T00:00:00Z") is True,
-        repr(ready(contract3, "2026-12-01T00:00:00Z")))
-s, b = correct("LQ-02", "2026-11-10T00:00:00Z", "2026-11-20T00:00:00Z")
+        "(guard)", ready(contract3, D(123)) is True,
+        repr(ready(contract3, D(123))))
+s, b = correct("LQ-02", D(102), D(112))
 h.check("R4-03-03 correction covering the explanation is registered "
         "(guard)", s == 201, repr((s, b)))
 mine = [t for t in tasks_of("LQ-02")
@@ -239,8 +283,8 @@ h.check("R4-03-03 an OPEN correction task is produced for the "
         len(mine) == 1 and mine[0]["status"] == "OPEN", repr(mine))
 h.check("R4-03-03 explanation with an OPEN correction task no longer "
         "participates in derived qualification",
-        ready(contract3, "2026-12-01T00:00:00Z") is False,
-        repr(ready(contract3, "2026-12-01T00:00:00Z")))
+        ready(contract3, D(123)) is False,
+        repr(ready(contract3, D(123))))
 s, rows = get(f"/explanations?instance_id={inst3['id']}")
 kept = [r for r in rows if r.get("id") == expl3["id"]] \
     if s == 200 and isinstance(rows, list) else []
@@ -255,12 +299,12 @@ h.check("R4-03-03 the historical COMPLETED row itself is preserved "
 # compliance effect of a completed one.
 # ---------------------------------------------------------------------------
 inst4, contract4, party4 = make_instance("R403-04a", CHANGE, chg_ver)
-d4 = manual_delivery(inst4, party4, "2026-08-12T09:00:00Z")
+d4 = manual_delivery(inst4, party4, D(12, 9))
 mat_file, _ = h.make_stored_file(
     "stage2n-materials",
     json.dumps(inst4["content_snapshot"], sort_keys=True,
                ensure_ascii=False).encode(), "application/json")
-s, inc4 = explain(inst4, party4, "2026-08-12T10:00:00Z",
+s, inc4 = explain(inst4, party4, D(12, 10),
                   outcome="INCOMPLETE", delivery_id=d4["id"],
                   materials_content_hash=inst4["content_hash"],
                   materials_evidence_file_id=mat_file)
@@ -268,33 +312,33 @@ h.check("R4-03-04 setup historical INCOMPLETE bound to its delivery is "
         "recorded (guard)", s == 201, repr((s, inc4)))
 h.check("R4-03-04 unconfirmed-period explanation does not qualify "
         "before review (guard)",
-        ready(contract4, "2026-12-01T00:00:00Z") is False,
-        repr(ready(contract4, "2026-12-01T00:00:00Z")))
+        ready(contract4, D(123)) is False,
+        repr(ready(contract4, D(123))))
 s, b = review("LQ-02", inc4["id"], "LEGITIMATE")
 h.check("R4-03-04 LEGITIMATE historical review is registered (guard)",
         s == 201, repr((s, b)))
 h.check("R4-03-04 LEGITIMATE historical review legitimises the "
         "explanation for derived qualification",
-        ready(contract4, "2026-12-01T00:00:00Z") is True,
-        repr(ready(contract4, "2026-12-01T00:00:00Z")))
+        ready(contract4, D(123)) is True,
+        repr(ready(contract4, D(123))))
 
 inst5, contract5, party5 = make_instance("R403-04b", CHANGE, chg_ver)
 d5 = hand_delivery(inst5, party5)
-s, expl5 = explain(inst5, party5, "2026-12-05T10:00:00Z",
+s, expl5 = explain(inst5, party5, D(127, 10),
                    delivery_id=d5["id"])
 h.check("R4-03-04 setup bound PHONE explanation completes in the "
         "CONFIRMED interval (guard)",
         s == 201 and expl5.get("outcome") == "COMPLETED", repr((s, expl5)))
 h.check("R4-03-04 derived qualification holds before the adverse "
-        "review (guard)", ready(contract5, "2026-12-10T00:00:00Z") is True,
-        repr(ready(contract5, "2026-12-10T00:00:00Z")))
+        "review (guard)", ready(contract5, D(132)) is True,
+        repr(ready(contract5, D(132))))
 s, b = review("LQ-02", expl5["id"], "NOT_LEGITIMATE")
 h.check("R4-03-04 NOT_LEGITIMATE historical review is registered "
         "(guard)", s == 201, repr((s, b)))
 h.check("R4-03-04 NOT_LEGITIMATE review withdraws the explanation's "
         "derived qualification",
-        ready(contract5, "2026-12-10T00:00:00Z") is False,
-        repr(ready(contract5, "2026-12-10T00:00:00Z")))
+        ready(contract5, D(132)) is False,
+        repr(ready(contract5, D(132))))
 
 # ---------------------------------------------------------------------------
 # R4-04-05 (R3-M20-03): the correction affected-scan is bound by the
@@ -306,7 +350,7 @@ h.check("R4-03-04 NOT_LEGITIMATE review withdraws the explanation's "
 # version-associated explanation in the same correction flow is.
 # ---------------------------------------------------------------------------
 before_lq02 = {int(t["explanation_record_id"]) for t in tasks_of("LQ-02")}
-s, b = correct("LQ-77", "2026-09-01T00:00:00Z", "2026-12-31T00:00:00Z")
+s, b = correct("LQ-77", D(32), D(153))
 h.check("R4-04-05 correction fact under another LQ is registered "
         "(guard)", s == 201, repr((s, b)))
 h.check("R4-04-05 correction under LQ-77 creates no tasks at all",
@@ -323,19 +367,19 @@ h.sql("INSERT INTO explanation_records (tenant_id, instance_id, "
       "started_at, ended_at, outcome, understanding_confirmed, "
       "recorded_by, created_by, updated_by) VALUES (1, "
       f"{int(inst6['id'])}, {int(party6)}, 2, 'PHONE', "
-      f"'{h.sql_escape(conds_json)}', '2026-08-20 10:00:00', "
-      "'2026-08-20 10:00:00', 'COMPLETED', 1, 2, 2, 2)")
+      f"'{h.sql_escape(conds_json)}', '{DS(20, 10)}', "
+      f"'{DS(20, 10)}', 'COMPLETED', 1, 2, 2, 2)")
 legacy_id = int(h.sql(
     "SELECT id FROM explanation_records WHERE tenant_id=1 AND "
     f"instance_id={int(inst6['id'])} AND outcome='COMPLETED'"))
-s, b = correct("LQ-02", "2026-08-15T00:00:00Z", "2026-08-25T00:00:00Z")
+s, b = correct("LQ-02", D(15), D(25))
 h.check("R4-04-05 correction over the legacy period is registered "
         "(guard)", s == 201, repr((s, b)))
 swept = [t for t in tasks_of("LQ-02")
          if int(t["explanation_record_id"]) == legacy_id]
 h.check("R4-04-05 legacy explanation with no LQ version association "
         "is not swept into correction tasks", swept == [], repr(swept))
-s, b = correct("LQ-02", "2026-12-01T00:00:00Z", "2026-12-31T00:00:00Z")
+s, b = correct("LQ-02", D(123), D(153))
 h.check("R4-04-05 correction over the version-associated period is "
         "registered (guard)", s == 201, repr((s, b)))
 swept5 = [t for t in tasks_of("LQ-02")
@@ -352,7 +396,7 @@ h.check("R4-04-05 version-associated explanation is swept into an "
 # and take no effect; a correctly bound review still registers.
 # ---------------------------------------------------------------------------
 inst7, _c7, party7 = make_instance("R404-06a", CHANGE, chg_ver)
-s, inc7 = explain(inst7, party7, "2026-08-18T10:00:00Z",
+s, inc7 = explain(inst7, party7, D(18, 10),
                   outcome="INCOMPLETE")
 h.check("R4-04-06 setup governed historical INCOMPLETE is recorded "
         "(guard)", s == 201, repr((s, inc7)))
@@ -361,7 +405,7 @@ h.check("R4-04-06 historical review under a non-governing LQ is "
         "refused", is_client_error(s), repr((s, b)))
 
 inst8, _c8, party8 = make_instance("R404-06b", REPORT, rep_ver)
-s, expl8 = explain(inst8, party8, "2026-11-15T10:00:00Z")
+s, expl8 = explain(inst8, party8, D(107, 10))
 h.check("R4-04-06 setup report PHONE explanation completes (guard)",
         s == 201, repr((s, expl8)))
 s, b = review("LQ-02", expl8["id"], "LEGITIMATE")
@@ -370,7 +414,7 @@ h.check("R4-04-06 historical review of a non-governed category "
         repr((s, b)))
 
 inst9, _c9, party9 = make_instance("R404-06c", INITIAL, init_ver)
-s, expl9 = explain(inst9, party9, "2026-11-15T10:00:00Z",
+s, expl9 = explain(inst9, party9, D(107, 10),
                    method="IN_PERSON")
 h.check("R4-04-06 setup in-person initial explanation completes "
         "(guard)", s == 201, repr((s, expl9)))
@@ -380,7 +424,7 @@ h.check("R4-04-06 historical review of a non-governed category "
         is_client_error(s), repr((s, b)))
 
 inst10, _c10, party10 = make_instance("R404-06d", CHANGE, chg_ver)
-s, inc10 = explain(inst10, party10, "2026-08-19T10:00:00Z",
+s, inc10 = explain(inst10, party10, D(19, 10),
                    outcome="INCOMPLETE")
 h.check("R4-04-06 setup governed historical INCOMPLETE is recorded "
         "(guard)", s == 201, repr((s, inc10)))
