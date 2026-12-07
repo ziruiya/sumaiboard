@@ -414,7 +414,8 @@ def financial_bridge(contract, party, wrong_version):
         return any(isinstance(it, dict) and it.get("item_key")
                    for it in (row.get("items") or []))
 
-    if not any(has_item_keys(r) for r in bases):
+    latest = max(bases, key=lambda r: (r["version"], r["id"]), default=None)
+    if latest is None or not has_item_keys(latest):
         register_fs_baseline([
             {"item_key": "item1", "label": "item1", "item_kind": "DOCUMENT_ITEM"},
             {"item_key": "item2", "label": "item2", "item_kind": "DOCUMENT_ITEM"},
