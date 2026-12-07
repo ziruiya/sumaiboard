@@ -380,6 +380,49 @@ def financial_bridge(contract, party, wrong_version):
     expect(executive, f"/instances/{instance['id']}/accept-historical-confirm", {},
            422, "intake_kind")
     setup(executive, f"/instances/{instance['id']}/second-confirm", {}, 200)
+    # R3 final-regression root cause (2026-12-07, disclosed): the E1
+    # binding stores the ACTUAL 03-generated snapshot ({title, headers,
+    # rows} -- no statutory items map), so Gate 2 legitimately blocks
+    # ISSUE while a confirmed FINANCIAL_STATEMENT baseline with item_keys
+    # is ACTIVE (e.g. the v1 baseline the harness ensure_active_template
+    # creates when an earlier suite runs first). The A1-era fixture only
+    # passed because it fabricated item coverage in the snapshot. This
+    # fixture now establishes its class-baseline landscape explicitly
+    # and proves both directions instead of depending on ambient state:
+    # blocked under an item-bearing baseline, issued under a baseline
+    # whose class carries no required items.
+    def register_fs_baseline(items):
+        ver_num = h.next_baseline_version("FINANCIAL_STATEMENT")
+        s, base = manager.call("POST", f"{h.G104}/baselines", {
+            "legal_class": "FINANCIAL_STATEMENT",
+            "law_source_ref": f"A1-BRIDGE-v{ver_num}"[:32],
+            "items": items,
+            "version": ver_num,
+            "effective_from": "2025-01-01",
+        })
+        assert s == 201, (s, base)
+        sc, _ = executive.call(
+            "POST", f"{h.G104}/baselines/{base['id']}/confirm", {})
+        assert sc == 200, sc
+        return base["id"]
+
+    s, bases = manager.call(
+        "GET", f"{h.G104}/baselines?legal_class=FINANCIAL_STATEMENT&status=ACTIVE")
+    assert s == 200, (s, bases)
+
+    def has_item_keys(row):
+        return any(isinstance(it, dict) and it.get("item_key")
+                   for it in (row.get("items") or []))
+
+    if not any(has_item_keys(r) for r in bases):
+        register_fs_baseline([
+            {"item_key": "item1", "label": "item1", "item_kind": "DOCUMENT_ITEM"},
+            {"item_key": "item2", "label": "item2", "item_kind": "DOCUMENT_ITEM"},
+            {"item_key": "item3", "label": "item3", "item_kind": "DOCUMENT_ITEM"},
+        ])
+    expect(manager, f"/instances/{instance['id']}/issue", {"fact_date": "2026-02-01"},
+           422, "DC-09/DC-13")
+    register_fs_baseline([])
     expect(manager, f"/instances/{instance['id']}/issue", {"fact_date": "2026-02-01"}, 200)
 
 
