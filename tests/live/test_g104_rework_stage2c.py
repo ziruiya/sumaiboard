@@ -255,7 +255,11 @@ def explanation():
 def precision_comparison():
     for material_at, conclusion_at, precision, expected in (
         ("2026-11-20", "2026-11-21", "DATE", True),
-        ("2026-11-20", "2026-11-20T15:00:00Z", "DATETIME", False),
+        # R4-01 (M27 residual): the DATE material day is the JST natural
+        # day [2026-11-19T15:00Z, 2026-11-20T15:00Z), so it fully
+        # precedes a conclusion instant at its JST day end. The pre-R4
+        # expectation (False) encoded the old UTC-midnight day boundary.
+        ("2026-11-20", "2026-11-20T15:00:00Z", "DATETIME", True),
         ("2026-11-20T10:00:00Z", "2026-11-20", "DATE", False),
         ("2026-11-20T10:00:00Z", "2026-11-20T15:00:00Z", "DATETIME", True),
         ("2026-11-20T15:00:00Z", "2026-11-20T15:00:00Z", "DATETIME", False),

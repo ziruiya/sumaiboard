@@ -260,7 +260,11 @@ def _check_date(value, field):
 # DATE: statutory DATE fields keep their literal calendar date (no conversion);
 #   _as_date() may only be used for DATE-typed values.
 # INSTANT: precise ordering comparisons use the UTC axis (_fact_interval /
-#   _fact_before, STAGE0-M19 precision intervals unchanged).
+#   _fact_before, STAGE0-M19 precision intervals). R4-01 (M27 residual):
+#   a DATE-precision fact denotes the JST (Asia/Tokyo) natural day, so on
+#   the UTC axis its interval is [D-1 15:00Z, D 15:00Z) -- the D-1 naive
+#   DATETIME = UTC contract must NOT be extended to statutory DATE day
+#   boundaries (GPT R3 ruling, M27 PARTIAL).
 # REGISTRATION: DATETIME columns store naive UTC. Server stamps use _now_utc();
 #   external strings with an explicit offset are converted to UTC, and a naive
 #   string denotes UTC under the declared contract of this API (the API
@@ -321,11 +325,17 @@ def _check_fact_time(value, field):
 
 def _fact_interval(fact):
     # The day is half-open. An exact timestamp is a single instant.
-    day = fact.toordinal()
     if isinstance(fact, datetime):
+        day = fact.toordinal()
         point = (day, fact.hour, fact.minute, fact.second, fact.microsecond)
         return point, point
-    return (day, 0, 0, 0, 0), (day + 1, 0, 0, 0, 0)
+    # R4-01: a DATE fact is the JST natural day of that literal date:
+    # [D 00:00 JST, D+1 00:00 JST) == [D-1 15:00Z, D 15:00Z) on the UTC
+    # axis. Previously the day was placed at UTC midnight, which let an
+    # instant early in the JST day (e.g. 2026-11-19T16:00Z = 2026-11-20
+    # 01:00 JST) appear strictly before a DATE fact of the same JST day.
+    day = fact.toordinal()
+    return (day - 1, 15, 0, 0, 0), (day, 15, 0, 0, 0)
 
 
 def _fact_before(left, right, *, inclusive=False):
@@ -4486,7 +4496,23 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         return out
 
     def exemption_valid_at(db, party_id, when):
-        when_dt = _check_datetime(when, "when")
+        # R4-01: a DATE-precision 'when' denotes the whole JST natural
+        # day, so the exemption must cover [day_start, day_end) entirely
+        # on the UTC axis -- a point check inside the day would credit
+        # exemptions that begin or end part-way through the JST day.
+        # A DATETIME 'when' keeps the original point semantics.
+        if when is None:
+            return False
+        if type(when) is date:
+            day_start = (datetime(when.year, when.month, when.day)
+                         - timedelta(hours=9))
+            day_end = day_start + timedelta(days=1)
+            range_sql = "AND valid_from<=? AND (valid_to IS NULL OR valid_to>=?)"
+            range_params = (day_start, day_end)
+        else:
+            when_dt = _check_datetime(when, "when")
+            range_sql = "AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)"
+            range_params = (when_dt, when_dt)
         rows = db.execute(
             """SELECT legal_basis, entrustor_category, qualification_evidence
                FROM explanation_exemptions
@@ -4497,9 +4523,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                  AND (end_kind IS NULL OR end_kind IN ('EXPIRY_NATURAL', 'FUTURE_REVOCATION'))
                  AND (status <> 'ENDED' OR valid_to IS NOT NULL)
                  AND valid_from IS NOT NULL
-                 AND valid_from<=?
-                 AND (valid_to IS NULL OR valid_to>?)""",
-            (TENANT_ID, party_id, when_dt, when_dt),
+                 """ + range_sql,
+            (TENANT_ID, party_id) + range_params,
         ).fetchall()
         for exemption in rows:
             try:
@@ -4705,13 +4730,34 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if values["outcome"] == "COMPLETED":
                 if values["method"] == "PHONE":
                     if inst["document_type"] == "EXPLANATION_CHANGE":
-                        if isinstance(ended, datetime):
-                            fact_dt = ended
-                        elif ended is not None:
-                            fact_dt = datetime(ended.year, ended.month, ended.day)
+                        if type(ended) is date:
+                            # R4-01: a DATE-precision completion denotes
+                            # the whole JST natural day; LQ-02 must be
+                            # CONFIRMED for that entire day, not merely
+                            # at its UTC-midnight point.
+                            day_start = (datetime(ended.year, ended.month,
+                                                  ended.day)
+                                         - timedelta(hours=9))
+                            day_end = day_start + timedelta(days=1)
+                            version = lq_version_at(db, "LQ-02", day_start)
+                            eff_to = (version["effective_to"]
+                                      if version is not None else None)
+                            if isinstance(eff_to, str):
+                                eff_to = _check_datetime(eff_to, "effective_to")
+                            lq_ok = (
+                                version is not None
+                                and version["status"] == "CONFIRMED"
+                                and (eff_to is None or eff_to >= day_end)
+                            )
                         else:
-                            fact_dt = started_at if started_at is not None else _now_utc()
-                        if lq_status_at(db, "LQ-02", fact_dt)[0] != "CONFIRMED":
+                            if isinstance(ended, datetime):
+                                fact_dt = ended
+                            elif ended is not None:
+                                fact_dt = datetime(ended.year, ended.month, ended.day)
+                            else:
+                                fact_dt = started_at if started_at is not None else _now_utc()
+                            lq_ok = lq_status_at(db, "LQ-02", fact_dt)[0] == "CONFIRMED"
+                        if not lq_ok:
                             reject_audit(
                                 actor, "g104.explanation.rejected",
                                 "document_instances", inst["id"],
@@ -5214,7 +5260,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ):
                 return {"compliant": True, "branch": "A", "instance_id": inst["id"]}
 
-        if statutory_recipients_exempt(db, contract, fact_at):
+        if statutory_recipients_exempt(
+            db, contract,
+            conclusion_time if conclusion_time is not None else fact_at,
+        ):
             return {"compliant": True, "branch": "B"}
 
         if ce["event_kind"] == "CHANGE" and unique_source:
