@@ -5314,9 +5314,21 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if new_valid_to is not None:
                     invalid("ORIGINAL_ERROR に valid_to は指定できません")
             elif kind == "EXPIRY_NATURAL":
+                # R4-09 (R3-COV02-M06-01): natural expiry must rest on
+                # the valid_to predetermined at confirmation time. A
+                # record confirmed with valid_to=None has no established
+                # end fact, so the caller may not back-fill a past
+                # valid_to in this call and present it as a natural
+                # expiry; this route carries no formal verification /
+                # evidence binding for an independently verified expiry
+                # fact either. Predetermine valid_to at confirmation,
+                # or use FUTURE_REVOCATION / ORIGINAL_ERROR instead.
+                if existing_end is None:
+                    invalid("自然満了は確認時に既定された valid_to に基づく必要があります"
+                            "（valid_to 未設定の免除は自然満了できません）")
                 cutoff = existing_end if new_valid_to is None else new_valid_to
-                if (cutoff is None or cutoff > now or cutoff <= ex["valid_from"]
-                        or (existing_end is not None and cutoff != existing_end)):
+                if (cutoff > now or cutoff <= ex["valid_from"]
+                        or cutoff != existing_end):
                     invalid("自然満了の valid_to は既定の満了時点である必要があります")
                 patch["valid_to"] = cutoff
             else:
