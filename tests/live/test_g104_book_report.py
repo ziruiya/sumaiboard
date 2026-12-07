@@ -360,8 +360,11 @@ s_exrep, _ = manager.call("POST", f"{h.G104}/explanations", {
     "delivery_id": d_rep["id"],
     "party_id": p_rep,
     "method": "IN_PERSON",
-    "started_at": "2026-11-20T02:00:00Z",
-    "ended_at": "2026-11-20T02:30:00Z",
+    # R4-05 fixture correction (disclosed): the explanation is placed
+    # at the bound delivery's completion time instead of 2026-11-20,
+    # which preceded that completion (post-hoc splice shape).
+    "started_at": d_rep["events"][0]["occurred_at"],
+    "ended_at": d_rep["events"][0]["occurred_at"],
     "outcome": "COMPLETED",
     "understanding_confirmed": True,
 })
@@ -501,8 +504,11 @@ def _issue_deliver_explain_report(doc_type, v_id, cid, pid, ps, pe):
         "delivery_id": d["id"],
         "party_id": pid,
         "method": "IN_PERSON",
-        "started_at": "2026-11-20T02:00:00Z",
-        "ended_at": "2026-11-20T02:30:00Z",
+        # R4-05 fixture correction (disclosed): explanation at the
+        # bound delivery's completion time (was 2026-11-20, before
+        # that completion -- post-hoc splice shape).
+        "started_at": d["events"][0]["occurred_at"],
+        "ended_at": d["events"][0]["occurred_at"],
         "outcome": "COMPLETED",
         "understanding_confirmed": True,
     })

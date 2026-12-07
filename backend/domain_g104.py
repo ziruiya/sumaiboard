@@ -348,6 +348,19 @@ def _fact_before(left, right, *, inclusive=False):
     return upper < lower
 
 
+def _fact_not_after(left, right):
+    # R4-05: left is provably not after right when the latest instant
+    # left can denote does not exceed the latest instant right can
+    # denote. For exact timestamps this is plain <=; for a DATE right
+    # (the whole JST natural day, R4-01) a left inside that day is not
+    # after it, and a left on a later day is.
+    if left is None or right is None:
+        return False
+    _, left_upper = _fact_interval(left)
+    _, right_upper = _fact_interval(right)
+    return left_upper <= right_upper
+
+
 def _now_utc():
     return datetime.utcnow()
 
@@ -3684,6 +3697,42 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             return [e for e in live_events if int(e["id"]) in verified_ids]
         return []
 
+    def _delivery_completion_fact(db, delivery, *, fact_filter=None):
+        """R4-05: the fact time at which this delivery's trusted
+        completion event set became satisfied, or None. EMAIL_SEND
+        completes at its RECORD_COMPLETED event; HAND / PAPER_MAIL at
+        DELIVERED_BASIS; MEDIA at the later of RECORD_COMPLETED and
+        (RECEIPT_CONFIRMED or DELIVERED_BASIS). Only trusted events
+        (the same set delivery_completed consumes) count, and only
+        events passing fact_filter, so the completion time and the
+        completion judgement can never disagree."""
+        method = delivery["method"]
+        if method not in ("EMAIL_SEND", "MEDIA", "HAND", "PAPER_MAIL"):
+            return None
+        events = []
+        for event in _trusted_completion_events(db, delivery):
+            raw = event["occurred_at"] or event["occurred_on"]
+            if raw is None:
+                continue
+            fact = _check_fact_time(raw, "occurred_at")
+            if fact_filter is not None and not fact_filter(fact):
+                continue
+            events.append((fact, event["event_type"]))
+        events.sort(key=lambda pair: _fact_interval(pair[0]))
+        seen = set()
+        for fact, event_type in events:
+            seen.add(event_type)
+            if method == "EMAIL_SEND" and "RECORD_COMPLETED" in seen:
+                return fact
+            if method in ("HAND", "PAPER_MAIL") \
+                    and "DELIVERED_BASIS" in seen:
+                return fact
+            if method == "MEDIA" and "RECORD_COMPLETED" in seen and (
+                "RECEIPT_CONFIRMED" in seen or "DELIVERED_BASIS" in seen
+            ):
+                return fact
+        return None
+
     def delivery_completed(db, delivery, *, events=None, fact_filter=None):
         inst = db.execute(
             """SELECT id, recipient_party_id, package_hash, document_type
@@ -5378,8 +5427,44 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             delivery = _bound_delivery_for_explanation(db, inst, record)
             if delivery is None:
                 continue
-            if delivery_completed(db, delivery, fact_filter=fact_filter):
-                return True
+            if not delivery_completed(db, delivery, fact_filter=fact_filter):
+                continue
+            # R4-05 (R3-R2-02-01): the bound delivery and the
+            # explanation must ALSO satisfy the real temporal relation
+            # the explanation method requires; each fact merely
+            # preceding the evaluation instant is not a fact chain.
+            #   IT_REMOTE: materials_sent_beforehand -- the delivery
+            #     must complete strictly before the explanation begins
+            #     (started_at when recorded, otherwise its end); a
+            #     delivery during or after the explanation never
+            #     cures the beforehand condition.
+            #   IN_PERSON / PHONE: the delivery must complete no later
+            #     than the explanation end; a delivery completed after
+            #     the explanation ended cannot be spliced into the
+            #     earlier explanation fact.
+            # Registration time is not a fact time: an honestly
+            # back-registered explanation whose truthful fact times
+            # satisfy the relation above keeps its qualification.
+            completion_fact = _delivery_completion_fact(
+                db, delivery, fact_filter=fact_filter)
+            if completion_fact is None:
+                continue
+            ended_fact = record["ended_at"] or record["ended_on"]
+            if ended_fact is not None and not isinstance(
+                ended_fact, (datetime, date)
+            ):
+                ended_fact = _check_fact_time(ended_fact, "ended_at")
+            if record["method"] == "IT_REMOTE":
+                begin_fact = record["started_at"] or ended_fact
+                if begin_fact is not None and not isinstance(
+                    begin_fact, (datetime, date)
+                ):
+                    begin_fact = _check_fact_time(begin_fact, "started_at")
+                if not _fact_before(completion_fact, begin_fact):
+                    continue
+            elif not _fact_not_after(completion_fact, ended_fact):
+                continue
+            return True
         return False
 
     def _check_expl_ready(db, contract_id, at_dt, proposed_hash=None):
@@ -7091,23 +7176,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         if child is not None:
             reasons.append("後続版に差し替えられているため最新（chain head）ではありません")
 
-        delivs = db.execute(
-            """SELECT * FROM document_deliveries
-               WHERE tenant_id=? AND instance_id=? ORDER BY id""",
-            (TENANT_ID, inst["id"]),
-        ).fetchall()
-        if not any(delivery_completed(db, d) for d in delivs):
-            reasons.append("完了した交付（delivery_completed）が存在しません")
-
-        expl = db.execute(
-            """SELECT id FROM explanation_records
-               WHERE tenant_id=? AND instance_id=?
-                 AND outcome='COMPLETED' AND understanding_confirmed=1
-               ORDER BY id DESC LIMIT 1""",
-            (TENANT_ID, inst["id"]),
-        ).fetchone()
-        if expl is None:
-            reasons.append("完了した報告説明記録（outcome=COMPLETED）が存在しません")
+        # R4-05 (R3-R2-02-01 / COV02-M01): report validity consumes
+        # the SAME fact-chain predicate as expl-ready / expl-compliant
+        # (_explanation_and_delivery_at): a bound, completed delivery
+        # whose completion satisfies the explanation method's real
+        # temporal relation to a COMPLETED explanation of this very
+        # instance. The former independent existence path (any
+        # completed delivery + any COMPLETED explanation, unrelated
+        # to each other and to their fact times) is removed.
+        if not _explanation_and_delivery_at(
+            db, inst, lambda fact: fact is not None
+        ):
+            reasons.append(
+                "完了した交付に紐付き、その時間関係を満たす完了した"
+                "報告説明（同一事実連鎖）が存在しません（R4-05）")
 
         snap = _parse_json(inst["content_snapshot"], {})
         impl_items = snap.get("implementation_items") if isinstance(snap, dict) else None

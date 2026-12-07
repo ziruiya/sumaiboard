@@ -477,8 +477,11 @@ def make_report(contract, party, impl_items, *, money=False, complaint=False):
     s_e, b_e = post("/explanations", {
         "instance_id": instance["id"], "delivery_id": d["id"],
         "party_id": party, "method": "IN_PERSON",
-        "started_at": "2026-11-20T02:00:00Z",
-        "ended_at": "2026-11-20T02:30:00Z",
+        # R4-05 fixture correction (disclosed): explanation at the
+        # bound delivery's completion time (was 2026-11-20, before
+        # that completion -- post-hoc splice shape).
+        "started_at": d["events"][0]["occurred_at"],
+        "ended_at": d["events"][0]["occurred_at"],
         "outcome": "COMPLETED", "understanding_confirmed": True,
     })
     assert s_e == 201, (s_e, b_e)

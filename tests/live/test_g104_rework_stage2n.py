@@ -93,6 +93,28 @@ def hand_delivery(inst, party):
     return d
 
 
+def manual_delivery(inst, party, at):
+    # R4-05 fixture correction (disclosed): a verified MANUAL delivery
+    # whose fact time precedes the historical explanation it will be
+    # bound to. The execute-time HAND delivery (2026-11-30T12:00Z)
+    # postdated the Aug/Nov explanation facts below, which is exactly
+    # the post-hoc splice R4-05 (R3-R2-02-01) closes; the LQ
+    # consumption assertions using these deliveries are unchanged.
+    s, d = post("/deliveries/register-manual", {
+        "instance_id": inst["id"], "method": "HAND",
+        "destination_snapshot": {"party_id": party, "address": "手交"},
+        "execution_idempotency_key": tag(), "occurred_at": at,
+        "events": [dict(event_type="DELIVERED_BASIS",
+                        evidence_file_id=evf)],
+    })
+    assert s in (200, 201), (s, d)
+    s2, b2 = post(f"/deliveries/{d['id']}/verifications", {
+        "event_id": d["events"][0]["id"], "evidence_file_id": evf,
+        "verification_result": "PASSED"})
+    assert s2 in (200, 201), (s2, b2)
+    return d
+
+
 def ready(contract, at):
     s, body = get(f"/criteria/expl-ready?contract_id={contract}&at={at}")
     assert s == 200, (s, body)
@@ -193,7 +215,7 @@ h.check("R4-03-02 COMPLETED outside the corrected interval still "
 # its historical COMPLETED row itself is preserved.
 # ---------------------------------------------------------------------------
 inst3, contract3, party3 = make_instance("R403-03", CHANGE, chg_ver)
-d3 = hand_delivery(inst3, party3)
+d3 = manual_delivery(inst3, party3, "2026-11-15T09:00:00Z")
 mat_file3, _ = h.make_stored_file(
     "stage2n-materials-03",
     json.dumps(inst3["content_snapshot"], sort_keys=True,
@@ -233,7 +255,7 @@ h.check("R4-03-03 the historical COMPLETED row itself is preserved "
 # compliance effect of a completed one.
 # ---------------------------------------------------------------------------
 inst4, contract4, party4 = make_instance("R403-04a", CHANGE, chg_ver)
-d4 = hand_delivery(inst4, party4)
+d4 = manual_delivery(inst4, party4, "2026-08-12T09:00:00Z")
 mat_file, _ = h.make_stored_file(
     "stage2n-materials",
     json.dumps(inst4["content_snapshot"], sort_keys=True,

@@ -246,8 +246,15 @@ def explanation():
     # plus a merely coexisting, unbound delivery no longer qualifies --
     # the explanation must bind that delivery as its fact chain.
     ready(contract, AFTER, False, "COV02-M02 equivalent materials alone (unbound) do not qualify")
+    # R4-05 construction correction (disclosed): GPT R3 named this very
+    # positive -- a newly registered explanation with ended_at=BEFORE
+    # bound to a HAND delivery that only completed afterwards (execute
+    # time 2026-11-30T12:00Z) -- as a post-hoc splice. The bound
+    # explanation's fact end is now the truthful 2026-11-30T12:30:00Z,
+    # after the delivery it binds; the assertion target (equivalent
+    # pre-issuance materials + bound delivery qualify) is unchanged.
     post("/explanations", fixtures.explain(inst, party, delivery_id=delivery["id"],
-                                         ended_at=BEFORE, **materials))
+                                         ended_at="2026-11-30T12:30:00Z", **materials))
     ready(contract, AFTER, True, "COV02-M02 equivalent pre-issuance materials count after issuance when bound to the delivery")
 
 
