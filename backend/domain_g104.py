@@ -255,6 +255,18 @@ def _check_date(value, field):
         invalid(f"{field} の日付が正しくありません")
 
 
+# STAGE0-M27 semantic categories for dates/instants in this module:
+# DATE: statutory DATE fields keep their literal calendar date (no conversion);
+#   _as_date() may only be used for DATE-typed values.
+# INSTANT: precise ordering comparisons use the UTC axis (_fact_interval /
+#   _fact_before, STAGE0-M19 precision intervals unchanged).
+# REGISTRATION: DATETIME columns store naive UTC. Server stamps use _now_utc();
+#   external strings with an explicit offset are converted to UTC, and a naive
+#   string denotes UTC under the declared contract of this API (the API
+#   serialises stored instants as naive UTC and clients feed those strings
+#   back) -- the meaning is fixed here, never guessed from the environment.
+# ATTRIBUTION: a business-fact DATE derived from a stored UTC DATETIME is its
+#   JST (Asia/Tokyo) calendar date -- use _jst_date() / _event_fact_date().
 def _check_datetime(value, field):
     if isinstance(value, datetime):
         dt = value
@@ -271,6 +283,28 @@ def _check_datetime(value, field):
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
+
+
+def _jst_date(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if len(value) <= 10:
+            return date.fromisoformat(value[:10])
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        value = datetime.fromisoformat(value)
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return (value + timedelta(hours=9)).date()
+    return value
+
+
+def _event_fact_date(value, precision):
+    if precision == "DATE":
+        return _as_date(value)
+    return _jst_date(value)
 
 
 def _check_fact_time(value, field):
@@ -4640,7 +4674,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "SELECT * FROM contract_terms_versions WHERE tenant_id=? AND id=? AND contract_id=?",
                 (TENANT_ID, ce["terms_version_id"], contract_id),
             ).fetchone()
-            if version is not None and _terms_cover_date(version, _as_date(fact_at)):
+            if version is not None and _terms_cover_date(
+                version, _event_fact_date(fact_at, ce["fact_precision"])
+            ):
                 terms = _parse_json(version["terms_snapshot"], {})
                 if isinstance(terms, dict) and terms:
                     terms_hash = canonical_sha256(terms)
@@ -4793,7 +4829,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 tv = get(db, "contract_terms_versions", tv_id)
                 if int(tv["contract_id"]) != int(values["contract_id"]):
                     invalid("terms_version_id が contract_id と一致しません")
-                if not _terms_cover_date(tv, _as_date(fact_at)):
+                if not _terms_cover_date(tv, _event_fact_date(fact_at, fact_precision)):
                     invalid("terms_version_id の適用期間に事実日が含まれていません")
             identity_sql = """SELECT * FROM conclusion_events
                 WHERE tenant_id=? AND contract_id=? AND event_kind=?
@@ -5362,7 +5398,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if (event["contract_id"] != contract["id"]
                         or event["terms_version_id"] != values.get("terms_version_id")):
                     invalid("source_event_ref が management_contract_id / terms_version_id と一致しません")
-                trusted_event_date = _as_date(event["fact_at"])
+                trusted_event_date = _event_fact_date(event["fact_at"], event["fact_precision"])
                 if event_date is not None and event_date != trusted_event_date:
                     invalid("original_fact_date が source_event_ref の事実日と一致しません")
                 event_date = trusted_event_date
@@ -6113,7 +6149,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if c["occurred_unknown"] == 1 or c["occurred_at"] is None:
                 in_scope = True
             elif p_start is not None and p_end is not None:
-                occ_d = _as_date(c["occurred_at"])
+                occ_d = _jst_date(c["occurred_at"])
                 in_scope = p_start <= occ_d <= p_end
             else:
                 in_scope = True
@@ -6256,7 +6292,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                                        AND l.complaint_id=c.id
                                        AND l.management_contract_id=?))
                      AND (c.occurred_unknown=1 OR c.occurred_at IS NULL
-                          OR (DATE(c.occurred_at)>=? AND DATE(c.occurred_at)<=?))
+                          OR (DATE(c.occurred_at + INTERVAL 9 HOUR)>=?
+                              AND DATE(c.occurred_at + INTERVAL 9 HOUR)<=?))
                    LIMIT 1""",
                 (TENANT_ID, inst["management_contract_id"],
                  inst["management_contract_id"], p_start, p_end),
@@ -6506,13 +6543,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             elif contract_id is not None:
                 contract = get(db, "management_contracts", contract_id)
                 ce = db.execute(
-                    """SELECT fact_at FROM conclusion_events
+                    """SELECT fact_at, fact_precision FROM conclusion_events
                        WHERE tenant_id=? AND contract_id=?
                        ORDER BY fact_at ASC, id ASC LIMIT 1""",
                     (TENANT_ID, contract_id),
                 ).fetchone()
                 base_start = (
-                    _as_date(ce["fact_at"])
+                    _event_fact_date(ce["fact_at"], ce["fact_precision"])
                     if ce is not None else _as_date(contract["start_date"])
                 )
             else:
@@ -6604,7 +6641,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if renewal_ce is None:
                 fail_reasons.append("更新締結事実（RENEWAL conclusion_event）が存在しません")
             else:
-                renewal_date = _as_date(renewal_ce["fact_at"])
+                renewal_date = _event_fact_date(renewal_ce["fact_at"], renewal_ce["fact_precision"])
                 win_start = _add_years_date(renewal_date, -1)
                 win_end = renewal_date - timedelta(days=1)
                 cov = _report_complete_check(db, cid, win_start, win_end)
@@ -6787,7 +6824,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if not (is_direct or cid in linked_ids):
                     continue
                 is_unknown = c["occurred_unknown"] == 1 or c["occurred_at"] is None
-                occ_d = _as_date(c["occurred_at"]) if not is_unknown else None
+                occ_d = _jst_date(c["occurred_at"]) if not is_unknown else None
                 if not is_unknown and occ_d > p_e:
                     continue
 
@@ -6810,8 +6847,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
                 def _act_date(a):
                     if a["occurred_at"] is not None:
-                        return _as_date(a["occurred_at"])
-                    return _as_date(a["created_at"])
+                        return _jst_date(a["occurred_at"])
+                    return _jst_date(a["created_at"])
 
                 first_recv_d = None
                 for a in valid_actions:
@@ -6819,7 +6856,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         first_recv_d = _act_date(a)
                         break
                 if first_recv_d is None and c["received_at"] is not None:
-                    first_recv_d = _as_date(c["received_at"])
+                    first_recv_d = _jst_date(c["received_at"])
 
                 before_start_actions = [
                     a for a in valid_actions
@@ -6827,7 +6864,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 ]
                 before_status, _ = _derive_complaint_status(before_start_actions)
                 if not before_start_actions and c["resolved_at"] is not None:
-                    if _as_date(c["resolved_at"]) < p_s:
+                    if _jst_date(c["resolved_at"]) < p_s:
                         before_status = "RESOLVED"
 
                 in_period_actions = [
@@ -6840,7 +6877,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if (
                     not in_period_actions
                     and c["resolved_at"] is not None
-                    and p_s <= _as_date(c["resolved_at"]) <= p_e
+                    and p_s <= _jst_date(c["resolved_at"]) <= p_e
                 ):
                     resolved_in_win = True
 
@@ -6987,7 +7024,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     occ_unknown if ("occurred_at" in values or "occurred_unknown" in values)
                     else (c["occurred_unknown"] == 1 or c["occurred_at"] is None)
                 )
-                eff_occ_d = _as_date(
+                eff_occ_d = _jst_date(
                     occ_at if ("occurred_at" in values or "occurred_unknown" in values)
                     else c["occurred_at"]
                 )
@@ -7605,7 +7642,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             for ce in events:
                 cid = int(ce["contract_id"])
                 ce_id = int(ce["id"])
-                ce_date = _as_date(ce["fact_at"])
+                ce_date = _event_fact_date(ce["fact_at"], ce["fact_precision"])
                 if cid not in earliest_by_contract or ce_date < earliest_by_contract[cid]:
                     earliest_by_contract[cid] = ce_date
 
