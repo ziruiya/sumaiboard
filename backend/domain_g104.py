@@ -600,19 +600,16 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchone()
             if has_events is None:
                 return None
-            event_id = audit(
+            return audit(
                 db2,
                 actor.user_id if actor else None,
                 action,
                 target_type,
                 target_id,
                 detail_json,
+                result="REJECTED",
+                error_code=str(action).upper().replace(".", "_")[:80],
             )
-            db2.execute(
-                "UPDATE audit_events SET result='REJECTED', error_code=? WHERE id=?",
-                (str(action).upper().replace(".", "_")[:80], event_id),
-            )
-            return event_id
 
     def _storage_dir():
         path = os.environ.get("ATTACHMENT_STORAGE_DIR", "/app/attachments")
