@@ -2909,7 +2909,7 @@ def add_g104_schema(db):
 
 def _g104_require_unique(db, table, columns):
     rows = db.execute(
-        """SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
+        """SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX, SUB_PART
            FROM information_schema.STATISTICS
            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
            ORDER BY INDEX_NAME, SEQ_IN_INDEX""",
@@ -2918,8 +2918,9 @@ def _g104_require_unique(db, table, columns):
     indexes = {}
     for row in rows:
         if int(row["NON_UNIQUE"]) == 0:
-            indexes.setdefault(row["INDEX_NAME"], []).append(row["COLUMN_NAME"])
-    if columns not in {tuple(index_columns) for index_columns in indexes.values()}:
+            indexes.setdefault(row["INDEX_NAME"], []).append(
+                (row["COLUMN_NAME"], row["SUB_PART"]))
+    if [(column, None) for column in columns] not in indexes.values():
         raise RuntimeError(f"G1-04 schema verify: missing UNIQUE {table}{columns}")
 
 
@@ -2982,6 +2983,15 @@ _G104_EXACT_COLUMNS = (
     ("statutory_book_closures", "prepared_at", "datetime(6)", "NO"),
     ("statutory_book_closures", "original_set_hash", "char(64)", "YES"),
     ("external_document_receipts", "returned_file_hash", "char(64)", "NO"),
+    ("document_template_versions", "legal_source_refs", "json", "NO"),
+    ("document_instances", "approval_hash", "char(64)", "YES"),
+    ("document_instances", "package_hash", "char(64)", "YES"),
+    ("document_instances", "package_manifest", "json", "YES"),
+    ("document_deliveries", "authorized_at", "datetime(6)", "YES"),
+    ("document_deliveries", "destination_snapshot", "json", "NO"),
+    ("statutory_book_closures", "export_hash", "char(64)", "YES"),
+    ("statutory_book_closures", "closed_at", "datetime(6)", "YES"),
+    ("external_document_receipts", "source_document_hash", "char(64)", "YES"),
 )
 
 
@@ -3075,6 +3085,8 @@ def verify_g104_rw3_schema(db):
         ("delivery_execution_receipts", "executed_at", "datetime(6)", "NO"),
         ("manual_delivery_verifications", "evidence_sha256", "char(64)", "NO"),
         ("manual_delivery_verifications", "occurred_at", "datetime(6)", "NO"),
+        ("manual_delivery_verifications", "package_hash", "char(64)", "NO"),
+        ("manual_delivery_verifications", "verified_at", "datetime(6)", "NO"),
     ):
         _g104_require_column_exact(db, *column_spec)
     return True
@@ -3121,6 +3133,8 @@ def verify_g104_rw4_schema(db):
     _g104_require_unique(db, "report_required_sets", ("tenant_id", "instance_id"))
     _g104_require_column_exact(db, "report_required_sets", "set_hash", "char(64)", "NO")
     _g104_require_column_exact(db, "report_required_sets", "required_items", "json", "NO")
+    _g104_require_column_exact(db, "report_required_sets", "derived_items", "json", "NO")
+    _g104_require_column_exact(db, "report_required_sets", "basis", "json", "NO")
     return True
 
 
@@ -3142,7 +3156,7 @@ def verify_g104_rw6_schema(db):
     """Startup gate for the G1-04 RW-6 v17 conclusion identity."""
     prefix = "G1-04 RW-6 migration v17 blocked: "
     row = db.execute(
-        """SELECT GENERATION_EXPRESSION, EXTRA FROM information_schema.COLUMNS
+        """SELECT COLUMN_TYPE, GENERATION_EXPRESSION, EXTRA FROM information_schema.COLUMNS
            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?""",
         ("conclusion_events", "terms_version_key"),
     ).fetchone()
@@ -3150,7 +3164,9 @@ def verify_g104_rw6_schema(db):
         raise RuntimeError(prefix + "missing column conclusion_events.terms_version_key")
     expression = re.sub(r"`|\s+", "", row["GENERATION_EXPRESSION"] or "").lower()
     expression = expression.replace("-(1)", "-1")
-    if "coalesce(terms_version_id,-1)" not in expression or "STORED GENERATED" not in row["EXTRA"]:
+    if (expression != "coalesce(terms_version_id,-1)"
+            or row["COLUMN_TYPE"].lower() != "bigint"
+            or "STORED GENERATED" not in row["EXTRA"]):
         raise RuntimeError(prefix + "unexpected generation for conclusion_events.terms_version_key")
     try:
         _g104_require_unique(

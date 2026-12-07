@@ -352,6 +352,99 @@ def report_periods(contract_start, n):
     return periods
 
 
+def _build_instance_pdf_bytes(inst, doc_number):
+    snapshot = _parse_json(inst["content_snapshot"], {})
+    title = (
+        (snapshot.get("title") if isinstance(snapshot, dict) else None)
+        or f"{inst['document_type']} ({doc_number})"
+    )
+    rows = [["文書番号", doc_number], ["文書種別", inst["document_type"]]]
+    if isinstance(snapshot, dict):
+        items = snapshot.get("items")
+        if isinstance(items, dict):
+            for key in sorted(items):
+                entry = items[key]
+                if isinstance(entry, dict):
+                    val_str = entry.get("value")
+                    state_str = entry.get("value_state", "")
+                    text = f"{state_str}: {val_str}" if val_str is not None else str(state_str)
+                else:
+                    text = str(entry)
+                rows.append([key, text])
+        elif isinstance(items, list):
+            for entry in items:
+                rows.append([str(entry), ""])
+        for extra_key in sorted(k for k in snapshot if k not in ("items", "title")):
+            rows.append([extra_key, canonical_json(snapshot[extra_key])])
+    pdf = build_pdf_isolated(
+        ["項目", "内容"],
+        rows,
+        "management_report",
+        inst["issued_at"].isoformat() + "Z",
+        f"user:{inst['issued_by']}",
+        30,
+        context={"title": title},
+    )
+    return pdf, hashlib.sha256(pdf).hexdigest()
+
+
+def _book_entry_view(row):
+    return _deserialize_row(row, ("statutory_items",))
+
+
+def _rebuild_g104_file(db, file_row):
+    key = file_row["storage_key"]
+    owner_params = (TENANT_ID, file_row["id"])
+    if key.startswith("g104/instances/"):
+        instances = db.execute(
+            """SELECT * FROM document_instances WHERE tenant_id=? AND file_id=?
+               AND issued_at IS NOT NULL AND issued_by IS NOT NULL ORDER BY id""",
+            owner_params,
+        ).fetchall()
+        for inst in instances:
+            raw, digest = _build_instance_pdf_bytes(inst, inst["doc_number"])
+            if digest == file_row["sha256"]:
+                return raw
+    elif key.startswith("g104/closures/"):
+        closure = db.execute(
+            """SELECT * FROM statutory_book_closures
+               WHERE tenant_id=? AND export_file_id=? AND status='CLOSED'""",
+            owner_params,
+        ).fetchone()
+        if closure is not None and closure["export_hash"] == file_row["sha256"]:
+            entries = db.execute(
+                """SELECT * FROM statutory_book_entries
+                   WHERE tenant_id=? AND recorded_branch_id=? AND recorded_fiscal_year=?
+                   ORDER BY id""",
+                (TENANT_ID, closure["branch_id"], closure["fiscal_year"]),
+            ).fetchall()
+            raw = canonical_json([_book_entry_view(row) for row in entries]).encode("utf-8")
+            if hashlib.sha256(raw).hexdigest() == file_row["sha256"]:
+                return raw
+    return None
+
+
+
+def _g104_file_sha256(path):
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _publish_g104_file(tmp_path, path, expected_sha256):
+    try:
+        os.link(tmp_path, path)
+    except FileExistsError:
+        try:
+            digest = _g104_file_sha256(path)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+        if digest == expected_sha256:
+            return "already_present"
+        raise RuntimeError("g104 publish refused: existing file hash mismatch: " + str(path))
+    Path(tmp_path).unlink(missing_ok=True)
+    return "published"
+
+
 def register_g104_routes(app, connect, require_actor, audit, normalize_role=None):
     def role_of(actor):
         if normalize_role is not None:
@@ -492,41 +585,6 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         os.makedirs(path, exist_ok=True)
         return path
 
-    def _build_instance_pdf_bytes(inst, doc_number):
-        snapshot = _parse_json(inst["content_snapshot"], {})
-        title = (
-            (snapshot.get("title") if isinstance(snapshot, dict) else None)
-            or f"{inst['document_type']} ({doc_number})"
-        )
-        rows = [["文書番号", doc_number], ["文書種別", inst["document_type"]]]
-        if isinstance(snapshot, dict):
-            items = snapshot.get("items")
-            if isinstance(items, dict):
-                for key in sorted(items):
-                    entry = items[key]
-                    if isinstance(entry, dict):
-                        val_str = entry.get("value")
-                        state_str = entry.get("value_state", "")
-                        text = f"{state_str}: {val_str}" if val_str is not None else str(state_str)
-                    else:
-                        text = str(entry)
-                    rows.append([key, text])
-            elif isinstance(items, list):
-                for entry in items:
-                    rows.append([str(entry), ""])
-            for extra_key in sorted(k for k in snapshot if k not in ("items", "title")):
-                rows.append([extra_key, canonical_json(snapshot[extra_key])])
-        pdf = build_pdf_isolated(
-            ["項目", "内容"],
-            rows,
-            "management_report",
-            inst["issued_at"].isoformat() + "Z",
-            f"user:{inst['issued_by']}",
-            30,
-            context={"title": title},
-        )
-        return pdf, hashlib.sha256(pdf).hexdigest()
-
     def _store_instance_pdf(db, actor, inst, doc_number, publish):
         pdf, digest = _build_instance_pdf_bytes(inst, doc_number)
         stamp = _now_utc().strftime("%Y%m%d%H%M%S%f")
@@ -548,7 +606,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 uploaded_by=actor.user_id,
                 status="ACTIVE",
             ))
-            publish.append((tmp_path, path))
+            publish.append((tmp_path, path, digest))
         except Exception:
             Path(tmp_path).unlink(missing_ok=True)
             raise
@@ -1767,11 +1825,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         try:
             result = write(operation)
         except Exception:
-            for tmp_path, _ in publish:
+            for tmp_path, _, _ in publish:
                 Path(tmp_path).unlink(missing_ok=True)
             raise
-        for tmp_path, path in publish:
-            os.replace(tmp_path, path)
+        for entry in publish:
+            _publish_g104_file(*entry)
         return result
 
     @router.post("/instances/{instance_id}/void")
@@ -3573,7 +3631,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 uploaded_by=actor.user_id,
                 status="ACTIVE",
             ))
-            publish.append((tmp_path, path))
+            publish.append((tmp_path, path, digest))
         except Exception:
             Path(tmp_path).unlink(missing_ok=True)
             raise
@@ -4604,40 +4662,6 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     # ------------------------------------------------------------------
     # S9: Fiscal years, statutory book entries, carryover, closures, gaps
     # ------------------------------------------------------------------
-    def _book_entry_view(row):
-        return _deserialize_row(row, ("statutory_items",))
-
-    def _rebuild_g104_file(db, file_row):
-        key = file_row["storage_key"]
-        owner_params = (TENANT_ID, file_row["id"])
-        if key.startswith("g104/instances/"):
-            instances = db.execute(
-                """SELECT * FROM document_instances WHERE tenant_id=? AND file_id=?
-                   AND issued_at IS NOT NULL AND issued_by IS NOT NULL ORDER BY id""",
-                owner_params,
-            ).fetchall()
-            for inst in instances:
-                raw, digest = _build_instance_pdf_bytes(inst, inst["doc_number"])
-                if digest == file_row["sha256"]:
-                    return raw
-        elif key.startswith("g104/closures/"):
-            closure = db.execute(
-                """SELECT * FROM statutory_book_closures
-                   WHERE tenant_id=? AND export_file_id=? AND status='CLOSED'""",
-                owner_params,
-            ).fetchone()
-            if closure is not None and closure["export_hash"] == file_row["sha256"]:
-                entries = db.execute(
-                    """SELECT * FROM statutory_book_entries
-                       WHERE tenant_id=? AND recorded_branch_id=? AND recorded_fiscal_year=?
-                       ORDER BY id""",
-                    (TENANT_ID, closure["branch_id"], closure["fiscal_year"]),
-                ).fetchall()
-                raw = canonical_json([_book_entry_view(row) for row in entries]).encode("utf-8")
-                if hashlib.sha256(raw).hexdigest() == file_row["sha256"]:
-                    return raw
-        return None
-
     def _reconcile_g104_files(db, repair: bool):
         root = Path(_storage_dir())
         result = dict(
@@ -4663,8 +4687,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             key = row["storage_key"]
             path = root / key
             try:
-                with path.open("rb") as handle:
-                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                digest = _g104_file_sha256(path)
             except FileNotFoundError:
                 result["missing"] += 1
                 status = "MISSING"
@@ -4678,11 +4701,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         tmp_path = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
                         try:
                             tmp_path.write_bytes(raw)
-                            # The post-commit publisher may have filled this path.
-                            if not os.path.lexists(path):
-                                os.replace(tmp_path, path)
-                                result["repaired"] += 1
-                                status = "REPAIRED"
+                            try:
+                                outcome = _publish_g104_file(str(tmp_path), str(path), row["sha256"])
+                            except RuntimeError:
+                                result["hash_mismatch"] += 1
+                                status = "HASH_MISMATCH"
+                            else:
+                                if outcome == "published":
+                                    result["repaired"] += 1
+                                    status = "REPAIRED"
+                                else:
+                                    result["ok"] += 1
+                                    status = "OK"
                         finally:
                             tmp_path.unlink(missing_ok=True)
             else:
@@ -5346,11 +5376,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         try:
             result = write(operation)
         except Exception:
-            for tmp_path, _ in publish:
+            for tmp_path, _, _ in publish:
                 Path(tmp_path).unlink(missing_ok=True)
             raise
-        for tmp_path, path in publish:
-            os.replace(tmp_path, path)
+        for entry in publish:
+            _publish_g104_file(*entry)
         return result
 
     @router.get("/book-closures/{closure_id}", dependencies=[Depends(g104_read)])

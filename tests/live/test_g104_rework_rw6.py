@@ -116,6 +116,89 @@ def schema_checks():
     check_clean_schema("M02/M03 all G104 verifiers accept the restored schema")
 
 
+def residual_schema_checks():
+    def generated_column(expression):
+        return f"""
+            ALTER TABLE conclusion_events DROP INDEX uq_conclusion_events_identity;
+            ALTER TABLE conclusion_events DROP COLUMN terms_version_key;
+            ALTER TABLE conclusion_events ADD COLUMN terms_version_key BIGINT
+                GENERATED ALWAYS AS ({expression}) STORED;
+            ALTER TABLE conclusion_events ADD UNIQUE KEY uq_conclusion_events_identity
+                (tenant_id, contract_id, event_kind, fact_at, terms_version_key)
+        """
+
+    check_tamper(
+        "FIXF-R1-M01 rejects an outer NULLIF in the generation expression",
+        generated_column("NULLIF(COALESCE(terms_version_id, -1), -1)"),
+        generated_column("COALESCE(terms_version_id, -1)"),
+        "verify_g104_rw6_schema", "unexpected generation for conclusion_events.terms_version_key",
+    )
+    check_clean_schema("FIXF-R1-M01 accepts the restored generation expression")
+
+    index_name = h.sql("""
+        SELECT INDEX_NAME FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='document_instances' AND NON_UNIQUE=0
+        GROUP BY INDEX_NAME
+        HAVING GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)='tenant_id,doc_number'
+           AND COUNT(SUB_PART)=0
+    """)
+    assert index_name and "\n" not in index_name, index_name
+    quoted_index = "`" + index_name.replace("`", "``") + "`"
+    # Issued numbers can share the first ten characters. Preserve them while
+    # testing the prefix on a nullable stand-in with the same column name.
+    backup = f"rw6_doc_number_{uuid.uuid4().hex[:8]}"
+    h.sql(f"""
+        ALTER TABLE document_instances RENAME COLUMN doc_number TO {backup};
+        ALTER TABLE document_instances ADD COLUMN doc_number VARCHAR(32) NULL
+    """)
+    check_tamper(
+        "FIXF-R1-M02 rejects a unique prefix index",
+        f"""
+            ALTER TABLE document_instances DROP INDEX {quoted_index};
+            ALTER TABLE document_instances ADD UNIQUE KEY {quoted_index} (tenant_id, doc_number(10))
+        """,
+        f"""
+            ALTER TABLE document_instances DROP INDEX {quoted_index};
+            ALTER TABLE document_instances DROP COLUMN doc_number;
+            ALTER TABLE document_instances RENAME COLUMN {backup} TO doc_number;
+            ALTER TABLE document_instances ADD UNIQUE KEY {quoted_index} (tenant_id, doc_number)
+        """,
+        "verify_g104_schema", "missing UNIQUE document_instances",
+    )
+    check_clean_schema("FIXF-R1-M02 accepts the restored full unique index")
+
+    # Preserve populated approvals while probing a width that cannot hold them.
+    backup = f"rw6_approval_hash_{uuid.uuid4().hex[:8]}"
+    h.sql(f"ALTER TABLE document_instances RENAME COLUMN approval_hash TO {backup}")
+    try:
+        h.sql("ALTER TABLE document_instances ADD COLUMN approval_hash CHAR(64) NULL")
+        try:
+            check_tamper(
+                "FIXF-R1-M02 rejects a short approval_hash",
+                "ALTER TABLE document_instances MODIFY approval_hash CHAR(32) NULL",
+                "ALTER TABLE document_instances MODIFY approval_hash CHAR(64) NULL",
+                "verify_g104_schema", "document_instances.approval_hash has type char(32)",
+            )
+        finally:
+            h.sql("ALTER TABLE document_instances DROP COLUMN approval_hash")
+    finally:
+        h.sql(f"ALTER TABLE document_instances RENAME COLUMN {backup} TO approval_hash")
+    check_clean_schema("FIXF-R1-M02 accepts the restored approval_hash")
+    for table, column, definition, original, expected in (
+        ("document_instances", "package_manifest", "TEXT NULL", "JSON NULL",
+         "document_instances.package_manifest has type text"),
+        ("document_deliveries", "destination_snapshot", "JSON NULL", "JSON NOT NULL",
+         "document_deliveries.destination_snapshot has type json and IS_NULLABLE=YES"),
+    ):
+        check_tamper(
+            f"FIXF-R1-M02 rejects the wrong definition for {table}.{column}",
+            f"ALTER TABLE {table} MODIFY {column} {definition}",
+            f"ALTER TABLE {table} MODIFY {column} {original}",
+            "verify_g104_schema", expected,
+        )
+        check_clean_schema(f"FIXF-R1-M02 accepts the restored {table}.{column}")
+
+
 def conclusion_checks(manager, contract):
     path = f"{h.G104}/conclusion-events"
     base = dict(
@@ -255,6 +338,86 @@ def file_checks(manager, executive, contract, party, tag):
         app("mv", "-f", backup, path)
 
 
+def closure_file_checks(manager, executive, contract, party, tag):
+    finance = h.demo(3)
+    status, years = finance.call("GET", f"{h.G104}/fiscal-years")
+    assert status == 200, (status, years)
+    if years:
+        fiscal_year = int(years[0]["fiscal_year"])
+    else:
+        fiscal_year = 2026
+        status, year = manager.call("POST", f"{h.G104}/fiscal-years", {
+            "fiscal_year": fiscal_year,
+            "start_date": "2026-04-01",
+            "end_date": "2027-03-31",
+        })
+        assert status == 201, (status, year)
+
+    branch = h.clone_branch(f"RW6-{tag}")
+    status, entry = finance.call("POST", f"{h.G104}/book-entries", {
+        "recorded_branch_id": branch,
+        "recorded_fiscal_year": fiscal_year,
+        "entry_kind": "ORIGINAL",
+        "management_contract_id": contract,
+        "owner_party_id": party,
+        "statutory_items": {"fee": "5%"},
+        "source_event_ref": f"ORIG-RW6-{tag}",
+    })
+    assert status == 201, (status, entry)
+    status, prepared = finance.call("POST", f"{h.G104}/book-closures/prepare", {
+        "branch_id": branch,
+        "fiscal_year": fiscal_year,
+    })
+    assert status == 201, (status, prepared)
+    status, closure = executive.call(
+        "POST", f"{h.G104}/book-closures/{prepared['id']}/close", {},
+    )
+    assert status == 200 and closure["status"] == "CLOSED", (status, closure)
+    key, digest = h.sql(
+        f"SELECT storage_key, sha256 FROM stored_files WHERE id={int(closure['export_file_id'])}"
+        " AND tenant_id=1 AND status='ACTIVE'"
+    ).split("\t")
+    assert key.startswith("g104/closures/"), key
+    root = PurePosixPath(app("printenv", "ATTACHMENT_STORAGE_DIR").decode().strip())
+    path = str(root / key)
+
+    def file_digest():
+        return hashlib.sha256(app("cat", path)).hexdigest()
+
+    def reconcile(state, *, repair=False):
+        endpoint = f"{h.G104}/files/reconciliation"
+        if repair:
+            status, result = executive.call("POST", endpoint + "/repair", {})
+        else:
+            status, result = manager.call("GET", endpoint)
+        assert status == 200, (status, result)
+        return any(item["storage_key"] == key and item["status"] == state
+                   for item in result["details"])
+
+    h.check("FIXF-R1-M03 close publishes matching JSON bytes",
+            file_digest() == digest == closure["export_hash"])
+    backup = f"{path}.tmp-rw6-{tag}"
+    app("mv", path, backup)
+    try:
+        h.check("FIXF-R1-M03 reconciliation reports missing JSON", reconcile("MISSING"))
+        h.check("FIXF-R1-M03 repair restores exact JSON",
+                reconcile("REPAIRED", repair=True) and file_digest() == digest)
+        predicate = f"WHERE tenant_id=1 AND id={int(entry['id'])}"
+        original = h.sql(f"SELECT HEX(statutory_items) FROM statutory_book_entries {predicate}")
+        try:
+            h.sql("UPDATE statutory_book_entries SET statutory_items=JSON_OBJECT('fee', '9%') "
+                  + predicate)
+            app("rm", "-f", path)
+            refused = reconcile("REPAIR_REFUSED_HASH", repair=True)
+            app("test", "!", "-e", path)
+            h.check("FIXF-R1-M03 repair refuses JSON after a book entry changes", refused)
+        finally:
+            h.sql("UPDATE statutory_book_entries "
+                  f"SET statutory_items=CONVERT(UNHEX('{original}') USING utf8mb4) " + predicate)
+    finally:
+        app("mv", "-f", backup, path)
+
+
 def run_section(name, operation, *args):
     try:
         operation(*args)
@@ -265,6 +428,7 @@ def run_section(name, operation, *args):
 
 h.guard_environment()
 run_section("M02/M03 schema counterexamples", schema_checks)
+run_section("FIX-F R2 schema counterexamples", residual_schema_checks)
 tag = uuid.uuid4().hex[:10]
 manager = h.demo(2)
 executive = h.guest()
@@ -272,5 +436,7 @@ party = h.clone_party(f"rw6-{tag}")
 contract = h.clone_contract(f"rw6-{tag}", owner_party_id=party)
 run_section("M05 conclusion identity counterexamples", conclusion_checks, manager, contract)
 run_section("M10 file reconciliation counterexamples", file_checks,
+            manager, executive, contract, party, tag)
+run_section("FIX-F R2 JSON reconciliation counterexamples", closure_file_checks,
             manager, executive, contract, party, tag)
 h.finish()
