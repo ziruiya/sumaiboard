@@ -345,9 +345,10 @@ def book_and_complaints():
     post(exclude, dict(contract_id=foreign, basis="Reviewed: outside entrusted service"),
          422, "contract_id", client=executive)
     post(exclude, dict(contract_id=contract, basis="Reviewed: outside entrusted service"),
-         403, "権限")
-    post(exclude, dict(contract_id=contract, basis="Reviewed: outside entrusted service"),
-         client=executive)
+         403, "権限", client=finance)
+    # Frozen spec 14.2 (R2 correction): the exclusion conclusion belongs to
+    # manager (reason mandatory); the manager dependency includes executive.
+    post(exclude, dict(contract_id=contract, basis="Reviewed: outside entrusted service"))
     result = get(report)
     h.check("COV04-M08 trusted scoped determination clears complaint gate",
             all(f"complaint_id={cid}" not in r for r in result["gate_blockers"]), repr(result))

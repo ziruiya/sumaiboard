@@ -1111,6 +1111,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 db, actor, "g104.template_versions.approve",
                 "document_template_versions", version_id,
                 ref=recomputed,
+                note=(f"legacy_content_hash:{expected}" if reapprove_legacy else None),
             )
             return _template_version_view(
                 get(db, "document_template_versions", version_id),
@@ -2261,8 +2262,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         for blk in blocks:
             start = blk["received_at"]
             end = blk["ended_at"]
-            if end is None and blk["status"] != "ACTIVE_BLOCK":
+            if end is None and blk["status"] != "ACTIVE_BLOCK" and not historical:
                 # Legacy transitions changed only status and updated_at.
+                # Section 1.5: a system timestamp cannot prove when an
+                # external fact ended, so historical evaluation keeps the
+                # end unknown (conservative) instead of presuming it.
                 end = blk["updated_at"]
             if (_fact_before(fact, start)
                     or (end is not None and _fact_interval(end)[0] <= fact_start)):
@@ -3855,6 +3859,24 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             and event["actor_id"] != other_than
             and (actor_id is None or event["actor_id"] == actor_id)
             and _user_role_of(event["actor_role"]) == "executive"
+            for event in events
+        )
+
+    def _determiner_fact(db, action, object_type, object_id, ref, *, actor_id=None):
+        # Frozen spec 14.2: a determination owned by manager (executive is
+        # included through the manager role hierarchy) is a trusted fact
+        # when the audit event actor matches the recorded determiner.
+        events = db.execute(
+            """SELECT actor_id, actor_role FROM audit_events
+               WHERE action=? AND object_type=? AND object_id=? AND result='SUCCEEDED'
+                 AND JSON_UNQUOTE(JSON_EXTRACT(
+                     CASE WHEN JSON_VALID(reason) THEN reason ELSE NULL END, '$.ref'))=?""",
+            (action, object_type, object_id, ref),
+        ).fetchall()
+        return any(
+            event["actor_id"] is not None
+            and (actor_id is None or event["actor_id"] == actor_id)
+            and _user_role_of(event["actor_role"]) in ("manager", "executive")
             for event in events
         )
 
@@ -6050,7 +6072,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 or basis != _complaint_exclusion_basis(complaint_id, contract_id, reason)
             ):
                 continue
-            if _executive_fact(db, "g104.complaints.exclude_from_report",
+            if _determiner_fact(db, "g104.complaints.exclude_from_report",
                                "applicability_determinations", row["id"], canonical_sha256(basis),
                                actor_id=row["determined_by"]):
                 excluded.add(complaint_id)
@@ -7135,7 +7157,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
     @router.post("/complaints/{complaint_id}/exclude-from-report", status_code=201)
     def exclude_complaint_from_report(complaint_id: int, payload: dict,
-                                    actor=Depends(executive)):
+                                    actor=Depends(manager)):
         values = body_of(
             payload, ("contract_id", "basis"),
             required=("contract_id", "basis"),
