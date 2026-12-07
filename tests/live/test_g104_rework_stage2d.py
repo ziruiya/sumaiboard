@@ -144,8 +144,19 @@ def materials_binding():
     h.check("R2-02 ISSUE creates no delivery rows", int(count) == 0, repr(count))
     h.check("R2-02 artifact alone without delivery does not qualify",
             ready(contract, AFTER) is False)
-    fixtures.hand(inst, party)
-    h.check("R2-02 artifact plus completed delivery to the recipient qualifies",
+    delivery = fixtures.hand(inst, party)
+    # R3 R2-02 construction correction (disclosed): GPT ruled this exact
+    # coexistence scene unacceptable as closing evidence -- the DRAFT
+    # explanation never bound the later delivery, so it must still NOT
+    # qualify; only a record bound to that very delivery may qualify.
+    h.check("R2-02 (R3) unbound artifact plus later delivery still does not qualify",
+            ready(contract, AFTER) is False)
+    post("/explanations", fixtures.explain(
+        inst, party, delivery_id=delivery["id"],
+        ended_at="2026-11-30T12:30:00Z",
+        materials_content_hash=inst["content_hash"],
+        materials_evidence_file_id=materials_file))
+    h.check("R2-02 artifact plus the bound completed delivery to the recipient qualifies",
             ready(contract, AFTER) is True)
 
     contract2, party2 = fixtures.contract_fixture()

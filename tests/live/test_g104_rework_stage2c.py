@@ -241,8 +241,14 @@ def explanation():
     post("/explanations", fixtures.explain(inst, party, ended_at=BEFORE, **materials))
     post(f"/instances/{inst['id']}/second-confirm", {}, 200, client=fixtures.executive)
     post(f"/instances/{inst['id']}/issue", {}, 200)
-    fixtures.hand(inst, party)
-    ready(contract, AFTER, True, "COV02-M02 equivalent pre-issuance materials count after issuance")
+    delivery = fixtures.hand(inst, party)
+    # R3 R2-02 construction correction (disclosed): equivalent materials
+    # plus a merely coexisting, unbound delivery no longer qualifies --
+    # the explanation must bind that delivery as its fact chain.
+    ready(contract, AFTER, False, "COV02-M02 equivalent materials alone (unbound) do not qualify")
+    post("/explanations", fixtures.explain(inst, party, delivery_id=delivery["id"],
+                                         ended_at=BEFORE, **materials))
+    ready(contract, AFTER, True, "COV02-M02 equivalent pre-issuance materials count after issuance when bound to the delivery")
 
 
 

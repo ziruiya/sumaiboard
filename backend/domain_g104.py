@@ -4563,6 +4563,43 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
         )
 
+    def _bound_delivery_for_explanation(db, inst, record):
+        """R3 R2-02: the ONE delivery this explanation record is bound to,
+        or None. Completion qualification is a fact-chain identity, not
+        coexistence on the same instance and not artifact-hash equality
+        alone: the record must name its delivery (delivery_id is
+        mandatory for qualification), that delivery must belong to this
+        instance, carry this instance's current package, be addressed to
+        the explanation's party (the instance recipient), and the
+        record's stamped materials package (when present) must be the
+        very package that delivery carried. A later delivery the record
+        never named can never retroactively qualify it."""
+        if record["delivery_id"] is None:
+            return None
+        delivery = db.execute(
+            """SELECT * FROM document_deliveries
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(record["delivery_id"])),
+        ).fetchone()
+        if delivery is None:
+            return None
+        if int(delivery["instance_id"]) != int(inst["id"]):
+            return None
+        if not inst["package_hash"] or delivery["package_hash"] != inst["package_hash"]:
+            return None
+        if (record["materials_package_hash"] is not None
+                and record["materials_package_hash"] != delivery["package_hash"]):
+            return None
+        dest = _parse_json(delivery["destination_snapshot"], {})
+        if not isinstance(dest, dict):
+            return None
+        dest_party = dest.get("party_id")
+        if dest_party is None:
+            dest_party = dest.get("recipient_party_id")
+        if not _is_int(dest_party) or int(dest_party) != int(record["party_id"]):
+            return None
+        return delivery
+
     @router.post("/explanations", status_code=201)
     def create_explanation(payload: dict, actor=Depends(explainer_or_manager)):
         values = body_of(
@@ -5058,23 +5095,24 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                  AND outcome='COMPLETED' AND understanding_confirmed=1""",
             (TENANT_ID, inst["id"]),
         ).fetchall()
-        eligible = [
-            record for record in records
-            if fact_filter(record["ended_at"] or record["ended_on"])
-            and _explanation_confirmations_valid(record)
-            and _explanation_materials_valid(db, inst, record)
-        ]
-        if not eligible:
-            return False
-        deliveries = db.execute(
-            "SELECT * FROM document_deliveries WHERE tenant_id=? AND instance_id=?",
-            (TENANT_ID, inst["id"]),
-        ).fetchall()
-        return any(
-            any(record["delivery_id"] in (None, delivery["id"]) for record in eligible)
-            and delivery_completed(db, delivery, fact_filter=fact_filter)
-            for delivery in deliveries
-        )
+        # R3 R2-02: only the delivery each record is explicitly bound
+        # to may qualify it (see _bound_delivery_for_explanation); an
+        # unbound record (delivery_id NULL) never qualifies, and no
+        # other delivery on the instance -- earlier or later, related
+        # or not -- may substitute for the bound one.
+        for record in records:
+            if not fact_filter(record["ended_at"] or record["ended_on"]):
+                continue
+            if not _explanation_confirmations_valid(record):
+                continue
+            if not _explanation_materials_valid(db, inst, record):
+                continue
+            delivery = _bound_delivery_for_explanation(db, inst, record)
+            if delivery is None:
+                continue
+            if delivery_completed(db, delivery, fact_filter=fact_filter):
+                return True
+        return False
 
     def _check_expl_ready(db, contract_id, at_dt, proposed_hash=None):
         contract = get(db, "management_contracts", contract_id)
