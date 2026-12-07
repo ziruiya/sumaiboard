@@ -137,7 +137,7 @@ h.check("DC-08a close 2026 succeeds with original_set_hash and export",
         f"{s_cl} {cl26_closed}")
 
 # DC-08b / DC-31: SUPPLEMENT OMISSION without corrects_entry_id succeeds; fabricating ORIGINAL in closed year rejected
-s_sup, e_sup = finance.call("POST", f"{h.G104}/book-entries", {
+supplement_payload = {
     "recorded_branch_id": b28,
     "recorded_fiscal_year": 2027,
     "origin_branch_id": b28,
@@ -151,8 +151,9 @@ s_sup, e_sup = finance.call("POST", f"{h.G104}/book-entries", {
     "source_event_ref": f"SUPP-DC08-{uuid.uuid4().hex[:8]}",
     "correction_reason": "期末締め後の計上漏れ判明",
     "original_fact_date": "2026-10-15",
-    "executive_confirmer_id": 4,
-})
+}
+exec1.call("POST", f"{h.G104}/book-entries/confirm", supplement_payload)
+s_sup, e_sup = finance.call("POST", f"{h.G104}/book-entries", supplement_payload)
 _, cl26_recheck = finance.call("GET", f"{h.G104}/book-closures/{cl26['id']}")
 _, origin_2026 = finance.call(
     "GET", f"{h.G104}/book-entries?branch_id={b28}&fiscal_year=2026&include_origin_view=true",
@@ -174,7 +175,7 @@ h.check("DC-08b/DC-31 SUPPLEMENT OMISSION preserves original_set_hash, visible i
         f"sup={s_sup} hash_eq={cl26_recheck.get('original_set_hash') == orig_hash} fab={s_fab} {b_fab}")
 
 # S2-22/23/24: multiple CORRECTIONs of same entry with seq 1, 2 coexist
-s_c1, corr1 = finance.call("POST", f"{h.G104}/book-entries", {
+correction1_payload = {
     "recorded_branch_id": b28,
     "recorded_fiscal_year": 2027,
     "entry_kind": "CORRECTION",
@@ -185,9 +186,10 @@ s_c1, corr1 = finance.call("POST", f"{h.G104}/book-entries", {
     "source_event_ref": f"CORR1-{uuid.uuid4().hex[:8]}",
     "correction_reason": "第1回訂正",
     "correction_event_ref": f"CEV1-{uuid.uuid4().hex[:8]}",
-    "executive_confirmer_id": 4,
-})
-s_c2, corr2 = finance.call("POST", f"{h.G104}/book-entries", {
+}
+exec1.call("POST", f"{h.G104}/book-entries/confirm", correction1_payload)
+s_c1, corr1 = finance.call("POST", f"{h.G104}/book-entries", correction1_payload)
+correction2_payload = {
     "recorded_branch_id": b28,
     "recorded_fiscal_year": 2027,
     "entry_kind": "CORRECTION",
@@ -198,8 +200,9 @@ s_c2, corr2 = finance.call("POST", f"{h.G104}/book-entries", {
     "source_event_ref": f"CORR2-{uuid.uuid4().hex[:8]}",
     "correction_reason": "第2回訂正",
     "correction_event_ref": f"CEV2-{uuid.uuid4().hex[:8]}",
-    "executive_confirmer_id": 4,
-})
+}
+exec1.call("POST", f"{h.G104}/book-entries/confirm", correction2_payload)
+s_c2, corr2 = finance.call("POST", f"{h.G104}/book-entries", correction2_payload)
 h.check("S2-22/23/24 multiple CORRECTIONs of same entry coexist with seq 1, 2",
         s_c1 == 201 and s_c2 == 201
         and corr1["correction_seq"] == 1 and corr2["correction_seq"] == 2,
@@ -395,7 +398,7 @@ h.check("DC-34a UNCLASSIFIED complaint blocks report-set gate and report-valid=f
         len(rset_blk["gate_blockers"]) >= 1 and rv_blk["valid"] is False,
         f"blockers={rset_blk['gate_blockers']} rv={rv_blk}")
 
-s_excl, _ = manager.call("POST", f"{h.G104}/complaints/{cmp1['id']}/exclude-from-report", {
+s_excl, _ = exec1.call("POST", f"{h.G104}/complaints/{cmp1['id']}/exclude-from-report", {
     "contract_id": c_rep,
     "basis": "対象外苦情と判定",
 })
@@ -534,7 +537,6 @@ c40 = h.clone_contract("DC40", owner_party_id=p40)
 s_h40, h40 = manager.call("POST", f"{h.G104}/historical-explanations", {
     "contract_id": c40,
     "history_status": "HISTORY_UNKNOWN",
-    "evidence_ref": "既存契約取込・重説履歴不明",
 })
 _, ce40 = manager.call("POST", f"{h.G104}/conclusion-events", {
     "contract_id": c40,
@@ -588,8 +590,8 @@ manager.call("POST", f"{h.G104}/explanations", {
     "delivery_id": d_chg["id"],
     "party_id": p_chg,
     "method": "IN_PERSON",
-    "started_at": "2026-11-20T01:10:00Z",
-    "ended_at": "2026-11-20T01:40:00Z",
+    "started_at": d_chg["events"][0]["occurred_at"],
+    "ended_at": d_chg["events"][0]["occurred_at"],
     "outcome": "COMPLETED",
     "understanding_confirmed": True,
 })
@@ -610,7 +612,7 @@ _, ce_chg = manager.call("POST", f"{h.G104}/conclusion-events", {
 _, duty_before = manager.call("GET", f"{h.G104}/criteria/conclusion-duty?conclusion_event_id={ce_chg['id']}")
 inst_concl = h.create_and_issue_doc(
     manager, exec1, "CONCLUSION_CHANGE", concl_chg_ver_id, c_chg, p_chg,
-    business_root_key=f"CONCL:{ce_chg['id']}",
+    business_root_key=f"CONCL:{ce_chg['id']}", source_event_id=str(ce_chg["id"]),
 )
 _, duty_issued = manager.call("GET", f"{h.G104}/criteria/conclusion-duty?conclusion_event_id={ce_chg['id']}")
 manager.call("POST", f"{h.G104}/deliveries/execute", {

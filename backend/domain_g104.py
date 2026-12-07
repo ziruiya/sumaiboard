@@ -62,6 +62,12 @@ REPORT_PHONE_REQUIRED_CONDITIONS = (
     "qa_possible",
     "understanding",
 )
+# Act 14(1) and Rule 35. The IDs are independent of template and baseline items.
+CONCLUSION_STATUTORY_ITEMS_V1 = (
+    "rental_housing", "management_method", "contract_period", "remuneration",
+    "renewal_termination", "manager_registration", "management_services",
+    "subcontracting", "liability", "owner_reporting", "tenant_notification",
+)
 EXEMPTION_END_KINDS = {"EXPIRY_NATURAL", "FUTURE_REVOCATION", "ORIGINAL_ERROR"}
 CHANGE_MODES = {"FULL", "DELTA", "NONE"}
 # applicability_determinations.conclusion is VARCHAR(24); map >24-char
@@ -267,6 +273,36 @@ def _check_datetime(value, field):
     return dt
 
 
+def _check_fact_time(value, field):
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value.strip())
+        except ValueError:
+            pass
+    return _check_datetime(value, field)
+
+
+def _fact_interval(fact):
+    # The day is half-open. An exact timestamp is a single instant.
+    day = fact.toordinal()
+    if isinstance(fact, datetime):
+        point = (day, fact.hour, fact.minute, fact.second, fact.microsecond)
+        return point, point
+    return (day, 0, 0, 0, 0), (day + 1, 0, 0, 0, 0)
+
+
+def _fact_before(left, right, *, inclusive=False):
+    if left is None or right is None:
+        return False
+    _, upper = _fact_interval(left)
+    lower, _ = _fact_interval(right)
+    if inclusive or type(left) is date:
+        return upper <= lower
+    return upper < lower
+
+
 def _now_utc():
     return datetime.utcnow()
 
@@ -283,17 +319,15 @@ def canonical_sha256(value):
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def template_version_content_hash(body_definition, layout_sha256, checklist=None):
-    if checklist is None:
-        checklist = (
-            body_definition.get("checklist", [])
-            if isinstance(body_definition, dict) else []
-        )
+def template_version_content_hash(body_definition, layout_sha256, legal_source_refs, *, legacy=False):
+    checklist = body_definition.get("checklist", []) if isinstance(body_definition, dict) else []
     raw = (
         canonical_json(body_definition)
         + (layout_sha256 or "")
         + canonical_json(checklist if checklist is not None else [])
     )
+    if not legacy:
+        raw += canonical_json(legal_source_refs)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -632,11 +666,30 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         )
         if not _is_int(values["contract_id"]):
             invalid("contract_id は整数で指定してください")
-        if values["duty_kind"] not in DUTY_KINDS:
+        duty_kind = values["duty_kind"]
+        conclusion = values["conclusion"]
+        if not isinstance(duty_kind, str) or duty_kind not in DUTY_KINDS:
             invalid("duty_kind が正しくありません")
-        if values["conclusion"] not in APPLICABILITY_CONCLUSIONS:
-            invalid("conclusion が正しくありません")
-        _check_str(values["basis"], "basis", 10000)
+        change_modes = {"FULL", "DELTA", "NONE"}
+        allowed = (change_modes if duty_kind == "EXPLANATION_CHANGE"
+                   else APPLICABILITY_CONCLUSIONS - change_modes)
+        if not isinstance(conclusion, str) or conclusion not in allowed:
+            invalid("conclusion が duty_kind と一致しません")
+        basis = _check_str(values["basis"], "basis", 10000)
+        try:
+            parsed = json.loads(basis)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and (parsed.keys() & {
+            "confirmed_by_executive", "confirmed_by", "confirmed_at", "confirm_note",
+        }):
+            invalid("確認情報は承認操作でのみ登録できます")
+        if duty_kind == "REPORT" and conclusion == "NOT_APPLICABLE" and (
+            isinstance(parsed, dict) and "complaint_id" in parsed
+        ):
+            invalid("苦情の除外判定には exclude-from-report を使用してください")
+        if duty_kind == "EXPLANATION_CHANGE" and conclusion == "NONE":
+            invalid("変更説明不要の確認には change-determinations を使用してください")
 
         def operation(db):
             get(db, "management_contracts", values["contract_id"])
@@ -673,7 +726,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                        WHERE tenant_id=? ORDER BY id""",
                     (TENANT_ID,),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            return [_historical_applicability_view(db, row) for row in rows]
 
     @router.post("/legal-confirmations")
     def upsert_legal_confirmation(payload: dict, actor=Depends(manager)):
@@ -920,9 +973,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     (TENANT_ID, template_id),
                 ).fetchone()
                 version_no = int(max_row["m"]) + 1
-            checklist = body_def.get("checklist", [])
             content_hash = template_version_content_hash(
-                body_def, layout_sha, checklist,
+                body_def, layout_sha, legal_refs,
             )
             row_id = insert(db, actor, "document_template_versions", dict(
                 template_id=template_id,
@@ -998,7 +1050,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if planned_to is not None and planned_to < planned_from:
                 invalid("planned_to は planned_from 以降である必要があります")
             content_hash = template_version_content_hash(
-                body_def, layout_sha, body_def.get("checklist", []),
+                body_def, layout_sha, legal_refs,
             )
             update(db, actor, "document_template_versions", ver, dict(
                 body_definition=canonical_json(body_def),
@@ -1018,40 +1070,47 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
+    def template_hash_for_row(db, ver, *, legacy=False):
+        layout_sha = (
+            get(db, "stored_files", ver["layout_file_id"])["sha256"]
+            if ver["layout_file_id"] is not None else ""
+        )
+        return template_version_content_hash(
+            _parse_json(ver["body_definition"], {}), layout_sha,
+            _parse_json(ver["legal_source_refs"], {}), legacy=legacy,
+        )
+
     @router.post("/template-versions/{version_id}/approve")
     def approve_template_version(version_id: int,
                                  payload: Optional[dict] = Body(default=None),
                                  actor=Depends(executive)):
+        values = body_of(payload or {}, ("reapprove_legacy",))
+
         def operation(db):
             ver = get(db, "document_template_versions", version_id, lock=True)
-            if ver["status"] != "DRAFT":
-                conflict(f"状態 {ver['status']} のテンプレート版は承認できません")
+            status = ver["status"]
+            reapprove_legacy = values.get("reapprove_legacy") is True
+            allowed = ("DRAFT", "APPROVED", "ACTIVE", "SUPERSEDED") if reapprove_legacy else ("DRAFT",)
+            if status not in allowed:
+                conflict(f"状態 {status} のテンプレート版は承認できません")
             if ver["created_by"] == actor.user_id:
                 invalid("テンプレート版の作成者と承認者は同一人物ではいけません")
-            body_def = _parse_json(ver["body_definition"], {})
-            layout_sha = ""
-            if ver["layout_file_id"] is not None:
-                layout_sha = get(db, "stored_files", ver["layout_file_id"])["sha256"]
-            checklist = (
-                body_def.get("checklist", [])
-                if isinstance(body_def, dict) else []
-            )
-            recomputed = template_version_content_hash(
-                body_def, layout_sha, checklist,
-            )
-            if recomputed != ver["content_hash"]:
+            recomputed = template_hash_for_row(db, ver)
+            expected = template_hash_for_row(db, ver, legacy=True) if reapprove_legacy else recomputed
+            if expected != ver["content_hash"]:
                 conflict(
                     "テンプレート内容ハッシュが一致しないため承認が失効しました（DC-15）"
                 )
             update(db, actor, "document_template_versions", ver, dict(
-                status="APPROVED",
+                status="APPROVED" if status == "DRAFT" else status,
                 approved_by=actor.user_id,
                 approved_at=_now_utc(),
+                content_hash=recomputed,
             ))
             audit104(
                 db, actor, "g104.template_versions.approve",
                 "document_template_versions", version_id,
-                ref=ver["content_hash"],
+                ref=recomputed,
             )
             return _template_version_view(
                 get(db, "document_template_versions", version_id),
@@ -1077,6 +1136,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     f"状態 {ver['status']} のテンプレート版は有効化できません"
                     "（APPROVED が必要です）"
                 )
+            if ver["content_hash"] != template_hash_for_row(db, ver):
+                conflict("テンプレート内容ハッシュが一致しないため承認が失効しました（DC-15）")
             tmpl = get(db, "document_templates", ver["template_id"], lock=True)
             others = db.execute(
                 """SELECT * FROM document_template_versions
@@ -1185,7 +1246,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 law_source_ref=values["law_source_ref"],
                 items=canonical_json(values["items"]),
                 effective_from=effective_from,
-                status="ACTIVE",
+                status="PENDING",
                 registered_by=actor.user_id,
                 confirmed_by=None,
                 version=values["version"],
@@ -1209,11 +1270,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             base = get(db, "statutory_baselines", baseline_id, lock=True)
             if base["registered_by"] == actor.user_id:
                 invalid("基準の登録者と確認者は同一人物ではいけません")
-            if base["status"] != "ACTIVE":
-                conflict("ACTIVE な基準のみ確認できます")
+            if base["status"] != "PENDING" and not (
+                base["status"] == "ACTIVE" and base["confirmed_by"] is None
+            ):
+                conflict("未確認の法定基準のみ確認できます")
             update(
                 db, actor, "statutory_baselines", base,
-                {"confirmed_by": actor.user_id}, bump_version=False,
+                {"confirmed_by": actor.user_id, "status": "ACTIVE"}, bump_version=False,
             )
             audit104(
                 db, actor, "g104.baselines.confirm",
@@ -1301,6 +1364,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             "source_event_id": inst["source_event_id"],
         })
 
+    def correction_mismatch(parent, child):
+        for field in ("business_root_key", "management_contract_id", "document_type"):
+            if parent[field] != child[field]:
+                return f"{field} が差し替え元と一致しません"
+        if child["revision_no"] <= parent["revision_no"]:
+            return "revision_no は差し替え元より大きい必要があります"
+        return None
+
+    def confirmed_baseline(base):
+        return (base is not None and base["confirmed_by"] is not None
+                and base["confirmed_by"] != base["registered_by"])
+
     @router.post("/instances", status_code=201)
     def create_instance(payload: dict, actor=Depends(manager)):
         values = body_of(
@@ -1314,13 +1389,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "supersedes_instance_id",
             ),
             required=(
-                "document_type", "template_version_id",
+                "document_type",
                 "management_contract_id", "recipient_party_id",
                 "business_root_key", "content_snapshot",
             ),
         )
         _check_str(values["document_type"], "document_type", 48)
-        if not _is_int(values["template_version_id"]):
+        version_id = values.get("template_version_id")
+        if version_id is not None and not _is_int(version_id):
             invalid("template_version_id は整数で指定してください")
         if not _is_int(values["management_contract_id"]):
             invalid("management_contract_id は整数で指定してください")
@@ -1339,6 +1415,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("applicability_mode が正しくありません")
         intake_kind = values.get("intake_kind") or "NORMAL"
         _check_str(intake_kind, "intake_kind", 24)
+        if intake_kind == "HISTORICAL_ACCEPTED":
+            invalid("intake_kind=HISTORICAL_ACCEPTED は accept-historical 専用です")
         source_fact_type = values.get("source_fact_type")
         if source_fact_type is not None and source_fact_type not in SOURCE_FACT_TYPES:
             invalid("source_fact_type が正しくありません")
@@ -1365,14 +1443,29 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
             if legal_app not in LEGAL_APPLICABILITY_VALUES:
                 invalid("legal_applicability が正しくありません")
+            if legal_class == "FINANCIAL_STATEMENT" and (
+                source_fact_type is not None or values.get("source_event_id") is not None
+            ):
+                invalid("03 の生成事実は register-03 で登録してください")
 
-            ver = get(
-                db, "document_template_versions", values["template_version_id"],
-            )
+            if version_id is None:
+                ver = db.execute(
+                    """SELECT v.* FROM document_templates t
+                       JOIN document_template_versions v
+                         ON v.tenant_id=t.tenant_id AND v.id=t.default_version_id
+                         AND v.template_id=t.id
+                       WHERE t.tenant_id=? AND t.id=? AND t.document_type=?
+                         AND t.status='ACTIVE' AND v.status='ACTIVE'""",
+                    (TENANT_ID, dtype["default_template_id"], values["document_type"]),
+                ).fetchone()
+                if ver is None:
+                    invalid("既定テンプレートに ACTIVE な版がありません")
+            else:
+                ver = get(db, "document_template_versions", version_id)
             tmpl = get(db, "document_templates", ver["template_id"])
             if tmpl["document_type"] != values["document_type"]:
                 invalid("テンプレート版の document_type が一致しません")
-            get(db, "management_contracts", values["management_contract_id"])
+            get(db, "management_contracts", values["management_contract_id"], lock=True)
             get(db, "parties", values["recipient_party_id"])
 
             root_key = values["business_root_key"]
@@ -1387,8 +1480,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 parent = get(db, "document_instances", supersedes_id, lock=True)
                 if parent["status"] != "ISSUED":
                     conflict("差し替え元の文書インスタンスは ISSUED である必要があります")
-                if parent["business_root_key"] != root_key:
-                    invalid("business_root_key が差し替え元と一致しません")
+                mismatch = correction_mismatch(
+                    parent, dict(values, revision_no=values.get("revision_no") or parent["revision_no"] + 1),
+                )
+                if mismatch:
+                    invalid(mismatch)
                 issued_child = db.execute(
                     """SELECT id FROM document_instances
                        WHERE tenant_id=? AND supersedes_instance_id=?
@@ -1399,55 +1495,52 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     conflict("差し替え元は既に後続版により改訂されています")
 
             explicit_rev = values.get("revision_no")
-            if explicit_rev is not None:
-                next_rev = explicit_rev
-            elif supersedes_id is not None:
-                existing_draft = next(
-                    (
-                        r for r in root_rows
-                        if r["status"] == "DRAFT"
-                        and r["supersedes_instance_id"] == supersedes_id
-                    ),
-                    None,
-                )
-                if existing_draft is not None:
-                    return _instance_view(existing_draft)
-                max_rev = max((int(r["revision_no"]) for r in root_rows), default=0)
-                next_rev = max_rev + 1
+            matching = None
+            if explicit_rev is None and supersedes_id is not None:
+                matching = next((r for r in root_rows if r["status"] == "DRAFT"
+                                 and r["supersedes_instance_id"] == supersedes_id), None)
+                next_rev = (matching["revision_no"] if matching is not None
+                            else max(r["revision_no"] for r in root_rows) + 1)
             else:
-                next_rev = 1
+                next_rev = explicit_rev or 1
+                matching = next((r for r in root_rows if r["revision_no"] == next_rev), None)
 
-            matching = next(
-                (r for r in root_rows if int(r["revision_no"]) == next_rev),
-                None,
-            )
-            if matching is not None:
-                if matching["status"] == "DRAFT":
-                    return _instance_view(matching)
-                conflict(
-                    f"business_root_key={root_key} revision_no={next_rev} は"
-                    f"既に存在します（status={matching['status']}）"
-                )
-
-            content_hash = canonical_sha256(values["content_snapshot"])
-            row_id = insert(db, actor, "document_instances", dict(
+            row_values = dict(
                 document_type=values["document_type"],
                 legal_class=legal_class,
                 legal_applicability=legal_app,
                 applicability_mode=app_mode,
                 intake_kind=intake_kind,
-                template_version_id=values["template_version_id"],
+                template_version_id=ver["id"],
                 management_contract_id=values["management_contract_id"],
                 recipient_party_id=values["recipient_party_id"],
-                subject_refs=canonical_json(subject_refs),
+                subject_refs=subject_refs,
                 business_root_key=root_key,
                 revision_no=next_rev,
                 supersedes_instance_id=supersedes_id,
-                content_snapshot=canonical_json(values["content_snapshot"]),
-                content_hash=content_hash,
+                content_snapshot=values["content_snapshot"],
+                content_hash=canonical_sha256(values["content_snapshot"]),
                 source_fact_type=source_fact_type,
                 source_event_id=values.get("source_event_id"),
                 status="DRAFT",
+            )
+            if matching is not None:
+                if matching["status"] == "DRAFT":
+                    saved = _instance_view(matching)
+                    if canonical_json({key: saved[key] for key in row_values}) == canonical_json(row_values) \
+                            and saved["file_id"] is None:
+                        return saved
+                    conflict("同一の冪等キーで文書内容が異なります")
+                conflict(
+                    f"business_root_key={root_key} revision_no={next_rev} は"
+                    f"既に存在します（status={matching['status']}）"
+                )
+            if supersedes_id is None and (root_rows or next_rev != 1):
+                invalid("revision_no の後続版には差し替え元が必要です")
+
+            row_id = insert(db, actor, "document_instances", dict(
+                row_values, subject_refs=canonical_json(subject_refs),
+                content_snapshot=canonical_json(values["content_snapshot"]),
             ))
             audit104(
                 db, actor, "g104.instances.create",
@@ -1517,16 +1610,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                    WHERE tenant_id=? AND id=?""",
                 (TENANT_ID, inst["template_version_id"]),
             ).fetchone()
-            if ver is None or ver["status"] not in ("ACTIVE", "APPROVED"):
-                fail_issue(
-                    "テンプレート版が有効（ACTIVE/APPROVED）ではありません（DC-14）"
-                )
-            if ver["actual_from"] is not None:
-                start_d = _as_date(ver["actual_from"])
-                end_d = _as_date(ver["actual_to"])
-            else:
-                start_d = _as_date(ver["planned_from"])
-                end_d = _as_date(ver["planned_to"])
+            if (ver is None or ver["status"] not in ("ACTIVE", "SUPERSEDED")
+                    or ver["actual_from"] is None
+                    or (ver["status"] == "SUPERSEDED" and ver["actual_to"] is None)):
+                fail_issue("テンプレート版に有効な実適用期間がありません（DC-14）")
+            if ver["content_hash"] != template_hash_for_row(db, ver):
+                fail_issue("テンプレート内容ハッシュが一致しないため承認が失効しました（DC-15）")
+            start_d = _as_date(ver["actual_from"])
+            end_d = _as_date(ver["actual_to"])
             if (start_d is not None and fact_date < start_d) or (
                 end_d is not None and fact_date > end_d
             ):
@@ -1536,12 +1627,19 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 )
             legal_refs = _parse_json(ver["legal_source_refs"], {})
             if isinstance(legal_refs, dict) and legal_refs.get("baseline_id") is not None:
+                baseline_ref = legal_refs["baseline_id"]
+                if not (_is_int(baseline_ref) or (
+                    isinstance(baseline_ref, str) and re.fullmatch(r"[1-9][0-9]{0,18}", baseline_ref)
+                )):
+                    fail_issue("法定基準の baseline_id が正しくありません（DC-14）")
                 ref_base = db.execute(
                     """SELECT * FROM statutory_baselines
                        WHERE tenant_id=? AND id=?""",
-                    (TENANT_ID, int(legal_refs["baseline_id"])),
+                    (TENANT_ID, int(baseline_ref)),
                 ).fetchone()
-                if ref_base is None or ref_base["status"] != "ACTIVE":
+                allowed_base_status = (("ACTIVE", "SUPERSEDED") if ver["status"] == "SUPERSEDED"
+                                       else ("ACTIVE",))
+                if not confirmed_baseline(ref_base) or ref_base["status"] not in allowed_base_status:
                     fail_issue(
                         "テンプレート版が参照する法定基準が失効（SUPERSEDED / "
                         "NOT_APPLICABLE）しています（DC-14）"
@@ -1564,6 +1662,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             active_base = db.execute(
                 """SELECT * FROM statutory_baselines
                    WHERE tenant_id=? AND legal_class=? AND status='ACTIVE'
+                     AND confirmed_by IS NOT NULL AND confirmed_by<>registered_by
                    ORDER BY version DESC, id DESC LIMIT 1""",
                 (TENANT_ID, inst["legal_class"]),
             ).fetchone()
@@ -1698,12 +1797,45 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
             # Gate 6: FINANCIAL_STATEMENT source_fact_type cannot be DRAFT/案
             if inst["legal_class"] == "FINANCIAL_STATEMENT":
+                if inst["source_fact_type"] is not None or inst["source_event_id"] is not None:
+                    source_file = (
+                        get(db, "stored_files", inst["file_id"])
+                        if inst["file_id"] is not None else None
+                    )
+                    generation = (_parse_json(source_file["g104_generation_fact"], {})
+                                  if source_file is not None else {})
+                    source_refs = _parse_json(inst["subject_refs"], {})
+                    if (
+                        not isinstance(generation, dict)
+                        or generation.get("registered_instance_id") != instance_id
+                        or generation.get("event_id") != inst["source_event_id"]
+                        or generation.get("file_sha256") != source_file["sha256"]
+                        or not isinstance(source_refs, dict)
+                        or generation.get("style_version_id") != source_refs.get("style_version_id")
+                        or any(generation.get(field) != inst[field] for field in (
+                            "document_type", "management_contract_id", "recipient_party_id",
+                            "source_fact_type", "template_version_id", "file_id",
+                        ))
+                    ):
+                        fail_issue("会計書面を 03 の生成事実と照合できません")
                 sft = inst["source_fact_type"]
                 if sft in DRAFT_FACT_TYPES or (
                     sft is not None and sft not in SOURCE_FACT_TYPES
                 ):
                     fail_issue(
                         "会計書面の案（DRAFT/案）は確定版として発行できません（DC-36）"
+                    )
+
+            parent = None
+            if inst["supersedes_instance_id"] is not None:
+                parent = get(db, "document_instances", inst["supersedes_instance_id"], lock=True)
+                mismatch = correction_mismatch(parent, inst)
+                if mismatch:
+                    fail_issue(mismatch)
+                if parent["status"] != "ISSUED":
+                    fail_issue(
+                        "差し替え元文書が ISSUED ではないため発行できません",
+                        exc_fn=conflict,
                     )
 
             # Gate 7: File generation, doc_number sequence, ISSUED, parent CORRECTED
@@ -1777,16 +1909,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     required_set_payload["set_hash"]
             package_hash = canonical_sha256(package_manifest)
 
-            if inst["supersedes_instance_id"] is not None:
-                parent = get(
-                    db, "document_instances",
-                    int(inst["supersedes_instance_id"]), lock=True,
-                )
-                if parent["status"] != "ISSUED":
-                    fail_issue(
-                        "差し替え元文書が ISSUED ではないため発行できません",
-                        exc_fn=conflict,
-                    )
+            if parent is not None:
                 update(
                     db, actor, "document_instances", parent,
                     {"status": "CORRECTED"},
@@ -1893,12 +2016,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         )
         _check_str(values["source_event_id"], "source_event_id", 120)
         doc_type = values["document_type"]
-        if doc_type not in FINANCIAL_03_DOCUMENT_TYPES:
+        if not isinstance(doc_type, str) or doc_type not in FINANCIAL_03_DOCUMENT_TYPES:
             invalid(
                 "register-03 は SETTLEMENT_STATEMENT / REMITTANCE_DETAIL / "
                 "ANNUAL_SUMMARY のみ登録できます"
             )
-        if values["source_fact_type"] not in SOURCE_FACT_TYPES:
+        if not isinstance(values["source_fact_type"], str) or values["source_fact_type"] not in SOURCE_FACT_TYPES:
             invalid("source_fact_type が正しくありません")
         if not _is_int(values["file_id"]):
             invalid("file_id は整数で指定してください")
@@ -1912,55 +2035,81 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         if raw_subject_refs is not None and not isinstance(raw_subject_refs, dict):
             invalid("subject_refs は JSON オブジェクトで指定してください")
         subject_refs = dict(raw_subject_refs or {})
-        if values.get("style_version_id") is not None:
-            subject_refs["style_version_id"] = str(values["style_version_id"])
+        style_id = values.get("style_version_id")
         raw_tpl_ver = values.get("template_version_id")
-        if isinstance(raw_tpl_ver, str) and raw_tpl_ver.strip():
-            subject_refs["style_version_id"] = raw_tpl_ver.strip()
+        if isinstance(raw_tpl_ver, str):
+            _check_str(raw_tpl_ver, "template_version_id", 120)
+            if style_id is not None and style_id != raw_tpl_ver:
+                invalid("style_version_id が template_version_id と一致しません")
+            style_id, raw_tpl_ver = raw_tpl_ver, None
+        elif raw_tpl_ver is not None and not _is_int(raw_tpl_ver):
+            invalid("template_version_id が正しくありません")
+        if style_id is not None:
+            _check_str(style_id, "style_version_id", 120)
         app_mode = values.get("applicability_mode")
         if app_mode not in APPLICABILITY_MODES:
             invalid("applicability_mode が正しくありません")
         intake_kind = values.get("intake_kind") or "NORMAL"
         _check_str(intake_kind, "intake_kind", 24)
+        if intake_kind == "HISTORICAL_ACCEPTED":
+            invalid("intake_kind=HISTORICAL_ACCEPTED は accept-historical 専用です")
         root_key = values.get("business_root_key") or (
             f"FINANCIAL:{values['source_event_id']}"
         )
         _check_str(root_key, "business_root_key", 191)
 
         def operation(db):
-            existing = db.execute(
-                """SELECT * FROM document_instances
-                   WHERE tenant_id=? AND source_event_id=?
-                   ORDER BY id LIMIT 1 FOR UPDATE""",
-                (TENANT_ID, values["source_event_id"]),
+            event_id_match = re.fullmatch(r"g103:([1-9][0-9]{0,18})", values["source_event_id"])
+            if event_id_match is None:
+                invalid("03 の生成事実が見つかりません")
+            file_id = int(event_id_match.group(1))
+            sf = db.execute(
+                "SELECT * FROM stored_files WHERE tenant_id=? AND id=? FOR UPDATE",
+                (TENANT_ID, file_id),
             ).fetchone()
-            if existing is not None:
-                return _instance_view(existing)
+            event = _parse_json(sf["g104_generation_fact"]) if sf is not None else None
+            if not isinstance(event, dict) or event.get("event_id") != values["source_event_id"]:
+                invalid("03 の生成事実が見つかりません")
+            existing = (
+                get(db, "document_instances", event["registered_instance_id"])
+                if event.get("registered_instance_id") is not None else None
+            )
 
-            sf = get(db, "stored_files", values["file_id"])
-            if values.get("file_sha256") is not None and (
-                sf["sha256"] != values["file_sha256"]
+            def mismatch(reason):
+                if existing is not None:
+                    conflict(f"同一の生成イベントで登録内容が異なります: {reason}")
+                invalid(reason)
+
+            for field in ("document_type", "management_contract_id", "recipient_party_id",
+                          "source_fact_type", "file_id"):
+                if values[field] != event[field]:
+                    mismatch(f"{field} が 03 の生成事実と一致しません")
+            if sf["id"] != event["file_id"] or sf["sha256"] != event["file_sha256"] or (
+                values.get("file_sha256") is not None and values["file_sha256"] != event["file_sha256"]
             ):
-                invalid("file_sha256 が stored_files と一致しません")
-            get(db, "management_contracts", values["management_contract_id"])
-            get(db, "parties", values["recipient_party_id"])
+                mismatch("file_sha256 が 03 の生成事実と一致しません")
 
-            resolved_tpl_ver_id = 0
-            if _is_int(raw_tpl_ver):
-                get(db, "document_template_versions", raw_tpl_ver)
-                resolved_tpl_ver_id = raw_tpl_ver
-            else:
-                active_ver = db.execute(
-                    """SELECT v.id FROM document_template_versions v
-                       JOIN document_templates t
-                         ON t.tenant_id=v.tenant_id AND t.id=v.template_id
-                       WHERE v.tenant_id=? AND t.document_type=?
-                         AND v.status='ACTIVE'
-                       ORDER BY v.id DESC LIMIT 1""",
-                    (TENANT_ID, doc_type),
-                ).fetchone()
-                if active_ver is not None:
-                    resolved_tpl_ver_id = int(active_ver["id"])
+            resolved_tpl_ver_id = event["template_version_id"] or 0
+            if raw_tpl_ver is not None and raw_tpl_ver != event["template_version_id"]:
+                mismatch("テンプレート版が 03 の生成事実と一致しません")
+            if resolved_tpl_ver_id:
+                ver = get(db, "document_template_versions", resolved_tpl_ver_id)
+                if get(db, "document_templates", ver["template_id"])["document_type"] != doc_type:
+                    mismatch("テンプレート版の document_type が一致しません")
+
+            for claimed_style in (style_id, subject_refs.get("style_version_id")):
+                if claimed_style is not None and claimed_style != event["style_version_id"]:
+                    mismatch("style_version_id が 03 の生成事実と一致しません")
+            subject_refs["style_version_id"] = event["style_version_id"]
+            if existing is not None:
+                saved = _instance_view(existing)
+                if (saved["business_root_key"] != root_key
+                        or saved["applicability_mode"] != app_mode
+                        or saved["intake_kind"] != intake_kind
+                        or canonical_json(saved["subject_refs"]) != canonical_json(subject_refs)
+                        or saved["content_hash"] != canonical_sha256(values["content_snapshot"])):
+                    mismatch("文書の登録内容が一致しません")
+                return saved
 
             content_hash = canonical_sha256(values["content_snapshot"])
             row_id = insert(db, actor, "document_instances", dict(
@@ -1982,6 +2131,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 file_id=values["file_id"],
                 status="DRAFT",
             ))
+            generation = dict(event, registered_instance_id=row_id)
+            update(db, actor, "stored_files", sf, {
+                "g104_generation_fact": canonical_json(generation),
+            })
             audit104(
                 db, actor, "g104.instances.register_03",
                 "document_instances", row_id,
@@ -1995,10 +2148,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def list_pending_03():
         with connect() as db:
             rows = db.execute(
-                """SELECT * FROM document_instances
-                   WHERE tenant_id=? AND source_event_id IS NOT NULL
-                     AND status='DRAFT'
-                   ORDER BY id""",
+                """SELECT i.* FROM document_instances i
+                   JOIN stored_files f ON f.tenant_id=i.tenant_id AND f.id=i.file_id
+                     AND JSON_EXTRACT(f.g104_generation_fact, '$.registered_instance_id')=i.id
+                   WHERE i.tenant_id=? AND i.status='DRAFT'
+                   ORDER BY i.id""",
                 (TENANT_ID,),
             ).fetchall()
             return [_instance_view(r) for r in rows]
@@ -2007,12 +2161,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 dependencies=[Depends(g104_read)])
     def get_instance_by_event(source_event_id: str):
         with connect() as db:
-            row = db.execute(
-                """SELECT * FROM document_instances
-                   WHERE tenant_id=? AND source_event_id=?
-                   ORDER BY id LIMIT 1""",
-                (TENANT_ID, source_event_id),
-            ).fetchone()
+            if source_event_id.startswith("g103:"):
+                row = db.execute(
+                    """SELECT i.* FROM document_instances i
+                       JOIN stored_files f ON f.tenant_id=i.tenant_id AND f.id=i.file_id
+                         AND JSON_EXTRACT(f.g104_generation_fact, '$.registered_instance_id')=i.id
+                       WHERE i.tenant_id=? AND i.source_event_id=?""",
+                    (TENANT_ID, source_event_id),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    """SELECT * FROM document_instances
+                       WHERE tenant_id=? AND source_event_id=? ORDER BY id LIMIT 1""",
+                    (TENANT_ID, source_event_id),
+                ).fetchone()
             if row is None:
                 raise HTTPException(404, "指定されたデータが見つかりません")
             return _instance_view(row)
@@ -2055,75 +2217,101 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def _block_view(row):
         return _deserialize_row(row, ("scope",))
 
+    def _provision_block_scope(scope):
+        allowed = {
+            "document_types": LEGAL_CLASS_BY_DOCUMENT_TYPE,
+            "method_types": ELECTRONIC_METHODS,
+        }
+        if not isinstance(scope, dict) or scope.keys() - allowed.keys():
+            invalid("scope の構造が正しくありません")
+        for key, items in scope.items():
+            if not isinstance(items, list) or any(
+                not isinstance(item, str) or item not in allowed[key] for item in items
+            ):
+                invalid(f"scope.{key} が正しくありません")
+        return scope
+
+    def _persisted_block_scope(block):
+        try:
+            return _provision_block_scope(_parse_json(block["scope"]))
+        except (HTTPException, ValueError):
+            return None
+
     def check_provision_gate(db, party_id, document_type, method_type,
                              record_format=None, *, at_time=None,
-                             consent_id=None):
+                             consent_id=None, historical=False,
+                             require_format=False):
         if method_type in DISABLED_PORTAL_METHODS:
             return (
                 False, None,
                 f"ポータル交付方法 {method_type} は G1-06 まで無効化されています",
             )
-        now = at_time or _now_utc()
+        if require_format and (not isinstance(record_format, str) or not record_format.strip()):
+            return False, None, "電子交付の record_format が確認できません"
+        fact = at_time if historical else (at_time or _now_utc())
+        if fact is None:
+            return False, None, "電子交付の発生日時が確認できません"
+        fact_start, _ = _fact_interval(fact)
         blocks = db.execute(
             """SELECT * FROM provision_blocks
-               WHERE tenant_id=? AND party_id=? AND status='ACTIVE_BLOCK'""",
+               WHERE tenant_id=? AND party_id=?
+                 AND status IN ('ACTIVE_BLOCK', 'FORMALIZED', 'RELEASED')""",
             (TENANT_ID, party_id),
         ).fetchall()
         for blk in blocks:
-            scope = _parse_json(blk["scope"], {})
-            doc_types = (
-                scope.get("document_types") or []
-                if isinstance(scope, dict) else []
-            )
-            m_types = (
-                scope.get("method_types") or []
-                if isinstance(scope, dict) else []
-            )
-            doc_match = (len(doc_types) == 0) or (document_type in doc_types)
-            meth_match = (len(m_types) == 0) or (method_type in m_types)
-            if doc_match and meth_match:
+            start = blk["received_at"]
+            end = blk["ended_at"]
+            if end is None and blk["status"] != "ACTIVE_BLOCK":
+                # Legacy transitions changed only status and updated_at.
+                end = blk["updated_at"]
+            if (_fact_before(fact, start)
+                    or (end is not None and _fact_interval(end)[0] <= fact_start)):
+                continue
+            scope = _persisted_block_scope(blk)
+            if scope is None:
+                return False, None, f"提供停止ブロック（id={blk['id']}）の scope が不正です"
+            docs = scope.get("document_types", [])
+            methods = scope.get("method_types", [])
+            if (not docs or document_type in docs) and (not methods or method_type in methods):
                 return (
                     False, None,
                     f"提供停止ブロック（id={blk['id']}）が有効なため電子提供できません",
                 )
 
         rows = db.execute(
-            """SELECT g.id AS grant_id, g.consent_id, c.record_format
+            """SELECT g.*, c.record_format, c.status AS consent_status,
+                      c.valid_from, c.valid_to
                FROM consent_grants g
                JOIN electronic_consents c
                  ON c.tenant_id=g.tenant_id AND c.id=g.consent_id
-               WHERE g.tenant_id=? AND c.party_id=? AND c.status='ACTIVE'
-                 AND g.grant_status='ACTIVE'
-                 AND g.document_type=? AND g.method_type=?
-                 AND g.grant_valid_from<=?
-                 AND (g.grant_valid_to IS NULL OR g.grant_valid_to>?)
-               ORDER BY g.id DESC""",
-            (TENANT_ID, party_id, document_type, method_type, now, now),
-        ).fetchall()
-        for r in rows:
-            if record_format is not None and r["record_format"] != record_format:
-                continue
-            if consent_id is not None and int(r["consent_id"]) != int(consent_id):
-                continue
-            return (True, int(r["consent_id"]), "OK")
-        return (False, None, "有効な電子承諾（consent_grant）が存在しません")
-
-    def _historical_grant_covered(db, party_id, document_type, method_type,
-                                  occurred_at):
-        row = db.execute(
-            """SELECT g.id FROM consent_grants g
-               JOIN electronic_consents c
-                 ON c.tenant_id=g.tenant_id AND c.id=g.consent_id
                WHERE g.tenant_id=? AND c.party_id=?
-                 AND c.status<>'PENDING_EVIDENCE'
                  AND g.document_type=? AND g.method_type=?
-                 AND g.grant_valid_from<=?
-                 AND (g.grant_valid_to IS NULL OR g.grant_valid_to>?)
-               LIMIT 1""",
-            (TENANT_ID, party_id, document_type, method_type,
-             occurred_at, occurred_at),
-        ).fetchone()
-        return row is not None
+               ORDER BY g.id DESC""",
+            (TENANT_ID, party_id, document_type, method_type),
+        ).fetchall()
+        for row in rows:
+            if row["consent_status"] not in ("ACTIVE", "WITHDRAWN", "SUPERSEDED"):
+                continue
+            if row["consent_status"] != "ACTIVE" and (not historical or row["valid_to"] is None):
+                continue
+            if row["grant_status"] == "ENDED":
+                if (not historical or row["grant_valid_to"] is None
+                        or row["end_reason"] not in ("WITHDRAWN", "SUPERSEDED")):
+                    continue
+            elif row["grant_status"] != "ACTIVE" or row["end_reason"] is not None:
+                continue
+            starts = (row["grant_valid_from"], row["valid_from"])
+            ends = (row["grant_valid_to"], row["valid_to"])
+            if any(start is None or _fact_interval(start)[0] > fact_start for start in starts):
+                continue
+            if any(end is not None and not _fact_before(fact, end) for end in ends):
+                continue
+            if record_format is not None and row["record_format"] != record_format:
+                continue
+            if consent_id is not None and row["consent_id"] != consent_id:
+                continue
+            return True, row["consent_id"], "OK"
+        return False, None, "有効な電子承諾（consent_grant）が存在しません"
 
     @router.post("/consents", status_code=201)
     def create_consent(payload: dict, actor=Depends(manager)):
@@ -2233,13 +2421,26 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 grant_map[(dt, mt)] = gid
         return grant_map
 
+    def check_consent_role(actor, consent_id, action, roles):
+        if role_of(actor) not in roles:
+            reason = "この操作を行う権限がありません"
+            reject_audit(actor, f"g104.consents.{action}_rejected",
+                         "electronic_consents", consent_id, reason)
+            raise HTTPException(403, reason)
+
+    def lock_consent_by_party(db, consent_id):
+        consent = get(db, "electronic_consents", consent_id)
+        get(db, "parties", consent["party_id"], lock=True)
+        return get(db, "electronic_consents", consent_id, lock=True)
+
     @router.post("/consents/{consent_id}/activate")
     def activate_consent(consent_id: int,
                          payload: Optional[dict] = Body(default=None),
-                         actor=Depends(executive)):
+                         actor=Depends(require_actor)):
+        check_consent_role(actor, consent_id, "activate", ("executive",))
+
         def operation(db):
-            consent = get(db, "electronic_consents", consent_id, lock=True)
-            get(db, "parties", int(consent["party_id"]), lock=True)
+            consent = lock_consent_by_party(db, consent_id)
             if consent["status"] != "PENDING_EVIDENCE":
                 conflict(
                     f"状態 {consent['status']} の承諾は有効化できません"
@@ -2277,10 +2478,43 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ))
             scope_types = _parse_json(consent["scope_types"], [])
             method_types = _parse_json(consent["method_types"], [])
-            _expand_grants_for_consent(
+            new_grant_map = _expand_grants_for_consent(
                 db, actor, consent["id"], consent["scope_type"],
                 scope_types, method_types, obtained_at,
             )
+            if consent["supersedes_consent_id"] is not None:
+                old_consent = get(db, "electronic_consents", consent["supersedes_consent_id"], lock=True)
+                if old_consent["status"] != "ACTIVE" or old_consent["party_id"] != consent["party_id"]:
+                    conflict("差し替え元の承諾は有効ではありません")
+                old_grants = db.execute(
+                    """SELECT * FROM consent_grants
+                       WHERE tenant_id=? AND consent_id=?
+                       FOR UPDATE""",
+                    (TENANT_ID, old_consent["id"]),
+                ).fetchall()
+                for og in old_grants:
+                    new_gid = new_grant_map.get(
+                        (og["document_type"], og["method_type"]),
+                    )
+                    if new_gid is not None and og["end_reason"] == "SUPERSEDED":
+                        conflict("差し替え元の対象承諾は既に差し替え済みです")
+                    if new_gid is not None and og["grant_status"] == "ACTIVE":
+                        update(db, actor, "consent_grants", og, dict(
+                            grant_status="ENDED",
+                            grant_valid_to=obtained_at,
+                            end_reason="SUPERSEDED",
+                            superseded_by_grant_id=new_gid,
+                        ))
+                remaining = db.execute(
+                    """SELECT COUNT(*) AS n FROM consent_grants
+                       WHERE tenant_id=? AND consent_id=? AND grant_status='ACTIVE'""",
+                    (TENANT_ID, old_consent["id"]),
+                ).fetchone()["n"]
+                if int(remaining) == 0:
+                    update(db, actor, "electronic_consents", old_consent, dict(
+                        status="SUPERSEDED",
+                        valid_to=obtained_at,
+                    ))
             audit104(
                 db, actor, "g104.consents.activate",
                 "electronic_consents", consent_id,
@@ -2308,57 +2542,54 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         )
         _check_str(values["withdrawal_channel"], "withdrawal_channel", 24)
         target_types = values.get("scope_document_types")
-        if target_types is not None and not isinstance(target_types, list):
-            invalid("scope_document_types は配列で指定してください")
-        if values.get("withdrawal_evidence_file_id") is not None and not _is_int(
-            values["withdrawal_evidence_file_id"]
+        if target_types is not None and (
+            not isinstance(target_types, list) or not target_types
+            or any(not isinstance(item, str) or item not in LEGAL_CLASS_BY_DOCUMENT_TYPE
+                   for item in target_types)
         ):
+            invalid("scope_document_types が正しくありません")
+        evidence_id = values.get("withdrawal_evidence_file_id")
+        if evidence_id is not None and not _is_int(evidence_id):
             invalid("withdrawal_evidence_file_id は整数で指定してください")
+        scope = set(target_types) if target_types is not None else None
+        request_hash = canonical_sha256(dict(
+            scope=sorted(scope) if scope is not None else None,
+            channel=values["withdrawal_channel"], evidence_file_id=evidence_id,
+        ))
 
         def operation(db):
-            consent = get(db, "electronic_consents", consent_id, lock=True)
-            get(db, "parties", int(consent["party_id"]), lock=True)
-            if consent["status"] != "ACTIVE":
-                conflict(f"状態 {consent['status']} の承諾は撤回できません")
-            if values.get("withdrawal_evidence_file_id") is not None:
-                get(db, "stored_files", values["withdrawal_evidence_file_id"])
+            consent = lock_consent_by_party(db, consent_id)
             grants = db.execute(
                 """SELECT * FROM consent_grants
-                   WHERE tenant_id=? AND consent_id=? FOR UPDATE""",
+                   WHERE tenant_id=? AND consent_id=? ORDER BY id FOR UPDATE""",
                 (TENANT_ID, consent_id),
             ).fetchall()
-            now = _now_utc()
-            scope_set = set(target_types) if target_types is not None else None
-            for g in grants:
-                if g["grant_status"] == "ACTIVE" and (
-                    scope_set is None or g["document_type"] in scope_set
-                ):
-                    update(db, actor, "consent_grants", g, dict(
-                        grant_status="ENDED",
-                        grant_valid_to=now,
-                        end_reason="WITHDRAWN",
+            if scope is not None and scope - {g["document_type"] for g in grants}:
+                invalid("scope_document_types が承諾の対象に含まれていません")
+            affected = [g["id"] for g in grants if g["withdrawal_request_hash"] == request_hash
+                        and g["end_reason"] == "WITHDRAWN"]
+            if not affected:
+                selected = [g for g in grants if g["grant_status"] == "ACTIVE"
+                            and (scope is None or g["document_type"] in scope)]
+                if consent["status"] != "ACTIVE" or not selected:
+                    conflict("対象の有効な承諾がないため撤回できません")
+                if evidence_id is not None:
+                    get(db, "stored_files", evidence_id)
+                now = _now_utc()
+                for grant in selected:
+                    update(db, actor, "consent_grants", grant, dict(
+                        grant_status="ENDED", grant_valid_to=now, end_reason="WITHDRAWN",
+                        withdrawal_request_hash=request_hash,
                     ))
-            remaining = db.execute(
-                """SELECT COUNT(*) AS n FROM consent_grants
-                   WHERE tenant_id=? AND consent_id=? AND grant_status='ACTIVE'""",
-                (TENANT_ID, consent_id),
-            ).fetchone()["n"]
-            consent_patch = dict(
-                withdrawal_channel=values["withdrawal_channel"],
-                withdrawal_evidence_file_id=values.get(
-                    "withdrawal_evidence_file_id"
-                ),
-            )
-            if int(remaining) == 0:
-                consent_patch.update(
-                    status="WITHDRAWN", valid_to=now, withdrawn_at=now,
-                )
-            update(db, actor, "electronic_consents", consent, consent_patch)
-            audit104(
-                db, actor, "g104.consents.withdraw",
-                "electronic_consents", consent_id,
-                ref=values["withdrawal_channel"],
-            )
+                affected = [g["id"] for g in selected]
+                patch = dict(withdrawal_channel=values["withdrawal_channel"],
+                             withdrawal_evidence_file_id=evidence_id)
+                if all(g["grant_status"] != "ACTIVE" or g["id"] in affected for g in grants):
+                    patch.update(status="WITHDRAWN", valid_to=now, withdrawn_at=now)
+                update(db, actor, "electronic_consents", consent, patch)
+                audit104(db, actor, "g104.consents.withdraw", "electronic_consents",
+                         consent_id, ref=values["withdrawal_channel"])
+
             out = _consent_view(get(db, "electronic_consents", consent_id))
             out["grants"] = [
                 dict(r) for r in db.execute(
@@ -2367,13 +2598,16 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     (TENANT_ID, consent_id),
                 ).fetchall()
             ]
+            out["affected_grant_ids"] = affected
+            out["affected_grants"] = [g for g in out["grants"] if g["id"] in affected]
             return out
 
         return write(operation)
 
     @router.post("/consents/{consent_id}/supersede", status_code=201)
     def supersede_consent(consent_id: int, payload: dict,
-                          actor=Depends(manager)):
+                          actor=Depends(require_actor)):
+        check_consent_role(actor, consent_id, "supersede", ("manager", "executive"))
         values = body_of(
             payload,
             (
@@ -2423,8 +2657,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("evidence_file_id は整数で指定してください")
 
         def operation(db):
-            old_consent = get(db, "electronic_consents", consent_id, lock=True)
-            get(db, "parties", int(old_consent["party_id"]), lock=True)
+            old_consent = lock_consent_by_party(db, consent_id)
+            if old_consent["status"] != "ACTIVE":
+                conflict("ACTIVE な承諾のみ差し替えを登録できます")
+            if obtained_at <= _check_datetime(old_consent["consent_obtained_at"], "consent_obtained_at"):
+                invalid("差し替えの取得日時は元の承諾より後である必要があります")
             if values.get("evidence_file_id") is not None:
                 get(db, "stored_files", values["evidence_file_id"])
             now = _now_utc()
@@ -2446,44 +2683,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 acquisition_channel=values["acquisition_channel"],
                 acquired_at=obtained_at,
                 consent_obtained_at=obtained_at,
-                system_activated_at=now,
                 acquired_by=actor.user_id,
                 confirmer_evidence=values["confirmer_evidence"],
                 evidence_file_id=values.get("evidence_file_id"),
-                status="ACTIVE",
-                valid_from=obtained_at,
+                status="PENDING_EVIDENCE",
+                supersedes_consent_id=consent_id,
             ))
-            new_grant_map = _expand_grants_for_consent(
-                db, actor, new_id, values["scope_type"],
-                scope_types, method_types, obtained_at,
-            )
-            old_grants = db.execute(
-                """SELECT * FROM consent_grants
-                   WHERE tenant_id=? AND consent_id=? AND grant_status='ACTIVE'
-                   FOR UPDATE""",
-                (TENANT_ID, consent_id),
-            ).fetchall()
-            for og in old_grants:
-                new_gid = new_grant_map.get(
-                    (og["document_type"], og["method_type"]),
-                )
-                if new_gid is not None:
-                    update(db, actor, "consent_grants", og, dict(
-                        grant_status="ENDED",
-                        grant_valid_to=obtained_at,
-                        end_reason="SUPERSEDED",
-                        superseded_by_grant_id=new_gid,
-                    ))
-            remaining = db.execute(
-                """SELECT COUNT(*) AS n FROM consent_grants
-                   WHERE tenant_id=? AND consent_id=? AND grant_status='ACTIVE'""",
-                (TENANT_ID, consent_id),
-            ).fetchone()["n"]
-            if int(remaining) == 0 and old_consent["status"] == "ACTIVE":
-                update(db, actor, "electronic_consents", old_consent, dict(
-                    status="SUPERSEDED",
-                    valid_to=obtained_at,
-                ))
             audit104(
                 db, actor, "g104.consents.supersede",
                 "electronic_consents", new_id,
@@ -2510,13 +2715,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         )
         if not _is_int(values["party_id"]):
             invalid("party_id は整数で指定してください")
-        if not isinstance(values["scope"], dict):
-            invalid("scope は JSON オブジェクトで指定してください")
+        _provision_block_scope(values["scope"])
         received_at = _check_datetime(values["received_at"], "received_at")
         _check_str(values["source_note"], "source_note", 10000)
 
         def operation(db):
-            get(db, "parties", values["party_id"])
+            get(db, "parties", values["party_id"], lock=True)
             row_id = insert(db, actor, "provision_blocks", dict(
                 party_id=values["party_id"],
                 scope=canonical_json(values["scope"]),
@@ -2551,16 +2755,21 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("withdrawal_evidence_file_id は整数で指定してください")
 
         def operation(db):
+            blk = get(db, "provision_blocks", block_id)
+            get(db, "parties", blk["party_id"], lock=True)
             blk = get(db, "provision_blocks", block_id, lock=True)
-            get(db, "parties", int(blk["party_id"]), lock=True)
             if blk["status"] != "ACTIVE_BLOCK":
                 conflict(f"状態 {blk['status']} のブロックは正式化できません")
             if values.get("withdrawal_evidence_file_id") is not None:
                 get(db, "stored_files", values["withdrawal_evidence_file_id"])
-            scope = _parse_json(blk["scope"], {})
-            doc_scope = set(scope.get("document_types") or [])
-            method_scope = set(scope.get("method_types") or [])
+            scope = _persisted_block_scope(blk)
+            if scope is None:
+                invalid("提供停止ブロックの scope が不正です")
+            doc_scope = set(scope.get("document_types", []))
+            method_scope = set(scope.get("method_types", []))
             now = _now_utc()
+            if now < blk["received_at"]:
+                invalid("received_at より前に提供停止を正式化できません")
             grants = db.execute(
                 """SELECT g.* FROM consent_grants g
                    JOIN electronic_consents c
@@ -2598,7 +2807,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                                 "withdrawal_evidence_file_id"
                             ),
                         ))
-            update(db, actor, "provision_blocks", blk, {"status": "FORMALIZED"})
+            update(db, actor, "provision_blocks", blk, {"status": "FORMALIZED", "ended_at": now})
             audit104(
                 db, actor, "g104.provision_blocks.formalize",
                 "provision_blocks", block_id,
@@ -2615,10 +2824,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("停止解除には confirmed=true が必要です")
 
         def operation(db):
+            blk = get(db, "provision_blocks", block_id)
+            get(db, "parties", blk["party_id"], lock=True)
             blk = get(db, "provision_blocks", block_id, lock=True)
             if blk["status"] != "ACTIVE_BLOCK":
                 conflict(f"状態 {blk['status']} のブロックは解除できません")
-            update(db, actor, "provision_blocks", blk, {"status": "RELEASED"})
+            now = _now_utc()
+            if now < blk["received_at"]:
+                invalid("received_at より前に提供停止を解除できません")
+            update(db, actor, "provision_blocks", blk, {"status": "RELEASED", "ended_at": now})
             audit104(
                 db, actor, "g104.provision_blocks.release",
                 "provision_blocks", block_id,
@@ -2700,6 +2914,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     # ------------------------------------------------------------------
     def _delivery_view(db, row):
         out = _deserialize_row(row, ("destination_snapshot",))
+        out.pop("request_hash", None)
         events = [
             dict(e) for e in db.execute(
                 """SELECT * FROM delivery_events
@@ -2774,6 +2989,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         return qualifying
 
     # -- RW3-M03 + RW4-M02: manual verification binding ----------------
+    def _manual_verifiable_event(method, event_type):
+        return event_type in ("DELIVERED_BASIS", "RECORD_COMPLETED") or (
+            method == "MEDIA" and event_type == "RECEIPT_CONFIRMED"
+        )
+
     def _verified_manual_events(db, delivery, inst, events):
         """The events of this MANUAL_REGISTERED delivery that carry a
         valid PASSED verification binding for THIS delivery and THIS
@@ -2795,7 +3015,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         for e in events:
             if int(e["id"]) in invalidated_ids:
                 continue
-            if e["event_type"] not in ("DELIVERED_BASIS", "RECORD_COMPLETED"):
+            if not _manual_verifiable_event(delivery["method"], e["event_type"]):
                 continue
             vers = db.execute(
                 """SELECT * FROM manual_delivery_verifications
@@ -2810,14 +3030,23 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     continue
                 if int(v["recipient_party_id"]) != int(inst["recipient_party_id"]):
                     continue
-                if str(v["occurred_at"]) != str(e["occurred_at"]):
+                if (v["occurred_at"] != e["occurred_at"]
+                        or v["occurred_on"] != e["occurred_on"]):
+                    continue
+                if (delivery["method"] == "MEDIA"
+                        and e["event_type"] in ("DELIVERED_BASIS", "RECEIPT_CONFIRMED")
+                        and e["evidence_file_id"] != v["evidence_file_id"]):
                     continue
                 sf = db.execute(
-                    """SELECT sha256 FROM stored_files
+                    """SELECT sha256, status FROM stored_files
                        WHERE tenant_id=? AND id=?""",
                     (TENANT_ID, int(v["evidence_file_id"])),
                 ).fetchone()
                 if sf is None or sf["sha256"] != v["evidence_sha256"]:
+                    continue
+                if (delivery["method"] == "MEDIA"
+                        and e["event_type"] in ("DELIVERED_BASIS", "RECEIPT_CONFIRMED")
+                        and sf["status"] != "ACTIVE"):
                     continue
                 if delivery["method"] in ELECTRONIC_METHODS:
                     # Supplement item 4: manual electronic delivery also
@@ -2827,7 +3056,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         db, inst["recipient_party_id"],
                         inst["document_type"], delivery["method"],
                         delivery["record_format"],
-                        at_time=e["occurred_at"],
+                        at_time=e["occurred_at"] or e["occurred_on"],
+                        historical=True, require_format=True,
                     )
                     if not ok:
                         continue
@@ -2853,7 +3083,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                    WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
                 (TENANT_ID, delivery["id"]),
             ).fetchall()
-        if _verified_manual_events(db, delivery, inst, events):
+        if any(e["event_type"] != "RECEIPT_CONFIRMED"
+               for e in _verified_manual_events(db, delivery, inst, events)):
             return "LEGAL"
         return "UNVERIFIED"
 
@@ -2865,7 +3096,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
           delivery/package/method/destination with result=SUCCESS.
         - MANUAL_REGISTERED: only events in the verified set
           (_verified_manual_events).
-        delivery_completed() and _delivery_completed_at() both derive
+        Current and historical completion both derive
         from this single set, so state and time can never disagree."""
         inst = db.execute(
             """SELECT id, recipient_party_id, package_hash, document_type
@@ -2906,9 +3137,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                        WHERE tenant_id=? AND id=?""",
                     (TENANT_ID, int(e["receipt_id"])),
                 ).fetchone()
-                if receipt is not None and _receipt_valid_for_completion(
-                    db, receipt, delivery, inst, dest,
-                ):
+                if (receipt is not None and e["occurred_at"] == receipt["executed_at"]
+                        and _receipt_valid_for_completion(db, receipt, delivery, inst, dest)):
                     trusted.append(e)
             return trusted
         if channel == "MANUAL_REGISTERED":
@@ -2919,9 +3149,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             return [e for e in live_events if int(e["id"]) in verified_ids]
         return []
 
-    def delivery_completed(db, delivery, *, events=None):
+    def delivery_completed(db, delivery, *, events=None, fact_filter=None):
         inst = db.execute(
-            """SELECT id, recipient_party_id, package_hash, status
+            """SELECT id, recipient_party_id, package_hash, document_type
                FROM document_instances WHERE tenant_id=? AND id=?""",
             (TENANT_ID, delivery["instance_id"]),
         ).fetchone()
@@ -2948,20 +3178,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                    WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
                 (TENANT_ID, delivery["id"]),
             ).fetchall()
-        invalidated_ids = {
-            int(e["corrects_event_id"])
-            for e in events
-            if e["event_type"] == "CORRECTION"
-            and e["correction_effect"] == "INVALIDATE"
-            and e["corrects_event_id"] is not None
-        }
         channel = delivery["channel"]
-        live_events = [
-            e for e in events
-            if int(e["id"]) not in invalidated_ids
-            and e["event_type"] != "CORRECTION"
-        ]
-
         method = delivery["method"]
         if channel == "SYSTEM_EXECUTED":
             if method in ELECTRONIC_METHODS:
@@ -2971,29 +3188,24 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     or delivery["qualification_check"] == "FAILED"
                 ):
                     return False
-            # RW3-M02 + RW4-M02: completion counts ONLY trusted events
-            # from the shared resolution (_trusted_completion_events):
-            # receipt-bound events for SYSTEM_EXECUTED, verification-
-            # bound events for MANUAL_REGISTERED. An unverified manual
-            # event never contributes, even when another event of the
-            # same delivery is verified. evidence_file_id presence is
-            # irrelevant for system execution.
-            valid_types = {
-                e["event_type"]
-                for e in _trusted_completion_events(
-                    db, delivery, events=events)
-            }
+                allowed, _, _ = check_provision_gate(
+                    db, inst["recipient_party_id"], inst["document_type"], method,
+                    delivery["record_format"], at_time=delivery["authorized_at"],
+                    consent_id=delivery["consent_id"], historical=True,
+                )
+                if not allowed:
+                    return False
         elif channel == "MANUAL_REGISTERED":
             if _manual_legality(db, delivery, events=events) != "LEGAL":
                 return False
-            valid_types = {
-                e["event_type"]
-                for e in _trusted_completion_events(
-                    db, delivery, events=events)
-            }
         else:
             return False
 
+        valid_types = {
+            e["event_type"]
+            for e in _trusted_completion_events(db, delivery, events=events)
+            if fact_filter is None or fact_filter(e["occurred_at"] or e["occurred_on"])
+        }
         if method == "EMAIL_SEND":
             return "RECORD_COMPLETED" in valid_types
         if method == "MEDIA":
@@ -3024,6 +3236,26 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid(
                 "交付先当事者が文書の宛先と一致しません（RW-1 M-06）"
             )
+
+    def _delivery_retry(db, key, request_hash):
+        existing = db.execute(
+            """SELECT * FROM document_deliveries
+               WHERE tenant_id=? AND execution_idempotency_key=? FOR UPDATE""",
+            (TENANT_ID, key),
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["request_hash"] != request_hash:
+            conflict("execution_idempotency_key が別の交付試行に使用されています"
+                     "（交付先・方法・形式・事実が一致しません）")
+        return _delivery_view(db, existing)
+
+    def _delivery_request_hash(channel, values, **facts):
+        identity = {key: value for key, value in values.items()
+                    if key != "execution_idempotency_key" and value is not None}
+        method_type = values.get("method_type")
+        identity.update(method_type=values["method"] if method_type is None else method_type, **facts)
+        return canonical_sha256(dict(channel=channel, request=identity))
 
     @router.post("/deliveries/execute", status_code=201)
     def execute_delivery(payload: dict, actor=Depends(manager)):
@@ -3065,18 +3297,6 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "交付完了を構成するイベントは実行リクエストで宣言できません"
                 "（RW-1 M-03）"
             )
-        # RW-1 M-04: the consent method_type is server-bound to the actual
-        # execution method; a divergent caller-supplied value is rejected.
-        if (
-            values.get("method_type") is not None
-            and values["method_type"] != method
-        ):
-            reject_audit(
-                actor, "g104.delivery.rejected", "document_instances",
-                values["instance_id"],
-                "method_type が実際の交付方法と一致しません（RW-1 M-04）",
-            )
-            invalid("method_type は実際の交付方法と一致する必要があります（RW-1 M-04）")
         if values.get("consent_id") is not None and not _is_int(values["consent_id"]):
             invalid("consent_id は整数で指定してください")
         if values.get("evidence_file_id") is not None and not _is_int(
@@ -3094,26 +3314,34 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 f"交付方法 {method} は G1-06 まで無効化されています（spec 6.5）"
             ])
 
-        def operation(db):
-            existing = db.execute(
-                """SELECT * FROM document_deliveries
-                   WHERE tenant_id=? AND execution_idempotency_key=? FOR UPDATE""",
-                (TENANT_ID, values["execution_idempotency_key"]),
-            ).fetchone()
-            if existing is not None:
-                # RW2-M05 same-pattern: an idempotency key may only return
-                # the delivery for the SAME act (instance + method).
-                if (
-                    int(existing["instance_id"]) != int(values["instance_id"])
-                    or existing["method"] != method
-                ):
-                    conflict(
-                        "execution_idempotency_key が別の交付試行に使用されています"
-                        "（RW2-M05 同類）"
-                    )
-                return _delivery_view(db, existing)
+        requested_at = (
+            _check_datetime(values["occurred_at"], "occurred_at")
+            if values.get("occurred_at") is not None else None
+        )
+        request_hash = _delivery_request_hash("SYSTEM_EXECUTED", values, occurred_at=requested_at)
 
+        def operation(db):
+            retry = _delivery_retry(db, values["execution_idempotency_key"], request_hash)
+            if retry is not None:
+                return retry
+
+            # RW-1 M-04: the consent method_type is server-bound to the actual
+            # execution method; a divergent caller-supplied value is rejected.
+            if (
+                values.get("method_type") is not None
+                and values["method_type"] != method
+            ):
+                reject_audit(
+                    actor, "g104.delivery.rejected", "document_instances",
+                    values["instance_id"],
+                    "method_type が実際の交付方法と一致しません（RW-1 M-04）",
+                )
+                invalid("method_type は実際の交付方法と一致する必要があります（RW-1 M-04）")
             inst = get(db, "document_instances", values["instance_id"], lock=True)
+            retry = _delivery_retry(db, values["execution_idempotency_key"], request_hash)
+            if retry is not None:
+                return retry
+            _check_str(values.get("record_format"), "record_format", 64, required=False)
             if inst["status"] != "ISSUED" or not inst["package_hash"]:
                 reject_audit(
                     actor, "g104.delivery.rejected", "document_instances",
@@ -3192,13 +3420,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 initiated_at=now,
                 channel="SYSTEM_EXECUTED",
                 execution_idempotency_key=values["execution_idempotency_key"],
+                request_hash=request_hash,
                 status="INITIATED",
             ))
             if initial_event is not None:
-                occ = (
-                    _check_datetime(values["occurred_at"], "occurred_at")
-                    if values.get("occurred_at") is not None else now
-                )
+                occ = requested_at or now
                 if values.get("evidence_file_id") is not None:
                     get(db, "stored_files", values["evidence_file_id"])
                 insert(db, actor, "delivery_events", dict(
@@ -3216,6 +3442,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # outcomes are recorded honestly and never complete.
             outcome = executor_fn(method, {
                 "instance_id": inst["id"],
+                "method_type": method_type,
+                "record_format": record_format,
                 "destination_snapshot": values["destination_snapshot"],
                 "execution_idempotency_key": values["execution_idempotency_key"],
             })
@@ -3302,33 +3530,49 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             or f"manual-{uuid.uuid4().hex}"
         )
         _check_str(idem_key, "execution_idempotency_key", 120)
-        occurred_at = (
-            _check_datetime(values["occurred_at"], "occurred_at")
-            if values.get("occurred_at") is not None else None
-        )
-        events_payload = values.get("events") or []
+        occurred = values.get("occurred_at")
+        if occurred is not None:
+            occurred = _check_fact_time(occurred, "occurred_at")
+        events_payload = values.get("events", [])
         if not isinstance(events_payload, list):
             invalid("events は JSON 配列で指定してください")
+        if occurred is None and not events_payload:
+            invalid("過去の交付の occurred_at または events.occurred_at が必要です")
+        initial_events = []
+        for event in events_payload:
+            ev = body_of(event, ("event_type", "occurred_at", "evidence_file_id", "note"),
+                         required=("event_type",))
+            event_type = ev["event_type"]
+            if not isinstance(event_type, str) or event_type not in DELIVERY_EVENT_TYPES:
+                invalid("events 内の event_type が正しくありません")
+            if event_type == "CORRECTION":
+                invalid("初期登録時に CORRECTION イベントは登録できません")
+            event_time = ev.get("occurred_at")
+            if event_time is None:
+                event_time = occurred
+            event_time = _check_fact_time(event_time, "events.occurred_at")
+            evidence_id = ev.get("evidence_file_id")
+            if evidence_id is not None and not _is_int(evidence_id):
+                invalid("events.evidence_file_id は整数で指定してください")
+            initial_events.append(dict(
+                event_type=event_type,
+                occurred_at=event_time if isinstance(event_time, datetime) else None,
+                occurred_on=event_time if type(event_time) is date else None,
+                evidence_file_id=evidence_id, note=ev.get("note"),
+            ))
+        request_hash = _delivery_request_hash("MANUAL_REGISTERED", values,
+                                              occurred_at=occurred, events=initial_events)
 
         def operation(db):
-            existing = db.execute(
-                """SELECT * FROM document_deliveries
-                   WHERE tenant_id=? AND execution_idempotency_key=? FOR UPDATE""",
-                (TENANT_ID, idem_key),
-            ).fetchone()
-            if existing is not None:
-                # RW2-M05 same-pattern: same-act identity check as execute.
-                if (
-                    int(existing["instance_id"]) != int(values["instance_id"])
-                    or existing["method"] != method
-                ):
-                    conflict(
-                        "execution_idempotency_key が別の交付試行に使用されています"
-                        "（RW2-M05 同類）"
-                    )
-                return _delivery_view(db, existing)
+            retry = _delivery_retry(db, idem_key, request_hash)
+            if retry is not None:
+                return retry
 
             inst = get(db, "document_instances", values["instance_id"], lock=True)
+            retry = _delivery_retry(db, idem_key, request_hash)
+            if retry is not None:
+                return retry
+            _check_str(values.get("record_format"), "record_format", 64, required=False)
             if not inst["package_hash"]:
                 invalid("発行済みパッケージ（package_hash）がない文書には登録できません")
 
@@ -3372,32 +3616,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 record_format=values.get("record_format"),
                 initiated_by=actor.user_id,
                 initiated_at=now,
+                manual_occurred_at=occurred if isinstance(occurred, datetime) else None,
+                manual_occurred_on=occurred if type(occurred) is date else None,
                 channel="MANUAL_REGISTERED",
                 execution_idempotency_key=idem_key,
+                request_hash=request_hash,
                 historical_copy_ref=values.get("historical_copy_ref"),
                 legality_assessment=legality,
                 status="INITIATED",
             ))
-            for ev in events_payload:
-                if not isinstance(ev, dict) or ev.get("event_type") not in DELIVERY_EVENT_TYPES:
-                    invalid("events 内の event_type が正しくありません")
-                if ev.get("event_type") == "CORRECTION":
-                    invalid("初期登録時に CORRECTION イベントは登録できません")
-                ev_occ = _check_datetime(
-                    ev.get("occurred_at") or occurred_at or now,
-                    "events.occurred_at",
-                )
-                if ev.get("evidence_file_id") is not None:
-                    if not _is_int(ev["evidence_file_id"]):
-                        invalid("events.evidence_file_id は整数で指定してください")
-                    get(db, "stored_files", ev["evidence_file_id"])
+            for event in initial_events:
+                if event["evidence_file_id"] is not None:
+                    get(db, "stored_files", event["evidence_file_id"])
                 insert(db, actor, "delivery_events", dict(
-                    delivery_id=deliv_id,
-                    event_type=ev["event_type"],
-                    occurred_at=ev_occ,
-                    recorded_by=actor.user_id,
-                    evidence_file_id=ev.get("evidence_file_id"),
-                    note=ev.get("note"),
+                    event, delivery_id=deliv_id, recorded_by=actor.user_id,
                 ))
             audit104(
                 db, actor, "g104.deliveries.register_manual",
@@ -3422,7 +3654,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         event_type = values["event_type"]
         if event_type not in DELIVERY_EVENT_TYPES:
             invalid("event_type が正しくありません")
-        occurred_at = _check_datetime(values["occurred_at"], "occurred_at")
+        occurred = _check_fact_time(values["occurred_at"], "occurred_at")
         if event_type == "CORRECTION":
             if not _is_int(values.get("corrects_event_id")):
                 invalid("CORRECTION には corrects_event_id が必要です")
@@ -3480,7 +3712,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 event_type=event_type,
                 corrects_event_id=values.get("corrects_event_id"),
                 correction_effect=values.get("correction_effect"),
-                occurred_at=occurred_at,
+                occurred_at=occurred if isinstance(occurred, datetime) else None,
+                occurred_on=occurred if type(occurred) is date else None,
                 recorded_by=actor.user_id,
                 evidence_file_id=values.get("evidence_file_id"),
                 note=values.get("note"),
@@ -3530,8 +3763,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchone()
             if ev is None:
                 invalid("対象イベントがこの交付試行に見つかりません")
-            if ev["event_type"] not in ("DELIVERED_BASIS", "RECORD_COMPLETED"):
-                invalid("核査対象は交付基礎イベント（DELIVERED_BASIS / RECORD_COMPLETED）です")
+            if not _manual_verifiable_event(deliv["method"], ev["event_type"]):
+                invalid("核査対象は交付基礎イベントまたは MEDIA の受領確認です")
             if ev["evidence_file_id"] is None or int(ev["evidence_file_id"]) != int(values["evidence_file_id"]):
                 invalid("核査証憑は対象イベントに紐付く証憑ファイルでなければなりません")
             sf = get(db, "stored_files", values["evidence_file_id"])
@@ -3545,6 +3778,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 evidence_file_id=sf["id"],
                 evidence_sha256=sf["sha256"],
                 occurred_at=ev["occurred_at"],
+                occurred_on=ev["occurred_on"],
                 verified_by=actor.user_id,
                 verified_at=_now_utc(),
                 verification_result=values["verification_result"],
@@ -3607,6 +3841,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         if normalize_role is not None:
             return normalize_role(role_str)
         return NORMALIZED_ROLES.get(role_str, role_str)
+
+    def _executive_fact(db, action, object_type, object_id, ref, *, other_than=None, actor_id=None):
+        events = db.execute(
+            """SELECT actor_id, actor_role FROM audit_events
+               WHERE action=? AND object_type=? AND object_id=? AND result='SUCCEEDED'
+                 AND JSON_UNQUOTE(JSON_EXTRACT(
+                     CASE WHEN JSON_VALID(reason) THEN reason ELSE NULL END, '$.ref'))=?""",
+            (action, object_type, object_id, ref),
+        ).fetchall()
+        return any(
+            event["actor_id"] is not None
+            and event["actor_id"] != other_than
+            and (actor_id is None or event["actor_id"] == actor_id)
+            and _user_role_of(event["actor_role"]) == "executive"
+            for event in events
+        )
 
     def _store_json_export(db, actor, closure_id, branch_id, fiscal_year,
                            payload_obj, publish):
@@ -3690,7 +3940,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         audit104(
             db, actor, "g104.applicability.confirm",
             "applicability_determinations", det_id,
-            ref=f"{det['duty_kind']}:{det['conclusion']}",
+            ref=(canonical_sha256(basis_obj)
+                 if det["duty_kind"] == "EXPLANATION_CHANGE" and det["conclusion"] == "NONE"
+                 else f"{det['duty_kind']}:{det['conclusion']}"),
         )
         return _deserialize_row(
             get(db, "applicability_determinations", det_id), ("basis",),
@@ -3712,40 +3964,94 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         return out
 
     def _exemption_view(row):
-        return dict(row) if row is not None else None
+        out = dict(row)
+        evidence = out["qualification_evidence"]
+        if isinstance(evidence, str) and evidence.lstrip().startswith("{"):
+            try:
+                parsed = _parse_json(evidence)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                out["qualification_evidence"] = parsed
+        return out
 
     def exemption_valid_at(db, party_id, when):
         when_dt = _check_datetime(when, "when")
-        row = db.execute(
-            """SELECT id FROM explanation_exemptions
+        rows = db.execute(
+            """SELECT legal_basis, entrustor_category, qualification_evidence
+               FROM explanation_exemptions
                WHERE tenant_id=? AND party_id=?
                  AND status IN ('CONFIRMED', 'ENDED')
                  AND confirmed_by IS NOT NULL
                  AND confirmed_at IS NOT NULL
-                 AND (end_kind IS NULL OR end_kind<>'ORIGINAL_ERROR')
+                 AND (end_kind IS NULL OR end_kind IN ('EXPIRY_NATURAL', 'FUTURE_REVOCATION'))
+                 AND (status <> 'ENDED' OR valid_to IS NOT NULL)
                  AND valid_from IS NOT NULL
                  AND valid_from<=?
-                 AND (valid_to IS NULL OR valid_to>?)
-               LIMIT 1""",
+                 AND (valid_to IS NULL OR valid_to>?)""",
             (TENANT_ID, party_id, when_dt, when_dt),
-        ).fetchone()
-        return row is not None
+        ).fetchall()
+        for exemption in rows:
+            try:
+                item = _parse_rule30_item(exemption["legal_basis"])
+            except HTTPException:
+                continue
+            if item != 6 or (
+                exemption["entrustor_category"] in (1, 2, 3, 4)
+                and (exemption["qualification_evidence"] or "").strip()
+            ):
+                return True
+        return False
 
-    def _delivery_completed_at(db, delivery):
-        if not delivery_completed(db, delivery):
-            return None
-        # RW4-M05: the completion time derives from the SAME trusted
-        # event set as the completion state (_trusted_completion_events)
-        # -- never from unverified / unbound events.
-        completing_times = [
-            _check_datetime(e["occurred_at"], "occurred_at")
-            for e in _trusted_completion_events(db, delivery)
-            if e["event_type"] in (
-                "RECORD_COMPLETED", "DELIVERED_BASIS", "RECEIPT_CONFIRMED",
+    def _missing_explanation_confirmations(method, conditions):
+        keys = {
+            "IT_REMOTE": IT_REMOTE_REQUIRED_CONDITIONS,
+            "PHONE": REPORT_PHONE_REQUIRED_CONDITIONS,
+        }.get(method, ())
+        return [key for key in keys
+                if not isinstance(conditions, dict) or conditions.get(key) is not True]
+
+    def _explanation_confirmations_valid(record):
+        try:
+            conditions = _parse_json(record["method_conditions"], {})
+        except ValueError:
+            return False
+        return not _missing_explanation_confirmations(record["method"], conditions)
+
+    def _materials_file_matches(db, evidence_id, content_hash):
+        row = db.execute(
+            """SELECT sha256 FROM stored_files
+               WHERE tenant_id=? AND id=? AND status='ACTIVE'""",
+            (TENANT_ID, evidence_id),
+        ).fetchone()
+        return row is not None and row["sha256"] == content_hash
+
+    def _explanation_materials_valid(db, inst, record):
+        if record["party_id"] != inst["recipient_party_id"]:
+            return False
+        snapshot = _parse_json(inst["content_snapshot"])
+        manifest = _parse_json(inst["package_manifest"])
+        if (
+            not isinstance(snapshot, dict) or not isinstance(manifest, dict)
+            or canonical_sha256(snapshot) != inst["content_hash"]
+            or manifest.get("content_hash") != inst["content_hash"]
+            or canonical_sha256(manifest) != inst["package_hash"]
+        ):
+            return False
+        if record["materials_evidence_file_id"] is not None:
+            return (
+                record["materials_content_hash"] == inst["content_hash"]
+                and _materials_file_matches(db, record["materials_evidence_file_id"], inst["content_hash"])
             )
-            and e["occurred_at"] is not None
-        ]
-        return max(completing_times) if completing_times else None
+        began = record["started_at"] or record["ended_at"] or record["ended_on"]
+        return (
+            inst["issued_at"] is not None
+            and _fact_before(inst["issued_at"], began, inclusive=True)
+            and (
+                record["materials_package_hash"] == inst["package_hash"]
+                or (record["materials_package_hash"] is None and record["delivery_id"] is not None)
+            )
+        )
 
     @router.post("/explanations", status_code=201)
     def create_explanation(payload: dict, actor=Depends(explainer_or_manager)):
@@ -3755,7 +4061,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "instance_id", "delivery_id", "party_id", "explainer_user_id",
                 "method", "method_conditions", "started_at", "ended_at",
                 "outcome", "understanding_confirmed", "incomplete_reason",
-                "continuation_of",
+                "continuation_of", "materials_content_hash", "materials_evidence_file_id",
             ),
             required=("instance_id", "party_id", "method", "outcome",
                       "understanding_confirmed"),
@@ -3801,12 +4107,19 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             _check_datetime(values["started_at"], "started_at")
             if values.get("started_at") is not None else None
         )
-        ended_at = (
-            _check_datetime(values["ended_at"], "ended_at")
+        ended = (
+            _check_fact_time(values["ended_at"], "ended_at")
             if values.get("ended_at") is not None else None
         )
-        if started_at is not None and ended_at is not None and ended_at < started_at:
+        if ended is not None and started_at is not None and _fact_before(ended, started_at):
             invalid("ended_at は started_at 以降である必要があります")
+        materials_hash = values.get("materials_content_hash")
+        evidence_id = values.get("materials_evidence_file_id")
+        if materials_hash is not None or evidence_id is not None:
+            if not isinstance(materials_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", materials_hash):
+                invalid("materials_content_hash が正しくありません")
+            if not _is_int(evidence_id):
+                invalid("materials_evidence_file_id は整数で指定してください")
         if values["outcome"] == "COMPLETED" and not values["understanding_confirmed"]:
             invalid("理解確認（understanding_confirmed=true）なしで COMPLETED は登録できません")
         if values["outcome"] != "COMPLETED":
@@ -3817,7 +4130,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("continuation_of は整数で指定してください")
 
         def operation(db):
-            inst = get(db, "document_instances", values["instance_id"])
+            inst = get(db, "document_instances", values["instance_id"], lock=True)
+            if materials_hash is not None:
+                if (materials_hash != inst["content_hash"]
+                        or materials_hash != canonical_sha256(_parse_json(inst["content_snapshot"]))):
+                    invalid("materials_content_hash が説明書面の内容と一致しません")
+                if not _materials_file_matches(db, evidence_id, materials_hash):
+                    invalid("materials_evidence_file_id の資料内容が一致しません")
             if int(inst["recipient_party_id"]) != int(values["party_id"]):
                 invalid("party_id が文書インスタンスの宛先当事者（recipient_party_id）と一致しません")
             u_row = db.execute(
@@ -3846,17 +4165,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                                 "変更説明の電話完了には LQ-02=CONFIRMED が必要です",
                             )
                             invalid("変更説明の電話による COMPLETED には LQ-02=CONFIRMED が必要です")
-                    elif inst["document_type"] in ("PERIODIC_REPORT", "FINAL_REPORT"):
-                        missing_conds = [
-                            k for k in REPORT_PHONE_REQUIRED_CONDITIONS
-                            if not conds.get(k)
-                        ]
-                        if missing_conds:
-                            invalid(
-                                "報告書の電話説明 COMPLETED には必須条件"
-                                f"（{', '.join(missing_conds)}）が必要です"
-                            )
-                    else:
+                    elif inst["document_type"] not in ("PERIODIC_REPORT", "FINAL_REPORT"):
                         reject_audit(
                             actor, "g104.explanation.rejected",
                             "document_instances", inst["id"],
@@ -3866,16 +4175,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             f"{inst['document_type']} では電話による COMPLETED は許可されていません"
                             "（INCOMPLETE として記録してください）"
                         )
-                elif values["method"] == "IT_REMOTE":
-                    missing_conds = [
-                        k for k in IT_REMOTE_REQUIRED_CONDITIONS
-                        if not conds.get(k)
-                    ]
-                    if missing_conds:
-                        invalid(
-                            "IT重説の COMPLETED にはすべての要件"
-                            f"（{', '.join(missing_conds)}）が充足されている必要があります"
-                        )
+                missing_conds = _missing_explanation_confirmations(values["method"], conds)
+                if missing_conds:
+                    invalid(
+                        "説明の COMPLETED には必須条件"
+                        f"（{', '.join(missing_conds)}）の確認（true）が必要です"
+                    )
 
             row_id = insert(db, actor, "explanation_records", dict(
                 instance_id=inst["id"],
@@ -3885,7 +4190,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 method=values["method"],
                 method_conditions=canonical_json(conds),
                 started_at=started_at,
-                ended_at=ended_at,
+                ended_at=ended if isinstance(ended, datetime) else None,
+                ended_on=ended if type(ended) is date else None,
+                materials_content_hash=materials_hash,
+                materials_evidence_file_id=evidence_id,
+                materials_package_hash=inst["package_hash"] if inst["status"] == "ISSUED" else None,
                 outcome=values["outcome"],
                 understanding_confirmed=1 if values["understanding_confirmed"] else 0,
                 incomplete_reason=values.get("incomplete_reason"),
@@ -3933,13 +4242,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         item_no = _parse_rule30_item(values["legal_basis"])
         qual_ev = values["qualification_evidence"]
         if isinstance(qual_ev, dict):
-            qual_ev_str = canonical_json(qual_ev)
+            if not qual_ev:
+                invalid("qualification_evidence が正しくありません")
+            qual_ev_str = _check_str(canonical_json(qual_ev), "qualification_evidence", 10000)
         else:
             qual_ev_str = _check_str(qual_ev, "qualification_evidence", 10000)
+        category = None
         if item_no == 6:
             if "entrustor_category" not in values or values["entrustor_category"] is None:
                 invalid("規則30条6号（受託者）では entrustor_category（1〜4）が必要です（DC-27）")
-            _parse_entrustor_cat(values["entrustor_category"])
+            category = _parse_entrustor_cat(values["entrustor_category"])
+        elif values.get("entrustor_category") is not None:
+            invalid("entrustor_category は規則30条6号の資格にのみ指定できます")
 
         def operation(db):
             get(db, "parties", values["party_id"])
@@ -3947,6 +4261,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 party_id=values["party_id"],
                 legal_basis=values["legal_basis"].strip(),
                 qualification_evidence=qual_ev_str,
+                entrustor_category=category,
                 status="PENDING_CONFIRMATION",
                 registered_by=actor.user_id,
             ))
@@ -3981,6 +4296,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 invalid("免除要件の登録者と確認者は同一人物ではいけません")
             if ex["status"] != "PENDING_CONFIRMATION":
                 conflict(f"状態 {ex['status']} の免除記録は確認できません")
+            if _parse_rule30_item(ex["legal_basis"]) == 6 and ex["entrustor_category"] is None:
+                invalid("規則30条6号の確認には entrustor_category の登録が必要です")
             update(db, actor, "explanation_exemptions", ex, dict(
                 status="CONFIRMED",
                 confirmed_by=actor.user_id,
@@ -4015,15 +4332,25 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ex = get(db, "explanation_exemptions", exemption_id, lock=True)
             if ex["status"] != "CONFIRMED":
                 conflict(f"状態 {ex['status']} の免除記録は終了できません")
-            patch = dict(
-                status="ENDED",
-                end_kind=values["end_kind"],
-                end_reason=values["end_reason"],
-            )
-            if new_valid_to is not None:
-                patch["valid_to"] = new_valid_to
-            elif values["end_kind"] == "FUTURE_REVOCATION" and ex["valid_to"] is None:
-                patch["valid_to"] = _now_utc()
+            kind = values["end_kind"]
+            now = _now_utc()
+            existing_end = ex["valid_to"]
+            patch = dict(status="ENDED", end_kind=kind, end_reason=values["end_reason"])
+            if kind == "ORIGINAL_ERROR":
+                if new_valid_to is not None:
+                    invalid("ORIGINAL_ERROR に valid_to は指定できません")
+            elif kind == "EXPIRY_NATURAL":
+                cutoff = existing_end if new_valid_to is None else new_valid_to
+                if (cutoff is None or cutoff > now or cutoff <= ex["valid_from"]
+                        or (existing_end is not None and cutoff != existing_end)):
+                    invalid("自然満了の valid_to は既定の満了時点である必要があります")
+                patch["valid_to"] = cutoff
+            else:
+                cutoff = new_valid_to if new_valid_to is not None else now
+                if (cutoff < now or cutoff <= ex["valid_from"]
+                        or (existing_end is not None and cutoff >= existing_end)):
+                    invalid("取消の valid_to は現在以降かつ自然満了より前である必要があります")
+                patch["valid_to"] = cutoff
             update(db, actor, "explanation_exemptions", ex, patch)
             audit104(
                 db, actor, "g104.exemptions.end",
@@ -4124,6 +4451,34 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchall()
             return [_deserialize_row(r, ("basis",)) for r in rows]
 
+    def _historical_evidence_file(db, ref):
+        match = re.fullmatch(r"stored_file:([1-9][0-9]{0,18})", ref) if isinstance(ref, str) else None
+        if match is None:
+            return False
+        row = db.execute(
+            "SELECT status FROM stored_files WHERE tenant_id=? AND id=?",
+            (TENANT_ID, int(match[1])),
+        ).fetchone()
+        return row is not None and row["status"] == "ACTIVE"
+
+    def _historical_applicability_view(db, row):
+        out = dict(row)
+        fallback = {
+            "HIST_WITH_EVIDENCE": "HISTORY_COMPLETED_UNVERIFIED",
+            "NOT_APPLICABLE_CONFIRMED": "HISTORY_UNKNOWN",
+        }.get(row["conclusion"])
+        if row["duty_kind"] == "EXPLANATION" and fallback is not None:
+            try:
+                basis = _parse_json(row["basis"], {})
+            except ValueError:
+                basis = {}
+            if not isinstance(basis, dict):
+                basis = {}
+            if not _historical_evidence_file(db, basis.get("evidence_ref")):
+                out["conclusion"] = HISTORICAL_STATUS_TO_DB[fallback]
+                out["basis"] = canonical_json(dict(basis, history_status=fallback))
+        return out
+
     @router.post("/historical-explanations", status_code=201)
     def create_historical_explanation(payload: dict, actor=Depends(manager)):
         values = body_of(
@@ -4136,11 +4491,19 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         hist_status = values["history_status"]
         if hist_status not in HISTORICAL_EXPLANATION_STATUSES:
             invalid("history_status が正しくありません")
-        if values.get("evidence_ref") is not None:
-            _check_str(values["evidence_ref"], "evidence_ref", 10000)
+        evidence_ref = values.get("evidence_ref")
+        evidenced = hist_status in ("HISTORY_COMPLETED_WITH_EVIDENCE", "NOT_APPLICABLE_CONFIRMED")
+        if evidence_ref is None and evidenced:
+            invalid("この履歴状態には evidence_ref が必要です")
+        if evidence_ref is not None:
+            _check_str(evidence_ref, "evidence_ref", 10000)
+            if not re.fullmatch(r"stored_file:[1-9][0-9]{0,18}", evidence_ref):
+                invalid("evidence_ref は stored_file:<id> で指定してください")
 
         def operation(db):
             get(db, "management_contracts", values["contract_id"])
+            if evidence_ref is not None and not _historical_evidence_file(db, evidence_ref):
+                invalid("evidence_ref の証拠ファイルが見つかりません")
             basis_payload = {
                 "history_status": hist_status,
                 "evidence_ref": values.get("evidence_ref"),
@@ -4168,6 +4531,35 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
+    def statutory_recipients_exempt(db, contract, when):
+        parties = {contract[column] for column in RECIPIENT_ROLE_MAP["STATUTORY_EXPLANATION"]}
+        return None not in parties and all(exemption_valid_at(db, party_id, when) for party_id in parties)
+
+    def _explanation_and_delivery_at(db, inst, fact_filter):
+        records = db.execute(
+            """SELECT * FROM explanation_records
+               WHERE tenant_id=? AND instance_id=?
+                 AND outcome='COMPLETED' AND understanding_confirmed=1""",
+            (TENANT_ID, inst["id"]),
+        ).fetchall()
+        eligible = [
+            record for record in records
+            if fact_filter(record["ended_at"] or record["ended_on"])
+            and _explanation_confirmations_valid(record)
+            and _explanation_materials_valid(db, inst, record)
+        ]
+        if not eligible:
+            return False
+        deliveries = db.execute(
+            "SELECT * FROM document_deliveries WHERE tenant_id=? AND instance_id=?",
+            (TENANT_ID, inst["id"]),
+        ).fetchall()
+        return any(
+            any(record["delivery_id"] in (None, delivery["id"]) for record in eligible)
+            and delivery_completed(db, delivery, fact_filter=fact_filter)
+            for delivery in deliveries
+        )
+
     def _check_expl_ready(db, contract_id, at_dt, proposed_hash=None):
         contract = get(db, "management_contracts", contract_id)
         instances = db.execute(
@@ -4179,6 +4571,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             (TENANT_ID, contract_id),
         ).fetchall()
         for inst in instances:
+            if inst["issued_at"] is None or inst["issued_at"] > at_dt:
+                continue
             snap = _parse_json(inst["content_snapshot"], {})
             if proposed_hash is not None:
                 snap_hash = (
@@ -4187,29 +4581,29 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 )
                 if snap_hash != proposed_hash:
                     continue
-            expl = db.execute(
-                """SELECT id FROM explanation_records
-                   WHERE tenant_id=? AND instance_id=?
-                     AND outcome='COMPLETED' AND understanding_confirmed=1
-                   ORDER BY id DESC LIMIT 1""",
-                (TENANT_ID, inst["id"]),
-            ).fetchone()
-            if expl is None:
-                continue
-            delivs = db.execute(
-                """SELECT * FROM document_deliveries
-                   WHERE tenant_id=? AND instance_id=? ORDER BY id""",
-                (TENANT_ID, inst["id"]),
-            ).fetchall()
-            if any(delivery_completed(db, d) for d in delivs):
+            if _explanation_and_delivery_at(
+                db, inst, lambda fact: _fact_before(fact, at_dt, inclusive=True),
+            ):
                 return {"ready": True, "branch": "A", "instance_id": inst["id"]}
 
-        for party_id in {
-            int(contract["owner_party_id"]), int(contract["principal_party_id"]),
-        }:
-            if exemption_valid_at(db, party_id, at_dt):
-                return {"ready": True, "branch": "B"}
-        return {"ready": False, "branch": None}
+        if statutory_recipients_exempt(db, contract, at_dt):
+            return {"ready": True, "branch": "B"}
+        return {
+            "ready": False,
+            "branch": None,
+            "reasons": ["指定時点までに対象書面の説明・交付、または確認済みの免除を確認できません"],
+        }
+
+    def _unique_conclusion_source(db, event):
+        if not event["source_ref"]:
+            return False
+        matches = db.execute(
+            """SELECT id, source_ref FROM conclusion_events
+               WHERE tenant_id=? AND contract_id=? AND event_kind=? AND source_ref=?
+               LIMIT 2""",
+            (TENANT_ID, event["contract_id"], event["event_kind"], event["source_ref"]),
+        ).fetchall()
+        return len(matches) == 1 and matches[0]["id"] == event["id"]
 
     def _check_expl_compliant(db, contract_id, conclusion_event_id):
         contract = get(db, "management_contracts", contract_id)
@@ -4217,52 +4611,57 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         if int(ce["contract_id"]) != int(contract_id):
             invalid("conclusion_event_id が contract_id と一致しません")
         fact_at = _check_datetime(ce["fact_at"], "fact_at")
-        allowed_types = (
-            ("EXPLANATION_INITIAL",)
-            if ce["event_kind"] == "INITIAL"
-            else ("EXPLANATION_CHANGE", "EXPLANATION_INITIAL")
-        )
-        placeholders = ", ".join("?" for _ in allowed_types)
+        conclusion_time = {"DATE": fact_at.date(), "DATETIME": fact_at}.get(ce["fact_precision"])
+        explanation_type = ("EXPLANATION_CHANGE" if ce["event_kind"] == "CHANGE"
+                            else "EXPLANATION_INITIAL")
+        unique_source = _unique_conclusion_source(db, ce)
+        terms_hash = None
+        if ce["terms_version_id"] is not None:
+            version = db.execute(
+                "SELECT * FROM contract_terms_versions WHERE tenant_id=? AND id=? AND contract_id=?",
+                (TENANT_ID, ce["terms_version_id"], contract_id),
+            ).fetchone()
+            if version is not None and _terms_cover_date(version, _as_date(fact_at)):
+                terms = _parse_json(version["terms_snapshot"], {})
+                if isinstance(terms, dict) and terms:
+                    terms_hash = canonical_sha256(terms)
         instances = db.execute(
-            f"""SELECT * FROM document_instances
+            """SELECT * FROM document_instances
                 WHERE tenant_id=? AND management_contract_id=?
-                  AND document_type IN ({placeholders})
+                  AND document_type=? AND legal_class='STATUTORY_EXPLANATION'
+                  AND legal_applicability='STATUTORY'
                   AND status='ISSUED'
                 ORDER BY id DESC""",
-            (TENANT_ID, contract_id, *allowed_types),
+            (TENANT_ID, contract_id, explanation_type),
         ).fetchall()
         for inst in instances:
-            expls = db.execute(
-                """SELECT * FROM explanation_records
-                   WHERE tenant_id=? AND instance_id=?
-                     AND outcome='COMPLETED' AND understanding_confirmed=1
-                     AND ended_at IS NOT NULL AND ended_at<?
-                   ORDER BY id DESC""",
-                (TENANT_ID, inst["id"], fact_at),
-            ).fetchall()
-            if not expls:
+            refs = _parse_json(inst["subject_refs"], {})
+            if not isinstance(refs, dict):
                 continue
-            delivs = db.execute(
-                """SELECT * FROM document_deliveries
-                   WHERE tenant_id=? AND instance_id=? ORDER BY id""",
-                (TENANT_ID, inst["id"]),
-            ).fetchall()
-            for d in delivs:
-                comp_at = _delivery_completed_at(db, d)
-                if comp_at is not None and comp_at < fact_at:
-                    return {
-                        "compliant": True,
-                        "branch": "A",
-                        "instance_id": inst["id"],
-                    }
+            if "conclusion_event_id" in refs:
+                target = refs["conclusion_event_id"]
+                matches_event = _is_int(target) and target == ce["id"]
+            else:
+                matches_event = unique_source and refs.get("amendment_ref") == ce["source_ref"]
+            snapshot = _parse_json(inst["content_snapshot"], {})
+            if (
+                not matches_event
+                or terms_hash is None
+                or not isinstance(snapshot, dict)
+                or canonical_sha256(snapshot) != inst["content_hash"]
+                or canonical_sha256(snapshot.get("explained_terms")) != terms_hash
+                or ("proposed_terms_hash" in snapshot and snapshot["proposed_terms_hash"] != terms_hash)
+            ):
+                continue
+            if _explanation_and_delivery_at(
+                db, inst, lambda fact: _fact_before(fact, conclusion_time),
+            ):
+                return {"compliant": True, "branch": "A", "instance_id": inst["id"]}
 
-        for party_id in {
-            int(contract["owner_party_id"]), int(contract["principal_party_id"]),
-        }:
-            if exemption_valid_at(db, party_id, fact_at):
-                return {"compliant": True, "branch": "B"}
+        if statutory_recipients_exempt(db, contract, fact_at):
+            return {"compliant": True, "branch": "B"}
 
-        if ce["event_kind"] == "CHANGE":
+        if ce["event_kind"] == "CHANGE" and unique_source:
             none_rows = db.execute(
                 """SELECT * FROM applicability_determinations
                    WHERE tenant_id=? AND contract_id=?
@@ -4272,16 +4671,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 (TENANT_ID, contract_id),
             ).fetchall()
             for row in none_rows:
-                basis_obj = _parse_json(row["basis"], {})
+                try:
+                    basis_obj = _parse_json(row["basis"], {})
+                except ValueError:
+                    continue
                 if not isinstance(basis_obj, dict):
                     continue
-                if basis_obj.get("confirmed_by_executive") is not True:
-                    continue
                 if (
-                    ce["source_ref"]
-                    and basis_obj.get("amendment_ref")
-                    and str(basis_obj["amendment_ref"]) != str(ce["source_ref"])
+                    basis_obj.get("confirmed_by_executive") is not True
+                    or basis_obj.get("confirmed_by") != row["determined_by"]
+                    or not ce["source_ref"]
+                    or basis_obj.get("amendment_ref") != ce["source_ref"]
                 ):
+                    continue
+                if not _executive_fact(db, "g104.applicability.confirm",
+                                       "applicability_determinations", row["id"],
+                                       canonical_sha256(basis_obj), actor_id=row["determined_by"]):
                     continue
                 return {
                     "compliant": True,
@@ -4289,7 +4694,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     "determination_id": row["id"],
                 }
 
-        return {"compliant": False, "branch": None}
+        return {
+            "compliant": False,
+            "branch": None,
+            "reasons": ["対象の締結事実と条件に対応する事前の説明・交付、または確認済みの免除がありません"]
+                       + (["変更参照が未指定または一意ではありません"]
+                          if ce["event_kind"] == "CHANGE" and not unique_source else []),
+        }
 
     @router.get("/criteria/expl-ready", dependencies=[Depends(g104_read)])
     def get_expl_ready(contract_id: int,
@@ -4327,10 +4738,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("contract_id は整数で指定してください")
         if values["event_kind"] not in CONCLUSION_EVENT_KINDS:
             invalid("event_kind が正しくありません")
-        fact_at = _check_datetime(values["fact_at"], "fact_at")
-        fact_precision = values.get("fact_precision") or "DATETIME"
+        fact_precision = values.get("fact_precision")
+        if fact_precision is None:
+            fact_precision = "DATETIME"
         if fact_precision not in CONCLUSION_FACT_PRECISIONS:
             invalid("fact_precision が正しくありません")
+        fact_at = _check_fact_time(values["fact_at"], "fact_at")
+        if type(fact_at) is date and fact_precision != "DATE":
+            invalid("日付のみの fact_at には fact_precision=DATE が必要です")
         if values["source"] not in CONCLUSION_EVENT_SOURCES:
             invalid("source が正しくありません")
         if values.get("terms_version_id") is not None and not _is_int(
@@ -4340,6 +4755,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         if values.get("source_ref") is not None:
             _check_str(values["source_ref"], "source_ref", 120)
 
+        if values.get("equivalence_evidence") is not None:
+            _check_str(values["equivalence_evidence"], "equivalence_evidence", 10000)
+
+        def equivalent(existing):
+            expected = dict(source=values["source"], fact_precision=fact_precision,
+                            source_ref=values.get("source_ref"),
+                            equivalence_evidence=values.get("equivalence_evidence"))
+            differences = [key for key, value in expected.items() if existing[key] != value]
+            if differences:
+                conflict("既存の契約締結事実と一致しません: " + ", ".join(differences))
+            return _conclusion_event_view(existing)
+
         def operation(db):
             get(db, "management_contracts", values["contract_id"])
             tv_id = values.get("terms_version_id")
@@ -4347,6 +4774,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 tv = get(db, "contract_terms_versions", tv_id)
                 if int(tv["contract_id"]) != int(values["contract_id"]):
                     invalid("terms_version_id が contract_id と一致しません")
+                if not _terms_cover_date(tv, _as_date(fact_at)):
+                    invalid("terms_version_id の適用期間に事実日が含まれていません")
             identity_sql = """SELECT * FROM conclusion_events
                 WHERE tenant_id=? AND contract_id=? AND event_kind=?
                   AND fact_at=?
@@ -4357,7 +4786,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
             existing = db.execute(identity_sql + " FOR UPDATE", identity_params).fetchone()
             if existing is not None:
-                return _conclusion_event_view(existing)
+                return equivalent(existing)
 
             try:
                 row_id = insert(db, actor, "conclusion_events", dict(
@@ -4373,9 +4802,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 ))
             except IntegrityError as error:
                 if error.args[0] == 1062:
-                    existing = db.execute(identity_sql, identity_params).fetchone()
+                    existing = db.execute(identity_sql + " FOR UPDATE", identity_params).fetchone()
                     if existing is not None:
-                        return _conclusion_event_view(existing)
+                        return equivalent(existing)
                 raise
             audit104(
                 db, actor, "g104.conclusion_events.create",
@@ -4402,13 +4831,17 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             return [_conclusion_event_view(row) for row in rows]
 
     def _check_conclusion_duty(db, conclusion_event_id):
-        get(db, "conclusion_events", conclusion_event_id)
+        event = get(db, "conclusion_events", conclusion_event_id)
         root_key = f"CONCL:{conclusion_event_id}"
+        doc_type = ("CONCLUSION_CHANGE" if event["event_kind"] == "CHANGE"
+                    else "CONCLUSION_INITIAL")
         rows = db.execute(
             """SELECT * FROM document_instances
-               WHERE tenant_id=? AND business_root_key=?
+               WHERE tenant_id=? AND source_event_id=? AND management_contract_id=?
+                 AND document_type=? AND legal_class='STATUTORY_CONCLUSION'
+                 AND legal_applicability='STATUTORY'
                ORDER BY revision_no, id""",
-            (TENANT_ID, root_key),
+            (TENANT_ID, str(conclusion_event_id), event["contract_id"], doc_type),
         ).fetchall()
         active_rows = [r for r in rows if r["status"] != "DISCARDED"]
         exists = len(active_rows) > 0
@@ -4431,12 +4864,25 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             "issued": issued,
             "delivered": delivered,
             "complete": exists and issued and delivered,
+            "reason": (
+                "対象の締結事実に紐づく契約締結時書面がありません" if not exists
+                else "契約締結時書面が未発行です" if not issued
+                else "契約締結時書面の交付が完了していません" if not delivered
+                else None
+            ),
         }
 
     @router.get("/criteria/conclusion-duty", dependencies=[Depends(g104_read)])
     def get_conclusion_duty(conclusion_event_id: int):
         with connect() as db:
             return _check_conclusion_duty(db, conclusion_event_id)
+
+    def _verify_historical_conclusion_items(item_checks):
+        checks = item_checks if isinstance(item_checks, dict) else {}
+        missing = [key for key in CONCLUSION_STATUTORY_ITEMS_V1 if checks.get(key) is not True]
+        if missing:
+            invalid("契約締結時書面の法定記載事項（item_checks）が不足しています: "
+                    + ", ".join(missing))
 
     @router.post("/instances/accept-historical", status_code=201)
     def accept_historical_instance(payload: dict, actor=Depends(manager)):
@@ -4480,63 +4926,29 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         def operation(db):
             get(db, "stored_files", values["file_id"])
-            get(db, "management_contracts", values["management_contract_id"])
+            contract = get(db, "management_contracts", values["management_contract_id"])
+            if values["recipient_party_id"] not in {
+                contract[column] for column in RECIPIENT_ROLE_MAP["STATUTORY_CONCLUSION"]
+            }:
+                invalid("recipient_party_id が対象契約の受領当事者と一致しません")
             get(db, "parties", values["recipient_party_id"])
 
-            active_base = db.execute(
-                """SELECT * FROM statutory_baselines
-                   WHERE tenant_id=? AND legal_class='STATUTORY_CONCLUSION'
-                     AND status='ACTIVE'
-                   ORDER BY version DESC, id DESC LIMIT 1""",
-                (TENANT_ID,),
-            ).fetchone()
-            baseline_items = (
-                _parse_json(active_base["items"], [])
-                if active_base is not None else []
-            )
-            req_keys = [
-                it["item_key"]
-                for it in (baseline_items if isinstance(baseline_items, list) else [])
-                if isinstance(it, dict) and it.get("item_key")
-            ]
-            if req_keys:
-                missing_keys = [k for k in req_keys if item_checks.get(k) is not True]
-                if missing_keys:
-                    reject_audit(
-                        actor, "g104.instances.accept_historical_rejected",
-                        "document_instances", None,
-                        f"法定記載事項が不足しています: {', '.join(missing_keys)}",
-                    )
-                    invalid(
-                        "契約締結時書面の法定記載事項（item_checks）が不足しています: "
-                        + ", ".join(missing_keys)
-                    )
-            else:
-                true_count = sum(1 for v in item_checks.values() if v is True)
-                if len(item_checks) < 11 or true_count < 11:
-                    reject_audit(
-                        actor, "g104.instances.accept_historical_rejected",
-                        "document_instances", None,
-                        "11項目の法定記載事項チェックが不足しています",
-                    )
-                    invalid("契約締結時書面の11項目すべてに item_checks=true が必要です")
+            try:
+                _verify_historical_conclusion_items(item_checks)
+            except HTTPException as error:
+                reject_audit(actor, "g104.instances.accept_historical_rejected",
+                             "document_instances", None, error.detail)
+                raise
 
             tpl_ver_id = values.get("template_version_id")
             if tpl_ver_id is not None:
                 if not _is_int(tpl_ver_id):
                     invalid("template_version_id は整数で指定してください")
-                get(db, "document_template_versions", tpl_ver_id)
+                ver = get(db, "document_template_versions", tpl_ver_id)
+                if get(db, "document_templates", ver["template_id"])["document_type"] != doc_type:
+                    invalid("テンプレート版の document_type が一致しません")
             else:
-                active_ver = db.execute(
-                    """SELECT v.id FROM document_template_versions v
-                       JOIN document_templates t
-                         ON t.tenant_id=v.tenant_id AND t.id=v.template_id
-                       WHERE v.tenant_id=? AND t.document_type=?
-                         AND v.status='ACTIVE'
-                       ORDER BY v.id DESC LIMIT 1""",
-                    (TENANT_ID, doc_type),
-                ).fetchone()
-                tpl_ver_id = int(active_ver["id"]) if active_ver is not None else 0
+                tpl_ver_id = 0
 
             root_key = values.get("business_root_key") or (
                 f"CONCL:{values['source_event_id']}"
@@ -4546,6 +4958,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             _check_str(root_key, "business_root_key", 191)
             snapshot = dict(raw_snap)
             snapshot["item_checks"] = dict(item_checks)
+            snapshot["statutory_item_set_version"] = 1
             snapshot["file_id"] = values["file_id"]
             content_hash = canonical_sha256(snapshot)
 
@@ -4600,11 +5013,17 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             inst = get(db, "document_instances", instance_id, lock=True)
             if inst["intake_kind"] != "HISTORICAL_ACCEPTED":
                 invalid("intake_kind=HISTORICAL_ACCEPTED の文書インスタンスのみ確定できます")
+            if inst["document_type"] not in ("CONCLUSION_INITIAL", "CONCLUSION_CHANGE"):
+                invalid("accept-historical-confirm の document_type が正しくありません")
             if inst["status"] != "DRAFT":
                 conflict(f"状態 {inst['status']} の文書は受入確定できません（DRAFT のみ）")
             if inst["file_id"] is None:
                 invalid("file_id が設定されていません")
             sf = get(db, "stored_files", int(inst["file_id"]))
+            snapshot = _parse_json(inst["content_snapshot"], {})
+            _verify_historical_conclusion_items(
+                snapshot.get("item_checks") if isinstance(snapshot, dict) else None,
+            )
 
             year = (
                 hist_issued_dt.year
@@ -4639,6 +5058,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "file_sha256": sf["sha256"],
                 "delivery_evidence": deliv_ev if deliv_ev else "UNCONFIRMED",
             }
+            if inst["source_event_id"] is not None:
+                package_manifest["source_event_id"] = inst["source_event_id"]
             if hist_issued_dt is None:
                 package_manifest["historical_issued_unknown"] = True
             package_hash = canonical_sha256(package_manifest)
@@ -4821,10 +5242,33 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def _terms_cover_date(terms, fact_date):
+        end = _as_date(terms["effective_to"])
+        return _as_date(terms["effective_from"]) <= fact_date and (end is None or fact_date < end)
+
+    def _book_entry_matches(row, values, original_fact_date):
+        return (
+            all(row[field] == values.get(field) for field in (
+                "owner_party_id", "terms_version_id", "corrects_entry_id",
+                "supplement_kind", "correction_reason", "correction_event_ref",
+            ))
+            and canonical_json(_parse_json(row["statutory_items"])) == canonical_json(values["statutory_items"])
+            and _as_date(row["original_fact_date"]) == original_fact_date
+        )
+
+    @router.post("/book-entries/confirm")
+    def confirm_book_entry(payload: dict, actor=Depends(executive)):
+        return _write_book_entry(payload, actor, confirm=True)
+
     @router.post("/book-entries", status_code=201)
     def create_book_entry(payload: dict,
-                          x_executive_confirmer_id: Optional[int] = Header(default=None),
+                          x_executive_confirmer_id: Optional[str] = Header(default=None),
                           actor=Depends(hq_finance)):
+        if x_executive_confirmer_id is not None:
+            invalid("X-Executive-Confirmer-Id では役員確認を指定できません")
+        return _write_book_entry(payload, actor)
+
+    def _write_book_entry(payload, actor, *, confirm=False):
         values = body_of(
             payload,
             (
@@ -4834,7 +5278,6 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "statutory_items", "source_event_ref", "terms_version_id",
                 "corrects_entry_id", "supplement_kind", "correction_reason",
                 "correction_event_ref", "original_fact_date",
-                "executive_confirmer_id",
             ),
             required=(
                 "entry_kind", "management_contract_id", "owner_party_id",
@@ -4856,15 +5299,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ):
             invalid("terms_version_id は整数で指定してください")
 
-        exec_confirmer_id = values.get("executive_confirmer_id")
-        if exec_confirmer_id is None:
-            exec_confirmer_id = x_executive_confirmer_id
-
-        if kind in ("CORRECTION", "SUPPLEMENT"):
-            if not _is_int(exec_confirmer_id):
-                invalid("CORRECTION / SUPPLEMENT の登録には executive_confirmer_id が必要です")
-            if int(exec_confirmer_id) == int(actor.user_id):
-                invalid("executive_confirmer_id は登録者（recorded_by）と同一人物ではいけません")
+        protected = kind in ("CORRECTION", "SUPPLEMENT")
+        if confirm and not protected:
+            invalid("役員確認の対象は CORRECTION / SUPPLEMENT のみです")
 
         if kind == "CORRECTION":
             if not _is_int(values.get("corrects_entry_id")):
@@ -4885,41 +5322,47 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         )
 
         def operation(db):
-            existing_dup = db.execute(
-                """SELECT * FROM statutory_book_entries
-                   WHERE tenant_id=? AND source_event_ref=? AND entry_kind=?
-                   FOR UPDATE""",
-                (TENANT_ID, values["source_event_ref"], kind),
-            ).fetchone()
-            if existing_dup is not None:
-                return _book_entry_view(existing_dup)
-            if values.get("correction_event_ref") is not None:
-                dup_corr = db.execute(
-                    """SELECT * FROM statutory_book_entries
-                       WHERE tenant_id=? AND correction_event_ref=? FOR UPDATE""",
-                    (TENANT_ID, values["correction_event_ref"]),
-                ).fetchone()
-                if dup_corr is not None:
-                    return _book_entry_view(dup_corr)
-
-            get(db, "management_contracts", values["management_contract_id"])
+            contract = get(db, "management_contracts", values["management_contract_id"], lock=True)
+            target = None
+            if kind == "CORRECTION":
+                target = get(db, "statutory_book_entries", values["corrects_entry_id"], lock=True)
+                if target["management_contract_id"] != contract["id"]:
+                    invalid("corrects_entry_id が management_contract_id と一致しません")
             get(db, "parties", values["owner_party_id"])
-            if values.get("terms_version_id") is not None:
-                get(db, "contract_terms_versions", values["terms_version_id"])
+            terms = (get(db, "contract_terms_versions", values["terms_version_id"])
+                     if values.get("terms_version_id") is not None else None)
+            if terms is not None and terms["contract_id"] != contract["id"]:
+                invalid("terms_version_id が management_contract_id と一致しません")
 
-            if kind in ("CORRECTION", "SUPPLEMENT"):
-                conf_user = db.execute(
-                    "SELECT id, role, account_status FROM users WHERE id=?",
-                    (exec_confirmer_id,),
-                ).fetchone()
-                if (
-                    conf_user is None
-                    or conf_user["account_status"] != "ACTIVE"
-                    or _user_role_of(conf_user["role"]) != "executive"
-                ):
-                    invalid("executive_confirmer_id には有効な executive ユーザーを指定してください")
-
+            event_ref = target["source_event_ref"] if target is not None else values["source_event_ref"]
+            event_match = re.fullmatch(r"CONCL:([1-9][0-9]{0,18})", event_ref)
+            event_date = orig_fact_date
+            trusted_event_date = None
+            if event_match is not None:
+                event = get(db, "conclusion_events", int(event_match[1]))
+                if (event["contract_id"] != contract["id"]
+                        or event["terms_version_id"] != values.get("terms_version_id")):
+                    invalid("source_event_ref が management_contract_id / terms_version_id と一致しません")
+                trusted_event_date = _as_date(event["fact_at"])
+                if event_date is not None and event_date != trusted_event_date:
+                    invalid("original_fact_date が source_event_ref の事実日と一致しません")
+                event_date = trusted_event_date
             today = _today_jst()
+            if terms is not None and not _terms_cover_date(terms, event_date or today):
+                invalid("terms_version_id の適用期間に事実日が含まれていません")
+            if terms is not None and not _terms_cover_date(terms, today) and trusted_event_date is None:
+                invalid("現行と異なる terms_version_id には契約締結事実が必要です")
+            if terms is not None:
+                snapshot = _parse_json(terms["terms_snapshot"], {})
+                owner = snapshot.get("owner_party_id") if isinstance(snapshot, dict) else None
+                if not _is_int(owner) or owner != values["owner_party_id"]:
+                    invalid("owner_party_id が契約条件版の所有者と一致しません")
+            if values["owner_party_id"] != contract["owner_party_id"] and (
+                terms is None or trusted_event_date is None
+                or terms["effective_to"] is None or _as_date(terms["effective_to"]) > today
+            ):
+                invalid("owner_party_id の履歴には契約締結事実と terms_version_id が必要です")
+
             correction_seq = None
 
             if kind in ("ORIGINAL", "CHANGE"):
@@ -4938,17 +5381,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 recorded_branch_id = origin_branch_id
                 recorded_fy = origin_fy
             elif kind == "CORRECTION":
-                target = get(db, "statutory_book_entries", values["corrects_entry_id"], lock=True)
-                origin_branch_id = (
-                    values.get("origin_branch_id")
-                    if values.get("origin_branch_id") is not None
-                    else int(target["origin_branch_id"])
-                )
-                origin_fy = (
-                    values.get("origin_fiscal_year")
-                    if values.get("origin_fiscal_year") is not None
-                    else int(target["origin_fiscal_year"])
-                )
+                origin_branch_id, origin_fy = target["origin_branch_id"], target["origin_fiscal_year"]
+                if (values.get("origin_branch_id") not in (None, origin_branch_id)
+                        or values.get("origin_fiscal_year") not in (None, origin_fy)):
+                    invalid("訂正の origin_branch_id / origin_fiscal_year が元の記載と一致しません")
                 recorded_branch_id = (
                     values.get("recorded_branch_id")
                     if values.get("recorded_branch_id") is not None
@@ -4966,13 +5402,6 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     if open_fy is None:
                         invalid("現在日を含むオープンな事業年度が登録されていません")
                     recorded_fy = int(open_fy["fiscal_year"])
-                max_seq = db.execute(
-                    """SELECT COALESCE(MAX(correction_seq), 0) AS m
-                       FROM statutory_book_entries
-                       WHERE tenant_id=? AND corrects_entry_id=? FOR UPDATE""",
-                    (TENANT_ID, target["id"]),
-                ).fetchone()["m"]
-                correction_seq = int(max_seq) + 1
             else:  # SUPPLEMENT
                 origin_branch_id = (
                     values.get("origin_branch_id")
@@ -5010,6 +5439,57 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     if open_fy is None:
                         invalid("現在日を含むオープンな事業年度が登録されていません")
                     recorded_fy = int(open_fy["fiscal_year"])
+
+            locations = dict(origin_branch_id=origin_branch_id, origin_fiscal_year=origin_fy,
+                             recorded_branch_id=recorded_branch_id, recorded_fiscal_year=recorded_fy)
+            if not all(_is_int(value) for value in locations.values()):
+                invalid("支店 ID と事業年度は整数で指定してください")
+            if protected:
+                approval_values = {key: value for key, value in values.items() if value is not None}
+                approval_ref = canonical_sha256(dict(approval_values, **locations))
+                approval_action = "g104.book_entries.confirm"
+                if confirm:
+                    audit104(db, actor, approval_action, "management_contracts",
+                             contract["id"], ref=approval_ref)
+                    return {"confirmed_by": actor.user_id, "confirmation_hash": approval_ref}
+                if not _executive_fact(db, approval_action, "management_contracts",
+                                       contract["id"], approval_ref, other_than=actor.user_id):
+                    invalid("CORRECTION / SUPPLEMENT の内容に対する別の役員確認が必要です")
+
+            existing_dup = db.execute(
+                """SELECT * FROM statutory_book_entries
+                   WHERE tenant_id=? AND source_event_ref=? AND entry_kind=?
+                   FOR UPDATE""",
+                (TENANT_ID, values["source_event_ref"], kind),
+            ).fetchone()
+            if existing_dup is not None:
+                if any(existing_dup[key] != values.get(key) for key in (
+                    "management_contract_id", "owner_party_id", "terms_version_id",
+                )):
+                    conflict("source_event_ref の management_contract_id / owner_party_id / terms_version_id が一致しません")
+                if protected and not (
+                    _book_entry_matches(existing_dup, values, orig_fact_date)
+                    and all(existing_dup[key] == value for key, value in locations.items())
+                ):
+                    conflict("source_event_ref の登録済み帳簿内容が一致しません")
+                return _book_entry_view(existing_dup)
+            if values.get("correction_event_ref") is not None:
+                dup_corr = db.execute(
+                    """SELECT id FROM statutory_book_entries
+                       WHERE tenant_id=? AND correction_event_ref=? FOR UPDATE""",
+                    (TENANT_ID, values["correction_event_ref"]),
+                ).fetchone()
+                if dup_corr is not None:
+                    conflict("correction_event_ref は登録済みです")
+
+            if target is not None:
+                max_seq = db.execute(
+                    """SELECT COALESCE(MAX(correction_seq), 0) AS m
+                       FROM statutory_book_entries
+                       WHERE tenant_id=? AND corrects_entry_id=? FOR UPDATE""",
+                    (TENANT_ID, target["id"]),
+                ).fetchone()["m"]
+                correction_seq = int(max_seq) + 1
 
             get(db, "branches", origin_branch_id)
             get(db, "branches", recorded_branch_id)
@@ -5067,10 +5547,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 db, actor, "g104.book_entries.create",
                 "statutory_book_entries", row_id,
                 ref=f"{kind}:{recorded_branch_id}:{recorded_fy}",
-                note=(
-                    f"executive_confirmer_id={exec_confirmer_id}"
-                    if exec_confirmer_id is not None else None
-                ),
+                note=f"confirmation_hash={approval_ref}" if protected else None,
             )
             return _book_entry_view(get(db, "statutory_book_entries", row_id))
 
@@ -5542,19 +6019,41 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ).fetchall()
         return {int(r["building_id"]) for r in rows if r["building_id"] is not None}
 
+    def _complaint_exclusion_basis(complaint_id, contract_id, reason):
+        return {
+            "complaint_id": complaint_id,
+            "contract_id": contract_id,
+            "scope": "UNCLASSIFIED_REPORT_GATE",
+            "basis": reason,
+        }
+
     def _excluded_complaint_ids(db, contract_id):
         rows = db.execute(
-            """SELECT basis FROM applicability_determinations
+            """SELECT id, basis, determined_by FROM applicability_determinations
                WHERE tenant_id=? AND contract_id=?
                  AND duty_kind='REPORT' AND conclusion='NOT_APPLICABLE'
                  AND status='ACTIVE'""",
             (TENANT_ID, contract_id),
         ).fetchall()
         excluded = set()
-        for r in rows:
-            b = _parse_json(r["basis"], None) if str(r["basis"]).strip().startswith("{") else None
-            if isinstance(b, dict) and b.get("complaint_id") is not None:
-                excluded.add(int(b["complaint_id"]))
+        for row in rows:
+            raw = row["basis"]
+            try:
+                basis = _parse_json(raw, {})
+            except ValueError:
+                continue
+            if not isinstance(basis, dict):
+                continue
+            complaint_id, reason = basis.get("complaint_id"), basis.get("basis")
+            if (
+                not _is_int(complaint_id) or not isinstance(reason, str) or not reason.strip()
+                or basis != _complaint_exclusion_basis(complaint_id, contract_id, reason)
+            ):
+                continue
+            if _executive_fact(db, "g104.complaints.exclude_from_report",
+                               "applicability_determinations", row["id"], canonical_sha256(basis),
+                               actor_id=row["determined_by"]):
+                excluded.add(complaint_id)
         return excluded
 
     def complaint_gate(db, contract_id, period_start=None, period_end=None):
@@ -6636,7 +7135,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
     @router.post("/complaints/{complaint_id}/exclude-from-report", status_code=201)
     def exclude_complaint_from_report(complaint_id: int, payload: dict,
-                                    actor=Depends(manager)):
+                                    actor=Depends(executive)):
         values = body_of(
             payload, ("contract_id", "basis"),
             required=("contract_id", "basis"),
@@ -6646,16 +7145,29 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         _check_str(values["basis"], "basis", 10000)
 
         def operation(db):
-            get(db, "complaints", complaint_id)
-            get(db, "management_contracts", values["contract_id"])
+            complaint = get(db, "complaints", complaint_id, lock=True)
+            contract_id = values["contract_id"]
+            get(db, "management_contracts", contract_id)
+            if complaint["statutory_class"] != "UNCLASSIFIED":
+                invalid("除外判定は未分類の苦情の報告ゲートにのみ適用できます")
+            linked = db.execute(
+                """SELECT id FROM complaint_case_links
+                   WHERE tenant_id=? AND management_contract_id=? AND complaint_id=? LIMIT 1""",
+                (TENANT_ID, contract_id, complaint_id),
+            ).fetchone()
+            attributed = complaint["management_contract_id"]
+            by_building = (
+                attributed is None
+                and complaint["building_id"] in _contract_building_ids(db, contract_id)
+            )
+            if attributed != contract_id and linked is None and not by_building:
+                invalid("contract_id が苦情の対象契約に一致しません")
+            basis = _complaint_exclusion_basis(complaint_id, contract_id, values["basis"])
             row_id = insert(db, actor, "applicability_determinations", dict(
                 contract_id=values["contract_id"],
                 duty_kind="REPORT",
                 conclusion="NOT_APPLICABLE",
-                basis=canonical_json({
-                    "complaint_id": complaint_id,
-                    "basis": values["basis"],
-                }),
+                basis=canonical_json(basis),
                 determined_by=actor.user_id,
                 determined_at=_now_utc(),
                 status="ACTIVE",
@@ -6663,7 +7175,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             audit104(
                 db, actor, "g104.complaints.exclude_from_report",
                 "applicability_determinations", row_id,
-                ref=f"complaint:{complaint_id}:contract:{values['contract_id']}",
+                ref=canonical_sha256(basis),
             )
             return _deserialize_row(
                 get(db, "applicability_determinations", row_id), ("basis",),
@@ -6812,12 +7324,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 ):
                     mismatch = True
                 elif values["subject_type"] == "LEASE":
-                    srefs = _parse_json(inst["subject_refs"], {})
-                    lease_ref = (
-                        srefs.get("lease_id") if isinstance(srefs, dict) else None
-                    )
-                    # RW-1 M-09: a missing lease link is a mismatch, not a pass.
-                    if lease_ref is None or int(lease_ref) != int(values["subject_id"]):
+                    link = db.execute(
+                        """SELECT f.id FROM file_links f
+                           JOIN leases l ON l.tenant_id=f.tenant_id AND l.id=f.entity_id
+                           JOIN management_contract_units u
+                             ON u.tenant_id=l.tenant_id AND u.unit_id=l.unit_id
+                           WHERE f.tenant_id=? AND f.file_id=? AND f.entity_type='LEASE'
+                             AND f.entity_id=? AND f.link_role='EVIDENCE'
+                             AND u.management_contract_id=?
+                             AND (u.valid_to IS NULL OR u.valid_to>=l.start_date)
+                             AND (l.actual_move_out_date IS NULL OR u.valid_from<=l.actual_move_out_date)
+                           LIMIT 1""",
+                        (TENANT_ID, inst["file_id"], values["subject_id"], inst["management_contract_id"]),
+                    ).fetchone()
+                    if link is None:
                         mismatch = True
                 # RW-1 M-09: a caller-supplied source_document_hash must
                 # equal the bound instance's actual content_hash.

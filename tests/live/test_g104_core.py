@@ -1,6 +1,7 @@
 """G1-04 live core document chain tests (Batch E suite 2):
 DC-01, DC-05/S2-04, DC-07, DC-09/DC-13, DC-14, DC-15/S2-06, DC-16, DC-36, DC-37, S2-07.
 """
+import json
 import os
 import re
 import sys
@@ -99,6 +100,12 @@ base_id, tmpl_id, ver_id = make_template_chain(manager, exec1, test_self_approve
 dc01_party = h.clone_party("DC01")
 dc01_contract = h.clone_contract("DC01", owner_party_id=dc01_party)
 dc01_rk = f"EXPL-DC01-{uuid.uuid4().hex[:8]}"
+dc01_terms = {"owner_party_id": dc01_party, "fee": "5%"}
+h.sql("INSERT INTO contract_terms_versions "
+      "(tenant_id,contract_id,terms_version,terms_snapshot,effective_from) "
+      f"VALUES (1,{dc01_contract},1,'{h.sql_escape(json.dumps(dc01_terms))}','2026-01-01')")
+dc01_terms_id = int(h.sql(f"SELECT id FROM contract_terms_versions WHERE contract_id={dc01_contract}"))
+dc01_source_ref = dc01_rk
 
 s, inst = manager.call("POST", f"{h.G104}/instances", {
     "document_type": "EXPLANATION_INITIAL",
@@ -107,7 +114,8 @@ s, inst = manager.call("POST", f"{h.G104}/instances", {
     "recipient_party_id": dc01_party,
     "business_root_key": dc01_rk,
     "applicability_mode": "FULL",
-    "content_snapshot": FULL_SNAPSHOT,
+    "content_snapshot": dict(FULL_SNAPSHOT, explained_terms=dc01_terms),
+    "subject_refs": {"amendment_ref": dc01_source_ref},
 })
 h.check("DC-01a create EXPLANATION_INITIAL DRAFT",
         s == 201 and inst["status"] == "DRAFT", f"{s} {inst}")
@@ -151,8 +159,8 @@ s, expl = manager.call("POST", f"{h.G104}/explanations", {
     "delivery_id": deliv["id"],
     "party_id": dc01_party,
     "method": "IN_PERSON",
-    "started_at": "2026-11-20T01:10:00Z",
-    "ended_at": "2026-11-20T01:40:00Z",
+    "started_at": deliv["events"][0]["occurred_at"],
+    "ended_at": deliv["events"][0]["occurred_at"],
     "outcome": "COMPLETED",
     "understanding_confirmed": True,
 })
@@ -168,6 +176,8 @@ s, ce = manager.call("POST", f"{h.G104}/conclusion-events", {
     # conclusion fact must be after it for branch A timing.
     "fact_at": "2026-12-01T05:00:00Z",
     "source": "MANUAL",
+    "source_ref": dc01_source_ref,
+    "terms_version_id": dc01_terms_id,
 })
 h.check("DC-01h conclusion event INITIAL created after explanation",
         s == 201 and ce["event_kind"] == "INITIAL", f"{s} {ce}")
@@ -240,10 +250,19 @@ h.check("DC-13 item UNKNOWN rejected (4xx) & stays DRAFT",
 # DC-36 / DC-37 / S2-07: register-03 (03 bridge)
 # ---------------------------------------------------------------------------
 h.ensure_doc_type(manager, "SETTLEMENT_STATEMENT")
-fin_file_id, fin_sha = h.make_stored_file("dc36-fin")
+def financial_generation(tag, fact_type, template_version=None):
+    file_id, sha = h.make_stored_file(tag)
+    event_id = f"g103:{file_id}"
+    fact = dict(event_id=event_id, document_type="SETTLEMENT_STATEMENT",
+                source_fact_type=fact_type, template_version_id=template_version,
+                style_version_id="settlement-v1", file_id=file_id, file_sha256=sha,
+                management_contract_id=dc01_contract, recipient_party_id=dc01_party)
+    h.sql("UPDATE stored_files SET g104_generation_fact="
+          f"'{h.sql_escape(json.dumps(fact))}' WHERE id={file_id}")
+    return event_id, file_id, sha
 
-# Ensure no active FINANCIAL_STATEMENT baseline blocks items, or pass matching snapshot
-ev_draft = f"DC36-DRAFT-{uuid.uuid4().hex[:8]}"
+
+ev_draft, fin_file_id, fin_sha = financial_generation("dc36-draft", "案")
 s, r_draft = manager.call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_draft,
     "document_type": "SETTLEMENT_STATEMENT",
@@ -256,14 +275,14 @@ s, r_draft = manager.call("POST", f"{h.G104}/instances/register-03", {
 })
 assert s == 201, (s, r_draft)
 exec1.call("POST", f"{h.G104}/instances/{r_draft['id']}/second-confirm", {})
-# Note: template_version_id=0 if no ACTIVE template exists for SETTLEMENT_STATEMENT; ensure template chain!
+# The fixture below represents a generator that used a G1-04 template version.
 fin_base, fin_tpl, fin_ver = make_template_chain(
     manager, exec1,
     doc_type="SETTLEMENT_STATEMENT",
     legal_class="FINANCIAL_STATEMENT",
     items=[],
 )
-ev_draft2 = f"DC36-DRAFT2-{uuid.uuid4().hex[:8]}"
+ev_draft2, fin_file_id, fin_sha = financial_generation("dc36-draft2", "案", fin_ver)
 s, r_draft2 = manager.call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_draft2,
     "document_type": "SETTLEMENT_STATEMENT",
@@ -281,7 +300,7 @@ s_iss_d, b_iss_d = manager.call("POST", f"{h.G104}/instances/{r_draft2['id']}/is
 h.check("DC-36a register-03 with source_fact_type=案 rejected at issue",
         s_iss_d == 422, f"{s_iss_d} {b_iss_d}")
 
-ev_conf = f"DC36-CONF-{uuid.uuid4().hex[:8]}"
+ev_conf, fin_file_id, fin_sha = financial_generation("dc36-conf", "確定", fin_ver)
 s, r_conf = manager.call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_conf,
     "document_type": "SETTLEMENT_STATEMENT",
@@ -300,7 +319,7 @@ h.check("DC-36b register-03 with source_fact_type=確定 issues cleanly",
         s_iss_c == 200 and b_iss_c["status"] == "ISSUED", f"{s_iss_c} {b_iss_c}")
 
 # DC-37: register-03 twice with same source_event_id -> same instance id, no duplicate
-ev_idem = f"DC37-IDEM-{uuid.uuid4().hex[:8]}"
+ev_idem, fin_file_id, _ = financial_generation("dc37-idem", "確定", fin_ver)
 s1, i1 = manager.call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_idem,
     "document_type": "SETTLEMENT_STATEMENT",
@@ -329,14 +348,14 @@ h.check("DC-37 register-03 twice with same source_event_id -> same id, count=1",
         f"id1={i1.get('id')} id2={i2.get('id')} cnt={dup_cnt}")
 
 # S2-07: two register-03 with different source_event_id -> two coexisting instances
-ev_a = f"S207-A-{uuid.uuid4().hex[:8]}"
-ev_b = f"S207-B-{uuid.uuid4().hex[:8]}"
+ev_a, file_a, _ = financial_generation("s207-a", "確定", fin_ver)
+ev_b, file_b, _ = financial_generation("s207-b", "確定", fin_ver)
 sa, ia = manager.call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_a,
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
     "source_fact_type": "確定",
-    "file_id": fin_file_id,
+    "file_id": file_a,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
     "content_snapshot": {"title": "A"},
@@ -346,7 +365,7 @@ sb, ib = manager.call("POST", f"{h.G104}/instances/register-03", {
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
     "source_fact_type": "確定",
-    "file_id": fin_file_id,
+    "file_id": file_b,
     "management_contract_id": dc01_contract,
     "recipient_party_id": dc01_party,
     "content_snapshot": {"title": "B"},

@@ -91,7 +91,7 @@ function pillToneForStatus(status) {
   if (["ISSUED", "ACTIVE", "CONFIRMED", "COMPLETED", "EXECUTIVE_CONFIRMED", "CLOSED", "RESOLVED"].includes(status)) {
     return "pill pill-green";
   }
-  if (["DRAFT", "PENDING_EVIDENCE", "PENDING_CONFIRMATION", "PREPARED", "OPEN", "REGISTERED_ONLY"].includes(status)) {
+  if (["DRAFT", "PENDING", "PENDING_EVIDENCE", "PENDING_CONFIRMATION", "PREPARED", "OPEN", "REGISTERED_ONLY"].includes(status)) {
     return "pill pill-blue";
   }
   if (["CORRECTED", "APPROVED", "SUPERSEDED", "PENDING_SUPPLEMENT", "INCOMPLETE"].includes(status)) {
@@ -154,7 +154,7 @@ function deriveObligationBadge(row) {
   };
 }
 
-export default function G104Admin({ apiBase }) {
+export default function G104Admin({ apiBase, accountRole }) {
   const [section, setSection] = useState("instances");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -243,7 +243,7 @@ export default function G104Admin({ apiBase }) {
       {section === "templates" && <TemplatesView call={call} runAction={runAction} />}
       {section === "consents" && <ConsentsView call={call} runAction={runAction} />}
       {section === "explanations" && <ExplanationsView call={call} runAction={runAction} />}
-      {section === "books" && <BooksView call={call} runAction={runAction} />}
+      {section === "books" && <BooksView call={call} runAction={runAction} accountRole={accountRole} />}
       {section === "reports" && <ReportsView call={call} runAction={runAction} />}
       {section === "complaints" && <ComplaintsView call={call} runAction={runAction} />}
       {section === "receipts" && <ReceiptsView call={call} runAction={runAction} />}
@@ -261,6 +261,8 @@ function InstancesView({ call, runAction }) {
     management_contract_id: "",
     recipient_party_id: "",
     business_root_key: "",
+    conclusion_event_id: "",
+    amendment_ref: "",
     content_snapshot: "{}",
   });
   const [selectedId, setSelectedId] = useState(null);
@@ -319,10 +321,20 @@ function InstancesView({ call, runAction }) {
       () =>
         call("POST", "instances", {
           document_type: form.document_type,
-          template_version_id: parseIntField(form.template_version_id, "template_version_id"),
+          template_version_id: form.template_version_id.trim()
+            ? parseIntField(form.template_version_id, "template_version_id")
+            : undefined,
           management_contract_id: parseIntField(form.management_contract_id, "management_contract_id"),
           recipient_party_id: parseIntField(form.recipient_party_id, "recipient_party_id"),
           business_root_key: form.business_root_key.trim(),
+          ...(form.document_type.startsWith("CONCLUSION_") && form.conclusion_event_id.trim()
+            ? { source_event_id: String(parseIntField(form.conclusion_event_id, "conclusion_event_id")) }
+            : {}),
+          ...(form.document_type.startsWith("EXPLANATION_") && form.conclusion_event_id.trim()
+            ? { subject_refs: { conclusion_event_id: parseIntField(form.conclusion_event_id, "conclusion_event_id") } }
+            : form.document_type.startsWith("EXPLANATION_") && form.amendment_ref.trim()
+              ? { subject_refs: { amendment_ref: form.amendment_ref.trim() } }
+              : {}),
           content_snapshot: parseJsonInput(form.content_snapshot, "content_snapshot"),
         }),
       "文書インスタンスを生成しました",
@@ -392,7 +404,7 @@ function InstancesView({ call, runAction }) {
               </select>
             </label>
             <label>
-              template_version_id
+              template_version_id（省略時は既定の有効版）
               <input
                 inputMode="numeric"
                 value={form.template_version_id}
@@ -419,13 +431,33 @@ function InstancesView({ call, runAction }) {
               business_root_key
               <input
                 value={form.business_root_key}
-                placeholder="例: CONCL:1"
                 onChange={(e) => setForm({ ...form, business_root_key: e.target.value })}
               />
             </label>
+            {(form.document_type.startsWith("CONCLUSION_") || form.document_type.startsWith("EXPLANATION_")) && (
+              <label>
+                契約締結事実 ID
+                <input
+                  inputMode="numeric"
+                  value={form.conclusion_event_id}
+                  onChange={(e) => setForm({ ...form, conclusion_event_id: e.target.value })}
+                />
+              </label>
+            )}
+            {form.document_type.startsWith("EXPLANATION_") && !form.conclusion_event_id.trim() && (
+              <label>
+                契約締結事実の source_ref
+                <input
+                  value={form.amendment_ref}
+                  onChange={(e) => setForm({ ...form, amendment_ref: e.target.value })}
+                />
+              </label>
+            )}
           </div>
           <label>
-            content_snapshot (JSON)
+            {form.document_type.startsWith("EXPLANATION_")
+              ? "content_snapshot（explained_terms に説明した契約条件を入力）"
+              : "content_snapshot (JSON)"}
             <textarea
               rows={4}
               value={form.content_snapshot}
@@ -660,7 +692,7 @@ function InstancesView({ call, runAction }) {
                         ? "イベントなし"
                         : (a.events || []).map((ev) => (
                             <div key={ev.id}>
-                              {`#${ev.id} ${ev.event_type} (${ev.occurred_at || ""})${ev.note ? ` - ${ev.note}` : ""}`}
+                              {`#${ev.id} ${ev.event_type} (${ev.occurred_at || ev.occurred_on || ""})${ev.note ? ` - ${ev.note}` : ""}`}
                             </div>
                           ))}
                     </td>
@@ -1048,7 +1080,7 @@ function TemplatesView({ call, runAction }) {
                 </td>
                 <td>
                   <div className="rental-controls">
-                    {b.status === "ACTIVE" && !b.confirmed_by && (
+                    {b.status === "PENDING" && (
                       <button
                         type="button"
                         className="secondary-btn"
@@ -1574,6 +1606,8 @@ function ExplanationsView({ call, runAction }) {
     method_conditions: "{}",
     started_at: "",
     ended_at: "",
+    materials_content_hash: "",
+    materials_evidence_file_id: "",
     incomplete_reason: "",
   });
   const [conclForm, setConclForm] = useState({
@@ -1648,7 +1682,7 @@ function ExplanationsView({ call, runAction }) {
                 <td>{r.method}</td>
                 <td><span className={pillToneForStatus(r.outcome)}>{r.outcome}</span></td>
                 <td>{r.understanding_confirmed ? "済" : "未"}</td>
-                <td>{r.ended_at || "-"}</td>
+                <td>{r.ended_at || r.ended_on || "-"}</td>
               </tr>
             ))}
           </tbody>
@@ -1723,6 +1757,21 @@ function ExplanationsView({ call, runAction }) {
             />
           </label>
           <label>
+            発行前資料の内容ハッシュ
+            <input
+              value={explForm.materials_content_hash}
+              onChange={(e) => setExplForm({ ...explForm, materials_content_hash: e.target.value })}
+            />
+          </label>
+          <label>
+            発行前資料の証憑ファイル ID
+            <input
+              inputMode="numeric"
+              value={explForm.materials_evidence_file_id}
+              onChange={(e) => setExplForm({ ...explForm, materials_evidence_file_id: e.target.value })}
+            />
+          </label>
+          <label>
             incomplete_reason（未完・失敗時必須）
             <input
               value={explForm.incomplete_reason}
@@ -1757,6 +1806,14 @@ function ExplanationsView({ call, runAction }) {
                     method_conditions: parseJsonInput(explForm.method_conditions, "method_conditions"),
                     ...(explForm.started_at.trim() ? { started_at: explForm.started_at.trim() } : {}),
                     ...(explForm.ended_at.trim() ? { ended_at: explForm.ended_at.trim() } : {}),
+                    ...(explForm.materials_content_hash.trim()
+                      ? { materials_content_hash: explForm.materials_content_hash.trim() }
+                      : {}),
+                    ...(explForm.materials_evidence_file_id.trim()
+                      ? { materials_evidence_file_id: parseIntField(
+                          explForm.materials_evidence_file_id, "materials_evidence_file_id",
+                        ) }
+                      : {}),
                     ...(explForm.incomplete_reason.trim()
                       ? { incomplete_reason: explForm.incomplete_reason.trim() }
                       : {}),
@@ -1940,7 +1997,8 @@ function ExplanationsView({ call, runAction }) {
   );
 }
 
-function BooksView({ call, runAction }) {
+function BooksView({ call, runAction, accountRole }) {
+  const canConfirm = accountRole === "administrator" || accountRole === "executive";
   const [fiscalYears, setFiscalYears] = useState([]);
   const [entries, setEntries] = useState([]);
   const [gaps, setGaps] = useState([]);
@@ -1955,7 +2013,7 @@ function BooksView({ call, runAction }) {
     origin_fiscal_year: "",
     source_event_ref: "",
     statutory_items: "{}",
-    executive_confirmer_id: "",
+    terms_version_id: "",
     corrects_entry_id: "",
     correction_reason: "",
     correction_event_ref: "",
@@ -1981,6 +2039,36 @@ function BooksView({ call, runAction }) {
   useEffect(() => {
     runAction(() => loadAll(filters));
   }, []);
+
+  const needsConfirmation = entryForm.entry_kind === "CORRECTION" || entryForm.entry_kind === "SUPPLEMENT";
+  const submitEntry = (confirm = false) =>
+    runAction(
+      () => {
+        const payload = {
+          entry_kind: entryForm.entry_kind,
+          management_contract_id: parseIntField(entryForm.management_contract_id, "management_contract_id"),
+          owner_party_id: parseIntField(entryForm.owner_party_id, "owner_party_id"),
+          statutory_items: parseJsonInput(entryForm.statutory_items, "statutory_items"),
+          source_event_ref: entryForm.source_event_ref.trim(),
+        };
+        for (const key of ["origin_branch_id", "origin_fiscal_year", "terms_version_id"]) {
+          const value = optIntField(entryForm[key], key);
+          if (value !== undefined) payload[key] = value;
+        }
+        if (needsConfirmation) payload.correction_reason = entryForm.correction_reason.trim();
+        if (entryForm.entry_kind === "CORRECTION") {
+          payload.corrects_entry_id = parseIntField(entryForm.corrects_entry_id, "corrects_entry_id");
+          payload.correction_event_ref = entryForm.correction_event_ref.trim();
+        }
+        if (entryForm.entry_kind === "SUPPLEMENT") {
+          payload.supplement_kind = "OMISSION";
+          payload.original_fact_date = entryForm.original_fact_date;
+        }
+        return call("POST", confirm ? "book-entries/confirm" : "book-entries", payload);
+      },
+      confirm ? "帳簿エントリの内容を役員確認しました" : "帳簿エントリを登録しました",
+      confirm ? undefined : () => loadAll(),
+    );
 
   return (
     <div className="rental-stack">
@@ -2171,24 +2259,22 @@ function BooksView({ call, runAction }) {
               onChange={(e) => setEntryForm({ ...entryForm, source_event_ref: e.target.value })}
             />
           </label>
-          {(entryForm.entry_kind === "CORRECTION" || entryForm.entry_kind === "SUPPLEMENT") && (
-            <>
-              <label>
-                executive_confirmer_id
-                <input
-                  inputMode="numeric"
-                  value={entryForm.executive_confirmer_id}
-                  onChange={(e) => setEntryForm({ ...entryForm, executive_confirmer_id: e.target.value })}
-                />
-              </label>
-              <label>
-                correction_reason
-                <input
-                  value={entryForm.correction_reason}
-                  onChange={(e) => setEntryForm({ ...entryForm, correction_reason: e.target.value })}
-                />
-              </label>
-            </>
+          <label>
+            terms_version_id
+            <input
+              inputMode="numeric"
+              value={entryForm.terms_version_id}
+              onChange={(e) => setEntryForm({ ...entryForm, terms_version_id: e.target.value })}
+            />
+          </label>
+          {needsConfirmation && (
+            <label>
+              correction_reason
+              <input
+                value={entryForm.correction_reason}
+                onChange={(e) => setEntryForm({ ...entryForm, correction_reason: e.target.value })}
+              />
+            </label>
           )}
           {entryForm.entry_kind === "CORRECTION" && (
             <>
@@ -2229,53 +2315,12 @@ function BooksView({ call, runAction }) {
           />
         </label>
         <div className="rental-controls">
-          <button
-            type="button"
-            className="primary-btn"
-            onClick={() =>
-              runAction(
-                () => {
-                  const payload = {
-                    entry_kind: entryForm.entry_kind,
-                    management_contract_id: parseIntField(
-                      entryForm.management_contract_id,
-                      "management_contract_id",
-                    ),
-                    owner_party_id: parseIntField(entryForm.owner_party_id, "owner_party_id"),
-                    statutory_items: parseJsonInput(entryForm.statutory_items, "statutory_items"),
-                    source_event_ref: entryForm.source_event_ref.trim(),
-                    ...(optIntField(entryForm.origin_branch_id, "origin_branch_id") !== undefined
-                      ? { origin_branch_id: optIntField(entryForm.origin_branch_id, "origin_branch_id") }
-                      : {}),
-                    ...(optIntField(entryForm.origin_fiscal_year, "origin_fiscal_year") !== undefined
-                      ? { origin_fiscal_year: optIntField(entryForm.origin_fiscal_year, "origin_fiscal_year") }
-                      : {}),
-                  };
-                  if (entryForm.entry_kind === "CORRECTION" || entryForm.entry_kind === "SUPPLEMENT") {
-                    payload.executive_confirmer_id = parseIntField(
-                      entryForm.executive_confirmer_id,
-                      "executive_confirmer_id",
-                    );
-                    payload.correction_reason = entryForm.correction_reason.trim();
-                  }
-                  if (entryForm.entry_kind === "CORRECTION") {
-                    payload.corrects_entry_id = parseIntField(
-                      entryForm.corrects_entry_id,
-                      "corrects_entry_id",
-                    );
-                    payload.correction_event_ref = entryForm.correction_event_ref.trim();
-                  }
-                  if (entryForm.entry_kind === "SUPPLEMENT") {
-                    payload.supplement_kind = "OMISSION";
-                    payload.original_fact_date = entryForm.original_fact_date;
-                  }
-                  return call("POST", "book-entries", payload);
-                },
-                "帳簿エントリを登録しました",
-                () => loadAll(),
-              )
-            }
-          >
+          {needsConfirmation && canConfirm && (
+            <button type="button" className="secondary-btn" onClick={() => submitEntry(true)}>
+              役員確認
+            </button>
+          )}
+          <button type="button" className="primary-btn" onClick={() => submitEntry()}>
             エントリ登録
           </button>
         </div>

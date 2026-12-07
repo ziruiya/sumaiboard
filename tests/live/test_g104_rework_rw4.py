@@ -233,7 +233,16 @@ def trusted_manual_events():
     # verified event is at OCC1 (2026-10-03); a later UNVERIFIED
     # DELIVERED_BASIS at 2026-11-25 must not move the completion time
     # past the conclusion fact_at 2026-11-01.
-    inst_a = issue(EXPLANATION, expl_ver_id, contract, party)
+    explained_terms = {"owner_party_id": party, "fee": "5%"}
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,effective_from) "
+          f"VALUES (1,{contract},1,'{h.sql_escape(_json.dumps(explained_terms))}','2026-01-01')")
+    terms_id = int(h.sql(f"SELECT id FROM contract_terms_versions WHERE contract_id={contract}"))
+    source_ref = unique_key("rw4-m05")
+    snapshot = h.build_snapshot_for_baseline(manager, "STATUTORY_EXPLANATION",
+                                             extra={"explained_terms": explained_terms})
+    inst_a = issue(EXPLANATION, expl_ver_id, contract, party, content_snapshot=snapshot,
+                   subject_refs={"amendment_ref": source_ref})
     s, d_a = manual(inst_a, "PAPER_MAIL", dest, [
         {"event_type": "DELIVERED_BASIS", "occurred_at": OCC1,
          "evidence_file_id": evf},
@@ -241,11 +250,18 @@ def trusted_manual_events():
     if not setup_ok("RW4-M05 register", (s, d_a), 201):
         return
     verify(d_a["id"], d_a["events"][0]["id"], evf)
+    materials_file_id, _ = h.make_stored_file(
+        "rw4-m05-materials",
+        _json.dumps(inst_a["content_snapshot"], sort_keys=True, ensure_ascii=False).encode(),
+        "application/json",
+    )
     s_e, b_e = post("/explanations", {
         "instance_id": inst_a["id"], "delivery_id": d_a["id"],
         "party_id": party, "method": "IN_PERSON",
         "started_at": "2026-10-03T12:00:00Z",
         "ended_at": "2026-10-04T00:00:00Z",
+        "materials_content_hash": inst_a["content_hash"],
+        "materials_evidence_file_id": materials_file_id,
         "outcome": "COMPLETED", "understanding_confirmed": True,
     })
     if not setup_ok("RW4-M05 explanation", (s_e, b_e), 201):
@@ -262,6 +278,7 @@ def trusted_manual_events():
     s_ce, ce = post("/conclusion-events", {
         "contract_id": contract, "event_kind": "INITIAL",
         "fact_at": "2026-11-01T05:00:00Z", "source": "MANUAL",
+        "terms_version_id": terms_id, "source_ref": source_ref,
     })
     if not setup_ok("RW4-M05 conclusion event", (s_ce, ce), 201):
         return

@@ -2976,7 +2976,7 @@ _G104_EXACT_COLUMNS = (
     ("document_instances", "issued_at", "datetime(6)", "YES"),
     ("document_deliveries", "package_hash", "char(64)", "NO"),
     ("document_deliveries", "initiated_at", "datetime(6)", "NO"),
-    ("delivery_events", "occurred_at", "datetime(6)", "NO"),
+    ("delivery_events", "occurred_at", "datetime(6)", "YES"),
     ("conclusion_events", "fact_at", "datetime(6)", "NO"),
     ("statutory_baselines", "items", "json", "NO"),
     ("statutory_book_entries", "statutory_items", "json", "NO"),
@@ -3084,7 +3084,7 @@ def verify_g104_rw3_schema(db):
         ("delivery_execution_receipts", "destination_hash", "char(64)", "NO"),
         ("delivery_execution_receipts", "executed_at", "datetime(6)", "NO"),
         ("manual_delivery_verifications", "evidence_sha256", "char(64)", "NO"),
-        ("manual_delivery_verifications", "occurred_at", "datetime(6)", "NO"),
+        ("manual_delivery_verifications", "occurred_at", "datetime(6)", "YES"),
         ("manual_delivery_verifications", "package_hash", "char(64)", "NO"),
         ("manual_delivery_verifications", "verified_at", "datetime(6)", "NO"),
     ):
@@ -3179,6 +3179,55 @@ def verify_g104_rw6_schema(db):
     return True
 
 
+def reconcile_g104_stage2a_schema(db):
+    # Idempotent additive columns on existing entities, also needed on upgraded databases.
+    for table, column, definition, sql_type in (
+        ("electronic_consents", "supersedes_consent_id", "BIGINT NULL", "bigint"),
+        ("stored_files", "g104_generation_fact", "JSON NULL", "json"),
+    ):
+        _g102_add_column(db, table, column, f"{column} {definition}")
+        _g104_require_column_exact(db, table, column, sql_type, "YES")
+    db.execute(
+        """UPDATE statutory_baselines SET status='PENDING'
+           WHERE tenant_id=? AND status='ACTIVE'
+             AND (confirmed_by IS NULL OR confirmed_by=registered_by)""",
+        (TENANT_ID,),
+    )
+
+
+def reconcile_g104_stage2b_schema(db):
+    _g102_add_column(db, "explanation_exemptions", "entrustor_category",
+                     "entrustor_category INT NULL")
+    _g104_require_column_exact(db, "explanation_exemptions", "entrustor_category",
+                               "int", "YES")
+
+
+def reconcile_g104_stage2c_schema(db):
+    # Store DATE facts independently of precise timestamps. Legacy exact
+    # timestamps and legacy request history are left as recorded.
+    for table in ("delivery_events", "manual_delivery_verifications"):
+        column = _g102_column_type(db, table, "occurred_at")
+        if column is not None and column["IS_NULLABLE"] == "NO":
+            _g104_require_column_exact(db, table, "occurred_at", "datetime(6)", "NO")
+            db.execute(f"ALTER TABLE {table} MODIFY COLUMN occurred_at DATETIME(6) NULL")
+
+    for table, column, sql_type in (
+        ("delivery_events", "occurred_on", "date"),
+        ("manual_delivery_verifications", "occurred_on", "date"),
+        ("explanation_records", "ended_on", "date"),
+        ("explanation_records", "materials_content_hash", "char(64)"),
+        ("explanation_records", "materials_evidence_file_id", "bigint"),
+        ("explanation_records", "materials_package_hash", "char(64)"),
+        ("provision_blocks", "ended_at", "datetime(6)"),
+        ("consent_grants", "withdrawal_request_hash", "char(64)"),
+        ("document_deliveries", "request_hash", "char(64)"),
+        ("document_deliveries", "manual_occurred_at", "datetime(6)"),
+        ("document_deliveries", "manual_occurred_on", "date"),
+    ):
+        _g102_add_column(db, table, column, f"{column} {sql_type} NULL")
+        _g104_require_column_exact(db, table, column, sql_type, "YES")
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -3225,10 +3274,13 @@ def ensure_rental_schema(db):
     verify_g103_rw5_schema(db)
     verify_g103_rw6_schema(db)
     verify_g103_rw13_schema(db)
+    reconcile_g104_stage2c_schema(db)
     verify_g104_schema(db)
     verify_g104_rw3_schema(db)
     verify_g104_rw4_schema(db)
     verify_g104_rw6_schema(db)
+    reconcile_g104_stage2a_schema(db)
+    reconcile_g104_stage2b_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):

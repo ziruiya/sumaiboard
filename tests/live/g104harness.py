@@ -345,7 +345,7 @@ def build_snapshot_for_baseline(manager, legal_class, title="テスト文書", e
 
 def create_and_issue_doc(manager, exec_c, doc_type, ver_id, contract_id, party_id, *,
                          business_root_key=None, applicability_mode="FULL",
-                         content_snapshot=None, subject_refs=None):
+                         content_snapshot=None, subject_refs=None, source_event_id=None):
     """Create a DRAFT instance, executive second-confirm, and issue it."""
     if content_snapshot is None:
         content_snapshot = build_snapshot_for_baseline(
@@ -364,6 +364,8 @@ def create_and_issue_doc(manager, exec_c, doc_type, ver_id, contract_id, party_i
         payload["applicability_mode"] = applicability_mode
     if subject_refs is not None:
         payload["subject_refs"] = subject_refs
+    if source_event_id is not None:
+        payload["source_event_id"] = source_event_id
     s, inst = manager.call("POST", f"{G104}/instances", payload)
     assert s == 201, (s, inst)
     s2, sc = exec_c.call("POST", f"{G104}/instances/{inst['id']}/second-confirm", {})

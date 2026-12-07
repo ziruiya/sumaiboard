@@ -318,7 +318,7 @@ def manual_verification():
                     {"party_id": party_e, "email": "e@example.test"}, [
                         {"event_type": "RECORD_COMPLETED", "occurred_at": occ_e,
                          "evidence_file_id": ev2_file},
-                    ], occ_e)
+                    ], occ_e, record_format="PDF")
     if not setup_ok("T08c register manual email", (s, d_e), 201):
         return
     verify(d_e["id"], d_e["events"][0]["id"], ev2_file)
@@ -336,7 +336,7 @@ def manual_verification():
                      {"party_id": party_e, "email": "e@example.test"}, [
                          {"event_type": "RECORD_COMPLETED", "occurred_at": occ_e,
                           "evidence_file_id": ev2_file},
-                     ], occ_e)
+                     ], occ_e, record_format="PDF")
     if not setup_ok("T08c register manual email 2", (s, d_e2), 201):
         return
     verify(d_e2["id"], d_e2["events"][0]["id"], ev2_file)

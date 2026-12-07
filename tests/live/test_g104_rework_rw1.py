@@ -165,6 +165,7 @@ def baseline_fail_closed():
     })
     if not setup_ok(f"{name} create abnormal baseline", baseline, 201):
         return
+    baseline = post(f"/baselines/{baseline[1]['id']}/confirm", {}, client=exec1)
     if baseline[1].get("status") != "ACTIVE":
         h.check(f"{name} activate abnormal baseline setup", False, str(baseline[1]))
         return
@@ -290,7 +291,7 @@ def manual_legality_proof():
     email = {"party_id": party, "email": "e@example.test"}
     occurred_at = "2026-10-01T00:00:00Z"
     status, body = manual(instance, "EMAIL_SEND", email, "RECORD_COMPLETED", occurred_at,
-                          legality_assessment="LEGAL")
+                          record_format="PDF", legality_assessment="LEGAL")
     h.check("RW1-M05 caller-claimed legality cannot complete email without consent",
             status == 201 and "legality_assessment" in body
             and body["legality_assessment"] != "LEGAL" and body.get("completed") is False,
@@ -312,6 +313,7 @@ def manual_legality_proof():
     status, body = post("/deliveries/register-manual", {
         "instance_id": instance["id"],
         "method": "EMAIL_SEND",
+        "record_format": "PDF",
         "destination_snapshot": email,
         "execution_idempotency_key": unique_key("manual"),
         "occurred_at": occurred_at,

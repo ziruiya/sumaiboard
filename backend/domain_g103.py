@@ -11264,8 +11264,28 @@ def register_g103_routes(app, connect, require_actor, audit,
     # six-entity document platform.
     # ------------------------------------------------------------------
     def store_report_pdf(db, actor, *, report_type, entity_type,
-                         entity_id, title, headers, rows, meta):
+                         entity_id, title, headers, rows, meta, contract_id,
+                         template_version_id=None):
+        from backend.domain_g104 import template_version_content_hash
         from backend.pdf_export import build_pdf_isolated
+
+        document_type = "REMITTANCE_DETAIL" if report_type == "REMITTANCE_STATEMENT" else report_type
+        if template_version_id is not None:
+            if type(template_version_id) is not int:
+                invalid("template_version_id は整数で指定してください")
+            ver = get(db, "document_template_versions", template_version_id, lock=True)
+            template = get(db, "document_templates", ver["template_id"])
+            if template["document_type"] != document_type:
+                invalid("テンプレート版の document_type が一致しません")
+            if ver["status"] != "ACTIVE" or ver["actual_from"] is None:
+                invalid("実適用期間のある ACTIVE なテンプレート版が必要です")
+            if ver["layout_file_id"] is not None:
+                invalid("この 03 レンダラーは外部レイアウト付きのテンプレート版を使用できません")
+            definition = _json_of(ver["body_definition"], {})
+            legal_refs = _json_of(ver["legal_source_refs"], {})
+            if ver["content_hash"] != template_version_content_hash(definition, "", legal_refs):
+                conflict("テンプレート版の承認ハッシュが一致しません")
+            title = _check_str(definition.get("title"), "body_definition.title", 160)
         created = datetime.utcnow().isoformat() + "Z"
         pdf = build_pdf_isolated(
             headers, rows, "management_report", created,
@@ -11290,6 +11310,26 @@ def register_g103_routes(app, connect, require_actor, audit,
                 file_id=file_id, entity_type=entity_type,
                 entity_id=entity_id, link_role="REPORT",
                 visibility_class="INTERNAL", linked_by=actor.user_id))
+            # The generated file is the stable event identity. Only the renderer
+            # writes this provenance, in the same transaction as the file.
+            contract = get(db, "management_contracts", contract_id)
+            event_id = f"g103:{file_id}"
+            style_version_id = f"g103:{report_type.lower()}:v1"
+            generation = {
+                "event_id": event_id,
+                "document_type": document_type,
+                "source_fact_type": meta["report_kind"],
+                "template_version_id": template_version_id,
+                "style_version_id": style_version_id,
+                "file_id": file_id,
+                "file_sha256": digest,
+                "management_contract_id": contract_id,
+                "recipient_party_id": contract["payee_party_id"],
+            }
+            db.execute(
+                "UPDATE stored_files SET g104_generation_fact=? WHERE tenant_id=? AND id=?",
+                (json.dumps(generation, ensure_ascii=False), TENANT_ID, file_id),
+            )
             _os.replace(tmp_path, path)
         except Exception:
             for stale in (tmp_path, path):
@@ -11303,20 +11343,22 @@ def register_g103_routes(app, connect, require_actor, audit,
         return {"file_id": file_id, "storage_key": storage_key,
                 "sha256": digest, "size_bytes": len(pdf),
                 "report_type": report_type, "generated_at": created,
-                "metadata": meta}
+                "metadata": meta, "source_event_id": event_id,
+                "style_version_id": style_version_id, "template_version_id": template_version_id}
 
-    @router.post("/reports/remittance-statement/generate", status_code=201)
-    def generate_remittance_statement(payload: dict,
-                                      actor=Depends(finance)):
-        values = body_of(payload, ("settlement_id",),
+    def generate_settlement_report(payload, actor, *, remittance):
+        values = body_of(payload, ("settlement_id", "template_version_id"),
                          required=("settlement_id",))
         def operation(db):
             settlement = get(db, "owner_settlements",
                              int(values["settlement_id"]))
-            if settlement["status"] != "FINALIZED":
+            finalized = settlement["status"] == "FINALIZED"
+            if remittance and not finalized:
                 blocked(["送金明細書は FINALIZED 精算からのみ生成します"])
+            if not finalized and settlement["status"] != "DRAFT":
+                blocked(["精算書を生成できる状態ではありません"])
             facts = settlement_report_facts(db, settlement)
-            meta = {"report_kind": "確定",
+            meta = {"report_kind": "確定" if finalized else "案",
                     "source_settlement_ids": facts["source_settlement_ids"],
                     "cutoff": facts["cutoff"],
                     "generated_at": datetime.utcnow().isoformat() + "Z"}
@@ -11325,20 +11367,29 @@ def register_g103_routes(app, connect, require_actor, audit,
                 ["管理費", facts["management_fee_amount"]],
                 ["費用", facts["expense_amount"]],
                 ["調整", facts["adjustment_amount"]],
-                ["送金確定額", facts["payable_amount"]],
+                ["送金確定額" if finalized else "送金予定額", facts["payable_amount"]],
                 ["対象月", facts["period_month"]],
                 ["出典精算ID", facts["settlement_id"]],
                 ["取数カットオフ", facts["cutoff"]]]
             return store_report_pdf(
-                db, actor, report_type="REMITTANCE_STATEMENT",
+                db, actor, report_type="REMITTANCE_STATEMENT" if remittance else "SETTLEMENT_STATEMENT",
                 entity_type="SETTLEMENT", entity_id=int(settlement["id"]),
-                title="送金明細書", headers=["項目", "金額・内容"],
-                rows=rows, meta=meta)
+                contract_id=facts["management_contract_id"],
+                title="送金明細書" if remittance else "精算書",
+                headers=["項目", "金額・内容"], rows=rows, meta=meta, template_version_id=values.get("template_version_id"))
         return write(operation)
+
+    @router.post("/reports/remittance-statement/generate", status_code=201)
+    def generate_remittance_statement(payload: dict, actor=Depends(finance)):
+        return generate_settlement_report(payload, actor, remittance=True)
+
+    @router.post("/reports/settlement-statement/generate", status_code=201)
+    def generate_settlement_statement(payload: dict, actor=Depends(finance)):
+        return generate_settlement_report(payload, actor, remittance=False)
 
     @router.post("/reports/annual-summary/generate", status_code=201)
     def generate_annual_summary(payload: dict, actor=Depends(finance)):
-        values = body_of(payload, ("management_contract_id", "year"),
+        values = body_of(payload, ("management_contract_id", "year", "template_version_id"),
                          required=("management_contract_id", "year"))
         def operation(db):
             data = annual_summary_data(db, int(values["management_contract_id"]),
@@ -11365,11 +11416,12 @@ def register_g103_routes(app, connect, require_actor, audit,
                 db, actor, report_type="ANNUAL_SUMMARY",
                 entity_type="MANAGEMENT_CONTRACT",
                 entity_id=int(values["management_contract_id"]),
+                contract_id=data["management_contract_id"],
                 title="年間収支一覧",
                 headers=["月", "収納", "管理費", "費用", "精算確定額",
                          "銀行出帳額", "確認成功額", "実返金額",
                          "未送金残額"],
-                rows=rows, meta=meta)
+                rows=rows, meta=meta, template_version_id=values.get("template_version_id"))
         return write(operation)
 
     @router.get("/reports/files", dependencies=[Depends(account_read)])
