@@ -11294,6 +11294,59 @@ def register_g103_routes(app, connect, require_actor, audit,
         # template body_definition.title; headers/rows are the fixed
         # renderer style -- rendered_scope says exactly that.
         content_snapshot = {"title": title, "headers": headers, "rows": rows}
+        # R4-06 (R3-R2-03-01): derive the snapshot `items` map from the
+        # ACTUAL rendered content, so a real generated document can pass
+        # ISSUE Gate 2 under a NON-EMPTY FINANCIAL_STATEMENT baseline.
+        # A baseline item is covered only when a rendered row (label ->
+        # value pair rows) or a rendered totals column (wide rows whose
+        # first cell is the totals label, keyed by the header labels)
+        # carries the baseline item's label (or its item_key); the item
+        # value stored is that row's real rendered value, and the row
+        # label is recorded as source_row_label. A baseline item whose
+        # line the document does not render (or renders without a value)
+        # gets NO entry, so Gate 2 still blocks the issue -- coverage is
+        # never fabricated here and never supplied by the registration
+        # caller (registration stores this bound snapshot verbatim).
+        _label_values = {}
+        for _row in rows or []:
+            if (isinstance(_row, (list, tuple)) and len(_row) >= 2
+                    and isinstance(_row[0], str)
+                    and _row[0] not in _label_values):
+                _label_values[_row[0]] = _row[1]
+        if headers and rows:
+            for _row in rows:
+                if (isinstance(_row, (list, tuple))
+                        and len(_row) == len(headers) and len(_row) > 2
+                        and _row[0] in ("年合計", "合計")):
+                    for _j, _hdr in enumerate(headers):
+                        if (isinstance(_hdr, str) and _j >= 1
+                                and _hdr not in _label_values):
+                            _label_values[_hdr] = _row[_j]
+        _derived_items = {}
+        try:
+            _base_row = db.execute(
+                """SELECT items FROM statutory_baselines
+                   WHERE tenant_id=? AND legal_class='FINANCIAL_STATEMENT'
+                     AND status='ACTIVE' AND confirmed_by IS NOT NULL
+                     AND confirmed_by<>registered_by
+                   ORDER BY version DESC, id DESC LIMIT 1""",
+                (TENANT_ID,)).fetchone()
+        except Exception:
+            _base_row = None
+        if _base_row is not None:
+            for _it in (_json_of(_base_row["items"], []) or []):
+                if not isinstance(_it, dict) or not _it.get("item_key"):
+                    continue
+                for _cand in (_it.get("label"), _it.get("item_key")):
+                    if (_cand in _label_values
+                            and _label_values[_cand] is not None):
+                        _derived_items[_it["item_key"]] = {
+                            "value_state": "SET",
+                            "value": _label_values[_cand],
+                            "source_row_label": _cand}
+                        break
+        if _derived_items:
+            content_snapshot["items"] = _derived_items
         rendered_content_hash = hashlib.sha256(json.dumps(
             content_snapshot, ensure_ascii=False, sort_keys=True,
             default=str).encode("utf-8")).hexdigest()

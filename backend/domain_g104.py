@@ -2264,6 +2264,96 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         ))
                     ):
                         fail_issue("会計書面を 03 の生成事実と照合できません")
+                    # R4-06 (R3-R2-03-01): Gate 6 must continue the
+                    # COMPLETE v2 binding established at registration,
+                    # not only the legacy field subset above. The same
+                    # actual generated content and file that were bound
+                    # at registration / second-confirmation must be the
+                    # ones consumed here: every v2 field present, the
+                    # rendered-content hash recomputed over the bound
+                    # snapshot, the bound snapshot identical to this
+                    # instance's confirmed snapshot, the full source
+                    # set and statistics cutoff identical to the ones
+                    # stored in subject_refs at registration, the
+                    # physical file bytes hashing to the bound hash,
+                    # and the template participation (hash, title
+                    # chain, rendered_scope, fact-date interval)
+                    # re-verified against the current template version.
+                    _v2_fields = (
+                        "content_snapshot", "rendered_content_hash",
+                        "source_refs", "statistics_as_of", "fact_date",
+                        "render_mode", "template_content_hash",
+                        "template_title", "rendered_scope",
+                    )
+                    _gen_snapshot = generation.get("content_snapshot")
+                    _gen_ok = (
+                        all(f in generation for f in _v2_fields)
+                        and isinstance(_gen_snapshot, dict)
+                        and canonical_sha256(_gen_snapshot)
+                            == generation.get("rendered_content_hash")
+                        and canonical_json(_gen_snapshot)
+                            == canonical_json(snapshot)
+                        and isinstance(generation.get("source_refs"), dict)
+                        and isinstance(source_refs, dict)
+                        and source_refs.get("source_refs")
+                            == generation.get("source_refs")
+                        and source_refs.get("statistics_as_of")
+                            == generation.get("statistics_as_of")
+                        and bool(generation.get("statistics_as_of"))
+                        and bool(generation.get("fact_date"))
+                    )
+                    if _gen_ok:
+                        _phys_path = (
+                            os.path.join(_storage_dir(),
+                                         source_file["storage_key"])
+                            if source_file is not None else None)
+                        _gen_ok = (
+                            _phys_path is not None
+                            and os.path.isfile(_phys_path)
+                            and _g104_file_sha256(_phys_path)
+                                == source_file["sha256"]
+                            and source_file["sha256"]
+                                == generation.get("file_sha256"))
+                    if _gen_ok and generation.get("template_version_id"):
+                        _body_def = (_parse_json(ver["body_definition"], {})
+                                     if ver is not None else {})
+                        _body_title = (_body_def.get("title")
+                                       if isinstance(_body_def, dict)
+                                       else None)
+                        _gen_ok = (
+                            generation.get("render_mode") == "TEMPLATE_TITLE"
+                            and ver is not None
+                            and generation.get("template_content_hash")
+                                == template_hash_for_row(db, ver)
+                            and generation.get("template_title")
+                                == _gen_snapshot.get("title")
+                            and _gen_snapshot.get("title") == _body_title
+                            and generation.get("rendered_scope") == {
+                                "title": "template_version",
+                                "headers": "fixed_renderer",
+                                "rows": "fixed_renderer"})
+                        if _gen_ok:
+                            try:
+                                _gfd = _as_date(generation.get("fact_date"))
+                            except Exception:
+                                _gfd = None
+                            _gs = _as_date(ver["actual_from"])
+                            _ge = _as_date(ver["actual_to"])
+                            _gen_ok = (
+                                _gfd is not None
+                                and not (_gs is not None and _gfd < _gs)
+                                and not (_ge is not None and _gfd > _ge))
+                    elif _gen_ok:
+                        _gen_ok = (
+                            generation.get("render_mode") == "FIXED_STYLE"
+                            and generation.get("template_content_hash") is None
+                            and generation.get("template_title") is None
+                            and generation.get("rendered_scope") == {
+                                "title": "caller",
+                                "headers": "fixed_renderer",
+                                "rows": "fixed_renderer"})
+                    if not _gen_ok:
+                        fail_issue("会計書面を 03 の生成事実と照合できません")
                 sft = inst["source_fact_type"]
                 if sft in DRAFT_FACT_TYPES or (
                     sft is not None and sft not in SOURCE_FACT_TYPES
