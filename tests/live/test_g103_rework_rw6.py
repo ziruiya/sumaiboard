@@ -62,10 +62,10 @@ check("RW6-N01b API generated_at carries the frozen clock date",
 # M-34: migration v12 referential integrity (fresh path, live DB).
 # =====================================================================
 # G1-04 alignment: include migration v14.
-check("RW6-M34a migrations are exactly {1..18}",
+check("RW6-M34a migrations are exactly {1..19}",
       sql("SELECT GROUP_CONCAT(version ORDER BY version) "
           "FROM rental_schema_migrations")
-      == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18")
+      == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19")
 for _t, _c, _r in [
         ("advance_obligation_reductions", "obligation_id",
          "remittance_obligations"),

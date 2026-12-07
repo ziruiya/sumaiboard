@@ -81,6 +81,7 @@ class Client:
     def __init__(self):
         self._login = None
         self._reauth = None
+        self.extra_headers = {}
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.jar))
@@ -101,6 +102,8 @@ class Client:
     def _call_once(self, method, path, payload=None):
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(BASE + path, data=data, method=method)
+        for _k, _v in (self.extra_headers or {}).items():
+            req.add_header(_k, _v)
         req.add_header("X-Requested-With", "XMLHttpRequest")
         req.add_header("Origin", BASE)
         if data is not None:
@@ -180,6 +183,31 @@ def finish():
     sys.exit(len(FAILURES))
 
 
+def service03_client():
+    """E1 (R2-03): the 03 service identity client -- header token only,
+    no user session. register-03 accepts only this identity."""
+    import os as _os
+    client = Client()
+    client.extra_headers = {
+        "X-G103-Service-Token": _os.environ.get(
+            "G103_SERVICE_TOKEN", "g103-service-token-for-tests")}
+    return client
+
+
+def write_stored_file_physical(storage_key, content):
+    """E1 (R2-03): register-03 verifies the physical file bytes, so test
+    stored files must exist in the app container attachment storage."""
+    import base64 as _b64
+    b64 = _b64.b64encode(content).decode()
+    script = ("import base64,os;"
+              "p=os.path.join('/app/attachments', %r);"
+              "os.makedirs(os.path.dirname(p),exist_ok=True);"
+              "open(p,'wb').write(base64.b64decode(%r))") % (storage_key, b64)
+    out = subprocess.run(["docker", "exec", APP_CONTAINER, "python3", "-c", script],
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[:300]
+
+
 def make_stored_file(tag="file", content=b"%PDF-1.4 dummy\n", mime="application/pdf"):
     """Insert a stored_files row (matching real sha256 & size) for tests needing file_id."""
     digest = hashlib.sha256(content).hexdigest()
@@ -190,6 +218,7 @@ def make_stored_file(tag="file", content=b"%PDF-1.4 dummy\n", mime="application/
             VALUES (1, '{sql_escape(key)}', '{sql_escape(tag)}.pdf',
                     '{sql_escape(mime)}', {len(content)}, '{digest}',
                     4, 'ACTIVE', 4, 4)""")
+    write_stored_file_physical(key, content)
     return int(sql(f"SELECT id FROM stored_files WHERE storage_key='{sql_escape(key)}' LIMIT 1")), digest
 
 

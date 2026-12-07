@@ -11287,6 +11287,37 @@ def register_g103_routes(app, connect, require_actor, audit,
                 conflict("テンプレート版の承認ハッシュが一致しません")
             title = _check_str(definition.get("title"), "body_definition.title", 160)
         created = datetime.utcnow().isoformat() + "Z"
+        # R2-03/R2-04 (Stage2 R3 E1): bind the ACTUAL rendered content, the
+        # full source-reference set, the statistics cutoff, the fact date
+        # and the template participation (or the honest fixed style) into
+        # the generation provenance. The renderer applies only the
+        # template body_definition.title; headers/rows are the fixed
+        # renderer style -- rendered_scope says exactly that.
+        content_snapshot = {"title": title, "headers": headers, "rows": rows}
+        rendered_content_hash = hashlib.sha256(json.dumps(
+            content_snapshot, ensure_ascii=False, sort_keys=True,
+            default=str).encode("utf-8")).hexdigest()
+        if template_version_id is not None:
+            render_mode = "TEMPLATE_TITLE"
+            bound_template_hash = ver["content_hash"]
+            bound_template_title = title
+            rendered_scope = {"title": "template_version",
+                              "headers": "fixed_renderer",
+                              "rows": "fixed_renderer"}
+        else:
+            render_mode = "FIXED_STYLE"
+            bound_template_hash = None
+            bound_template_title = None
+            rendered_scope = {"title": "caller",
+                              "headers": "fixed_renderer",
+                              "rows": "fixed_renderer"}
+        source_refs = {"source_settlement_ids": meta.get("source_settlement_ids"),
+                       "entity_type": entity_type, "entity_id": entity_id}
+        for _k in ("statistics_as_of", "cutoff", "cash_basis", "settlement_basis"):
+            if meta.get(_k) is not None:
+                source_refs[_k] = meta[_k]
+        statistics_as_of = (meta.get("statistics_as_of") or meta.get("cutoff")
+                            or created)
         pdf = build_pdf_isolated(
             headers, rows, "management_report", created,
             f"user:{actor.user_id}", 30, context={"title": title})
@@ -11325,6 +11356,15 @@ def register_g103_routes(app, connect, require_actor, audit,
                 "file_sha256": digest,
                 "management_contract_id": contract_id,
                 "recipient_party_id": contract["payee_party_id"],
+                "content_snapshot": content_snapshot,
+                "rendered_content_hash": rendered_content_hash,
+                "source_refs": source_refs,
+                "statistics_as_of": statistics_as_of,
+                "fact_date": meta.get("fact_date"),
+                "render_mode": render_mode,
+                "template_content_hash": bound_template_hash,
+                "template_title": bound_template_title,
+                "rendered_scope": rendered_scope,
             }
             db.execute(
                 "UPDATE stored_files SET g104_generation_fact=? WHERE tenant_id=? AND id=?",
@@ -11361,6 +11401,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             meta = {"report_kind": "確定" if finalized else "案",
                     "source_settlement_ids": facts["source_settlement_ids"],
                     "cutoff": facts["cutoff"],
+                    "fact_date": facts["period_month"],
                     "generated_at": datetime.utcnow().isoformat() + "Z"}
             rows = [
                 ["収納", facts["collected_amount"]],
@@ -11397,6 +11438,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             meta = {"report_kind": "確定",
                     "source_settlement_ids": [
                         m["period_month"] for m in data["months"]],
+                    "fact_date": f"{int(values['year'])}-01-01",
                     "statistics_as_of": data["statistics_as_of"],
                     "generated_at": datetime.utcnow().isoformat() + "Z",
                     "cash_basis": "bank_value_date",

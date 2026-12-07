@@ -14,6 +14,7 @@ reconciliation).
 
 import calendar
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -535,6 +536,30 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     hq_finance = require_roles("hq_finance", "manager", "executive")
     explainer_or_manager = require_roles("advisor", "manager", "executive")
     g104_read = require_roles("executive", "hq_finance", "manager")
+
+    # R2-03 (Stage2 R3 E1): the 03 service identity is a dedicated
+    # internal token (env G103_SERVICE_TOKEN), NOT a user session role.
+    # The system has no other service-token mechanism (auth is
+    # session-cookie + account_role only), so this is the minimal
+    # carrier: register-03 and its idempotent retry accept ONLY this
+    # identity; an ordinary manager/executive session cannot act as 03.
+    # Unconfigured token = fail-closed for everyone.
+    class _G103ServiceActor:
+        user_id = None
+        account_role = "g103_service"
+        store_id = None
+
+    SERVICE_03_ACTOR = _G103ServiceActor()
+
+    def service_03(x_g103_service_token: str = Header(
+            default=None, alias="X-G103-Service-Token")):
+        expected = os.environ.get("G103_SERVICE_TOKEN")
+        if (not expected or not x_g103_service_token
+                or not hmac.compare_digest(str(x_g103_service_token),
+                                           str(expected))):
+            raise HTTPException(
+                403, "この操作を行う権限がありません（03サービス身份が必要です）")
+        return SERVICE_03_ACTOR
 
     def get(db, table, row_id, *, lock=False):
         suffix = " FOR UPDATE" if lock else ""
@@ -2260,7 +2285,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         return write(operation)
 
     @router.post("/instances/register-03", status_code=201)
-    def register_03_instance(payload: dict, actor=Depends(manager)):
+    def register_03_instance(payload: dict, actor=Depends(service_03)):
         values = body_of(
             payload,
             (
@@ -2269,6 +2294,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "file_sha256", "management_contract_id", "recipient_party_id",
                 "content_snapshot", "business_root_key", "subject_refs",
                 "applicability_mode", "intake_kind",
+                "source_refs", "statistics_as_of",
             ),
             required=(
                 "source_event_id", "document_type", "source_fact_type",
@@ -2363,17 +2389,79 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if claimed_style is not None and claimed_style != event["style_version_id"]:
                     mismatch("style_version_id が 03 の生成事実と一致しません")
             subject_refs["style_version_id"] = event["style_version_id"]
+
+            # R2-03/R2-04 (Stage2 R3 E1): verify the COMPLETE generation
+            # binding before any registration (first or retry). The
+            # caller-submitted snapshot is never trusted: the stored
+            # content is the generation-bound snapshot itself.
+            gen_snapshot = event.get("content_snapshot")
+            gen_source_refs = event.get("source_refs")
+            gen_statistics_as_of = event.get("statistics_as_of")
+            if (not isinstance(gen_snapshot, dict)
+                    or not event.get("rendered_content_hash")
+                    or not isinstance(gen_source_refs, dict)
+                    or not gen_statistics_as_of):
+                mismatch("03 の生成事実に内容バインディング（レンダリング内容・出典全集・統計截止時点）が不足しています")
+            if canonical_sha256(gen_snapshot) != event["rendered_content_hash"]:
+                mismatch("生成事実のレンダリング内容ハッシュが一致しません")
+            if canonical_json(values["content_snapshot"]) != canonical_json(gen_snapshot):
+                mismatch("content_snapshot が 03 の実際に生成した内容と一致しません")
+            if (values.get("source_refs") is not None
+                    and canonical_json(values["source_refs"]) != canonical_json(gen_source_refs)):
+                mismatch("source_refs が 03 の生成事実の出典全集と一致しません")
+            if (values.get("statistics_as_of") is not None
+                    and values["statistics_as_of"] != gen_statistics_as_of):
+                mismatch("statistics_as_of が 03 の生成事実と一致しません")
+            # Physical file verification: read the stored file bytes,
+            # never only the stored_files metadata / provenance hashes.
+            physical_path = os.path.join(_storage_dir(), sf["storage_key"])
+            if not os.path.isfile(physical_path):
+                mismatch("03 の生成ファイル実物が見つかりません")
+            else:
+                with open(physical_path, "rb") as _handle:
+                    physical_hash = hashlib.sha256(_handle.read()).hexdigest()
+                if (physical_hash != sf["sha256"]
+                        or physical_hash != event["file_sha256"]):
+                    mismatch("ファイル実物のハッシュが 03 の生成事実と一致しません")
+            # R2-04: template participation proof + fact-date interval.
+            if event.get("template_version_id"):
+                if (event.get("render_mode") != "TEMPLATE_TITLE"
+                        or not event.get("template_content_hash")):
+                    mismatch("テンプレート版の実レンダリング参加が証明できません")
+                tpl_ver = get(db, "document_template_versions",
+                              int(event["template_version_id"]))
+                if template_hash_for_row(db, tpl_ver) != event["template_content_hash"]:
+                    mismatch("テンプレート版の内容ハッシュが生成時のバインディングと一致しません")
+                if (tpl_ver["status"] not in ("ACTIVE", "SUPERSEDED")
+                        or tpl_ver["actual_from"] is None):
+                    mismatch("テンプレート版に有効な実適用期間がありません")
+                try:
+                    fact_d = _as_date(event.get("fact_date"))
+                except Exception:
+                    fact_d = None
+                if fact_d is None:
+                    mismatch("生成事実日がバインドされていません")
+                start_d = _as_date(tpl_ver["actual_from"])
+                end_d = _as_date(tpl_ver["actual_to"])
+                if (start_d is not None and fact_d < start_d) or (
+                        end_d is not None and fact_d > end_d):
+                    mismatch("生成事実日がテンプレート版の実適用期間外です")
+            elif event.get("render_mode") != "FIXED_STYLE":
+                mismatch("固定レンダラー様式のバインディングがありません")
+            subject_refs["source_refs"] = gen_source_refs
+            subject_refs["statistics_as_of"] = gen_statistics_as_of
+            bound_snapshot = gen_snapshot
             if existing is not None:
                 saved = _instance_view(existing)
                 if (saved["business_root_key"] != root_key
                         or saved["applicability_mode"] != app_mode
                         or saved["intake_kind"] != intake_kind
                         or canonical_json(saved["subject_refs"]) != canonical_json(subject_refs)
-                        or saved["content_hash"] != canonical_sha256(values["content_snapshot"])):
+                        or saved["content_hash"] != canonical_sha256(bound_snapshot)):
                     mismatch("文書の登録内容が一致しません")
                 return saved
 
-            content_hash = canonical_sha256(values["content_snapshot"])
+            content_hash = canonical_sha256(bound_snapshot)
             row_id = insert(db, actor, "document_instances", dict(
                 document_type=doc_type,
                 legal_class=LEGAL_CLASS_BY_DOCUMENT_TYPE[doc_type],
@@ -2386,7 +2474,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 subject_refs=canonical_json(subject_refs),
                 business_root_key=root_key,
                 revision_no=1,
-                content_snapshot=canonical_json(values["content_snapshot"]),
+                content_snapshot=canonical_json(bound_snapshot),
                 content_hash=content_hash,
                 source_fact_type=values["source_fact_type"],
                 source_event_id=values["source_event_id"],

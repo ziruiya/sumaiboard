@@ -282,46 +282,73 @@ def templates_baselines_and_corrections():
 
 def financial_bridge(contract, party, wrong_version):
     path = "/instances/register-03"
+    # E1 (R2-03/R2-04) fixture alignment: registration goes through the
+    # 03 service identity; the crafted generation carries the full v2
+    # binding; the claimed template version is approved+activated so its
+    # actual interval covers the bound fact date.
+    svc = h.service03_client()
     _, version = template("SETTLEMENT_STATEMENT")
+    approve(version)
+    activate(version, "2025-01-01")
+    _s, _vrow = manager.call("GET", f"{h.G104}/template-versions/{version}")
+    assert _s == 200
     file_id, sha = h.make_stored_file("a1-fin")
     other_file, _ = h.make_stored_file("a1-other", content=b"%PDF-1.4 other\n")
     payload = dict(source_event_id=f"g103:{file_id}", document_type="SETTLEMENT_STATEMENT",
                    source_fact_type="確定", template_version_id=version, file_id=file_id,
                    file_sha256=sha, management_contract_id=contract, recipient_party_id=party,
                    applicability_mode="FULL", content_snapshot={"title": "A1"})
-    expect(manager, path, payload, 422, "生成事実")
-    expect(manager, path, dict(payload, document_type="OPERATIONAL"), 422, "のみ登録")
-    expect(manager, path, dict(payload, intake_kind="HISTORICAL_ACCEPTED"), 422, "intake_kind")
+    expect(svc, path, payload, 422, "生成事実")
+    expect(svc, path, dict(payload, document_type="OPERATIONAL"), 422, "のみ登録")
+    expect(svc, path, dict(payload, intake_kind="HISTORICAL_ACCEPTED"), 422, "intake_kind")
+    import hashlib as _hl
     generation = dict(event_id=payload["source_event_id"], document_type="SETTLEMENT_STATEMENT",
                       source_fact_type="確定", template_version_id=version,
                       style_version_id="settlement-v1", file_id=file_id, file_sha256=sha,
-                      management_contract_id=contract, recipient_party_id=party)
+                      management_contract_id=contract, recipient_party_id=party,
+                      content_snapshot={"title": "A1"},
+                      rendered_content_hash=_hl.sha256(json.dumps(
+                          {"title": "A1"}, ensure_ascii=False, sort_keys=True,
+                          default=str).encode()).hexdigest(),
+                      source_refs={"source_settlement_ids": [1],
+                                   "entity_type": "SETTLEMENT", "entity_id": 1},
+                      statistics_as_of="2025-06-30T00:00:00Z", fact_date="2025-06-01",
+                      render_mode="TEMPLATE_TITLE",
+                      template_content_hash=_vrow["content_hash"],
+                      template_title="A1",
+                      rendered_scope={"title": "template_version",
+                                      "headers": "fixed_renderer",
+                                      "rows": "fixed_renderer"})
     h.sql("UPDATE stored_files SET g104_generation_fact="
           f"'{h.sql_escape(json.dumps(generation))}' WHERE id={file_id}")
     expect(finance, path, payload, 403, "権限")
-    expect(manager, path, dict(payload, template_version_id=wrong_version), 422, "テンプレート")
+    expect(manager, path, payload, 403, "権限")
+    expect(svc, path, dict(payload, template_version_id=wrong_version), 422, "テンプレート")
     _, same_type_wrong_version = template("SETTLEMENT_STATEMENT")
-    expect(manager, path, dict(payload, template_version_id=same_type_wrong_version), 422, "テンプレート")
-    expect(manager, path, dict(payload, style_version_id="forged"), 422, "style_version_id")
-    expect(manager, path, dict(payload, source_fact_type="案"), 422, "生成事実")
-    created = setup(manager, path, payload)
-    replay = setup(manager, path, payload)
+    expect(svc, path, dict(payload, template_version_id=same_type_wrong_version), 422, "テンプレート")
+    expect(svc, path, dict(payload, style_version_id="forged"), 422, "style_version_id")
+    expect(svc, path, dict(payload, source_fact_type="案"), 422, "生成事実")
+    created = setup(svc, path, payload)
+    replay = setup(svc, path, payload)
     h.check("identical generation registration idempotent", created["id"] == replay["id"])
     for changes in ({"recipient_party_id": h.clone_party("A1-Away")},
                     {"document_type": "ANNUAL_SUMMARY"},
                     {"file_id": other_file, "file_sha256": None},
                     {"file_sha256": "0" * 64}):
-        expect(manager, path, dict(payload, **changes), 409, "生成イベント")
+        expect(svc, path, dict(payload, **changes), 409, "生成イベント")
 
     status, generated = executive.call("POST", "/api/rental/g103/reports/annual-summary/generate",
                                        {"management_contract_id": contract, "year": 2025})
     assert status == 201, (status, generated)
+    _fact = json.loads(h.sql(
+        f"SELECT g104_generation_fact FROM stored_files WHERE id={generated['file_id']}"))
     native = dict(payload, source_event_id=generated["source_event_id"],
                   document_type="ANNUAL_SUMMARY", source_fact_type="確定",
                   template_version_id=None, style_version_id=generated["style_version_id"],
-                  file_id=generated["file_id"], file_sha256=generated["sha256"])
-    expect(manager, path, dict(native, template_version_id=0), 422, "テンプレート")
-    expect(manager, path, native, 201)
+                  file_id=generated["file_id"], file_sha256=generated["sha256"],
+                  content_snapshot=_fact["content_snapshot"])
+    expect(svc, path, dict(native, template_version_id=0), 422, "テンプレート")
+    expect(svc, path, native, 201)
 
     _, _, approved_version = h.ensure_active_template(manager, executive, "SETTLEMENT_STATEMENT", items=[])
     settlement_code = f"A1-{tag()}"
@@ -343,11 +370,13 @@ def financial_bridge(contract, party, wrong_version):
         "settlement_id": settlement_id, "template_version_id": approved_version,
     })
     assert status == 201, (status, generated)
+    _fact = json.loads(h.sql(
+        f"SELECT g104_generation_fact FROM stored_files WHERE id={generated['file_id']}"))
     real_payload = dict(payload, source_event_id=generated["source_event_id"],
                         template_version_id=approved_version, style_version_id=generated["style_version_id"],
                         file_id=generated["file_id"], file_sha256=generated["sha256"],
-                        content_snapshot=h.build_snapshot_for_baseline(manager, "FINANCIAL_STATEMENT"))
-    instance = setup(manager, path, real_payload)
+                        content_snapshot=_fact["content_snapshot"])
+    instance = setup(svc, path, real_payload)
     expect(executive, f"/instances/{instance['id']}/accept-historical-confirm", {},
            422, "intake_kind")
     setup(executive, f"/instances/{instance['id']}/second-confirm", {}, 200)

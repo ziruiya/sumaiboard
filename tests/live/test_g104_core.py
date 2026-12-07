@@ -250,20 +250,45 @@ h.check("DC-13 item UNKNOWN rejected (4xx) & stays DRAFT",
 # DC-36 / DC-37 / S2-07: register-03 (03 bridge)
 # ---------------------------------------------------------------------------
 h.ensure_doc_type(manager, "SETTLEMENT_STATEMENT")
-def financial_generation(tag, fact_type, template_version=None):
+def financial_generation(tag, fact_type, template_version=None, snapshot=None):
+    # E1 (R2-03/R2-04) fixture alignment: crafted generation facts must
+    # carry the full v2 binding a real 03 generation writes (rendered
+    # content snapshot + hash, source refs, statistics cutoff, fact
+    # date, render mode / template participation), and registration
+    # goes through the 03 service identity.
     file_id, sha = h.make_stored_file(tag)
     event_id = f"g103:{file_id}"
+    snapshot = snapshot if snapshot is not None else {"title": "精算書", "amount": 100000}
+    tpl_hash = None
+    if template_version is not None:
+        _s, _v = manager.call("GET", f"{h.G104}/template-versions/{template_version}")
+        assert _s == 200, (_s, _v)
+        tpl_hash = _v["content_hash"]
     fact = dict(event_id=event_id, document_type="SETTLEMENT_STATEMENT",
                 source_fact_type=fact_type, template_version_id=template_version,
                 style_version_id="settlement-v1", file_id=file_id, file_sha256=sha,
-                management_contract_id=dc01_contract, recipient_party_id=dc01_party)
+                management_contract_id=dc01_contract, recipient_party_id=dc01_party,
+                content_snapshot=snapshot,
+                rendered_content_hash=h.sha256_of(snapshot) if hasattr(h, "sha256_of") else None,
+                source_refs={"source_settlement_ids": [1], "entity_type": "SETTLEMENT",
+                             "entity_id": 1},
+                statistics_as_of="2026-01-31T00:00:00Z", fact_date="2026-01-01",
+                render_mode="TEMPLATE_TITLE" if template_version is not None else "FIXED_STYLE",
+                template_content_hash=tpl_hash,
+                template_title=snapshot.get("title") if template_version is not None else None,
+                rendered_scope={"title": "template_version" if template_version is not None else "caller",
+                                "headers": "fixed_renderer", "rows": "fixed_renderer"})
+    if fact["rendered_content_hash"] is None:
+        import hashlib as _hl
+        fact["rendered_content_hash"] = _hl.sha256(json.dumps(
+            snapshot, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
     h.sql("UPDATE stored_files SET g104_generation_fact="
           f"'{h.sql_escape(json.dumps(fact))}' WHERE id={file_id}")
     return event_id, file_id, sha
 
 
-ev_draft, fin_file_id, fin_sha = financial_generation("dc36-draft", "案")
-s, r_draft = manager.call("POST", f"{h.G104}/instances/register-03", {
+ev_draft, fin_file_id, fin_sha = financial_generation("dc36-draft", "案", snapshot={"title": "精算書(案)", "amount": 100000})
+s, r_draft = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_draft,
     "document_type": "SETTLEMENT_STATEMENT",
     "source_fact_type": "案",
@@ -282,8 +307,8 @@ fin_base, fin_tpl, fin_ver = make_template_chain(
     legal_class="FINANCIAL_STATEMENT",
     items=[],
 )
-ev_draft2, fin_file_id, fin_sha = financial_generation("dc36-draft2", "案", fin_ver)
-s, r_draft2 = manager.call("POST", f"{h.G104}/instances/register-03", {
+ev_draft2, fin_file_id, fin_sha = financial_generation("dc36-draft2", "案", fin_ver, snapshot={"title": "精算書(案)", "amount": 100000})
+s, r_draft2 = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_draft2,
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
@@ -300,8 +325,8 @@ s_iss_d, b_iss_d = manager.call("POST", f"{h.G104}/instances/{r_draft2['id']}/is
 h.check("DC-36a register-03 with source_fact_type=案 rejected at issue",
         s_iss_d == 422, f"{s_iss_d} {b_iss_d}")
 
-ev_conf, fin_file_id, fin_sha = financial_generation("dc36-conf", "確定", fin_ver)
-s, r_conf = manager.call("POST", f"{h.G104}/instances/register-03", {
+ev_conf, fin_file_id, fin_sha = financial_generation("dc36-conf", "確定", fin_ver, snapshot={"title": "精算書(確定)", "amount": 100000})
+s, r_conf = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_conf,
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
@@ -319,8 +344,8 @@ h.check("DC-36b register-03 with source_fact_type=確定 issues cleanly",
         s_iss_c == 200 and b_iss_c["status"] == "ISSUED", f"{s_iss_c} {b_iss_c}")
 
 # DC-37: register-03 twice with same source_event_id -> same instance id, no duplicate
-ev_idem, fin_file_id, _ = financial_generation("dc37-idem", "確定", fin_ver)
-s1, i1 = manager.call("POST", f"{h.G104}/instances/register-03", {
+ev_idem, fin_file_id, _ = financial_generation("dc37-idem", "確定", fin_ver, snapshot={"title": "冪等テスト"})
+s1, i1 = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_idem,
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
@@ -330,7 +355,7 @@ s1, i1 = manager.call("POST", f"{h.G104}/instances/register-03", {
     "recipient_party_id": dc01_party,
     "content_snapshot": {"title": "冪等テスト"},
 })
-s2, i2 = manager.call("POST", f"{h.G104}/instances/register-03", {
+s2, i2 = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_idem,
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
@@ -348,9 +373,9 @@ h.check("DC-37 register-03 twice with same source_event_id -> same id, count=1",
         f"id1={i1.get('id')} id2={i2.get('id')} cnt={dup_cnt}")
 
 # S2-07: two register-03 with different source_event_id -> two coexisting instances
-ev_a, file_a, _ = financial_generation("s207-a", "確定", fin_ver)
-ev_b, file_b, _ = financial_generation("s207-b", "確定", fin_ver)
-sa, ia = manager.call("POST", f"{h.G104}/instances/register-03", {
+ev_a, file_a, _ = financial_generation("s207-a", "確定", fin_ver, snapshot={"title": "A"})
+ev_b, file_b, _ = financial_generation("s207-b", "確定", fin_ver, snapshot={"title": "B"})
+sa, ia = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_a,
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
@@ -360,7 +385,7 @@ sa, ia = manager.call("POST", f"{h.G104}/instances/register-03", {
     "recipient_party_id": dc01_party,
     "content_snapshot": {"title": "A"},
 })
-sb, ib = manager.call("POST", f"{h.G104}/instances/register-03", {
+sb, ib = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
     "source_event_id": ev_b,
     "document_type": "SETTLEMENT_STATEMENT",
     "template_version_id": fin_ver,
