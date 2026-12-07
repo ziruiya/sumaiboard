@@ -51,7 +51,7 @@ ADDED_COLUMNS = [
 ]
 # Startup adds one audit chain entry and migration records v6 through v17.
 ALLOWED_COUNT_DIFFS = {"audit_events": 1, "audit_logs": 1,
-                       "audit_outbox": 1, "rental_schema_migrations": 12}
+                       "audit_outbox": 1, "rental_schema_migrations": 14}  # R3 alignment: +v18/+v19 registrations on upgrade
 
 
 def check(name, condition, detail=""):
