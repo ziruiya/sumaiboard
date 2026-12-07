@@ -3038,6 +3038,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         time all derive from exactly this set -- one event's verification
         never lends credibility to another, unverified event. Auxiliary
         process events are not completion facts and need no verification.
+        M13 also requires that the verification is not formally invalidated.
         """
         invalidated_ids = {
             int(e["corrects_event_id"])
@@ -3045,6 +3046,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if e["event_type"] == "CORRECTION"
             and e["correction_effect"] == "INVALIDATE"
             and e["corrects_event_id"] is not None
+        }
+        invalidated_verification_ids = {
+            int(row["original_verification_id"])
+            for row in db.execute(
+                """SELECT original_verification_id FROM manual_verification_corrections
+                   WHERE tenant_id=? AND delivery_id=? AND correction_effect='INVALIDATE'""",
+                (TENANT_ID, delivery["id"]),
+            ).fetchall()
         }
         verified = []
         for e in events:
@@ -3059,6 +3068,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 (TENANT_ID, delivery["id"], e["id"]),
             ).fetchall()
             for v in vers:
+                if int(v["id"]) in invalidated_verification_ids:
+                    continue
                 if v["package_hash"] != delivery["package_hash"]:
                     continue
                 if v["method"] != delivery["method"]:
@@ -3826,6 +3837,134 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             return dict(get(db, "manual_delivery_verifications", row_id))
 
         return write(operation)
+
+    @router.post("/deliveries/{delivery_id}/verifications/{verification_id}/corrections",
+                 status_code=201)
+    def correct_manual_verification(delivery_id: int, verification_id: int,
+                                    payload: dict, actor=Depends(manager)):
+        fields = ("correction_effect", "reason", "evidence_file_id")
+        values = body_of(payload, fields, required=fields)
+        if values["correction_effect"] != "INVALIDATE":
+            invalid("correction_effect は INVALIDATE を指定してください")
+        if not _is_int(values["evidence_file_id"]):
+            invalid("evidence_file_id は整数で指定してください")
+        if not isinstance(values["reason"], str) or not values["reason"].strip():
+            invalid("訂正理由を入力してください")
+        reason = values["reason"].strip()
+
+        def operation(db):
+            deliv = get(db, "document_deliveries", delivery_id, lock=True)
+            if deliv["channel"] != "MANUAL_REGISTERED":
+                invalid("人工交付（MANUAL_REGISTERED）の試行にのみ核査訂正を登録できます")
+            ver = db.execute(
+                """SELECT * FROM manual_delivery_verifications
+                   WHERE tenant_id=? AND id=? AND delivery_id=?""",
+                (TENANT_ID, verification_id, delivery_id),
+            ).fetchone()
+            if ver is None:
+                invalid("対象の核査記録がこの交付試行に見つかりません")
+            if ver["verification_result"] != "PASSED":
+                invalid("PASSED の核査記録のみ無効化できます")
+            existing = db.execute(
+                """SELECT id FROM manual_verification_corrections
+                   WHERE tenant_id=? AND original_verification_id=?""",
+                (TENANT_ID, verification_id),
+            ).fetchone()
+            if existing is not None:
+                conflict("この核査記録は既に訂正されています")
+            sf = get(db, "stored_files", values["evidence_file_id"])
+            row_id = insert(db, actor, "manual_verification_corrections", dict(
+                delivery_id=delivery_id,
+                event_id=ver["event_id"],
+                original_verification_id=ver["id"],
+                correction_effect="INVALIDATE",
+                reason=reason,
+                evidence_file_id=sf["id"],
+                evidence_sha256=sf["sha256"],
+                corrected_by=actor.user_id,
+                corrected_at=_now_utc(),
+            ))
+            audit104(
+                db, actor, "g104.deliveries.correct_verification",
+                "manual_verification_corrections", row_id,
+                ref=f"delivery:{delivery_id}:verification:{verification_id}",
+            )
+            events = db.execute(
+                """SELECT * FROM delivery_events
+                   WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
+                (TENANT_ID, delivery_id),
+            ).fetchall()
+            if not delivery_completed(db, deliv, events=events):
+                insert(db, actor, "manual_verification_correction_tasks", dict(
+                    correction_id=row_id,
+                    delivery_id=delivery_id,
+                    event_id=ver["event_id"],
+                    instance_id=deliv["instance_id"],
+                    task_kind="VERIFICATION_INVALIDATED_REDELIVERY",
+                    status="OPEN",
+                    detail=reason,
+                ))
+            return dict(get(db, "manual_verification_corrections", row_id))
+
+        return write(operation)
+
+    @router.get("/deliveries/{delivery_id}/verification-corrections",
+                dependencies=[Depends(g104_read)])
+    def list_verification_corrections(delivery_id: int):
+        with connect() as db:
+            get(db, "document_deliveries", delivery_id)
+            rows = db.execute(
+                """SELECT * FROM manual_verification_corrections
+                   WHERE tenant_id=? AND delivery_id=? ORDER BY id""",
+                (TENANT_ID, delivery_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    @router.get("/verifications/review-queue", dependencies=[Depends(g104_read)])
+    def list_verification_review_queue():
+        with connect() as db:
+            rows = db.execute(
+                """SELECT id, delivery_id, event_id, verification_result
+                   FROM manual_delivery_verifications WHERE tenant_id=? ORDER BY id""",
+                (TENANT_ID,),
+            ).fetchall()
+            invalidated_ids = {
+                int(row["original_verification_id"])
+                for row in db.execute(
+                    """SELECT original_verification_id FROM manual_verification_corrections
+                       WHERE tenant_id=? AND correction_effect='INVALIDATE'""",
+                    (TENANT_ID,),
+                ).fetchall()
+            }
+        groups = {}
+        for row in rows:
+            key = (row["delivery_id"], row["event_id"])
+            passed_ids, failed_ids = groups.setdefault(key, ([], []))
+            if row["verification_result"] == "PASSED" and int(row["id"]) not in invalidated_ids:
+                passed_ids.append(row["id"])
+            elif row["verification_result"] == "FAILED":
+                failed_ids.append(row["id"])
+        return [
+            dict(
+                delivery_id=delivery_id,
+                event_id=event_id,
+                kind="CONFLICTING_VERIFICATIONS",
+                passed_verification_ids=passed_ids,
+                failed_verification_ids=failed_ids,
+            )
+            for (delivery_id, event_id), (passed_ids, failed_ids) in sorted(groups.items())
+            if passed_ids and failed_ids
+        ]
+
+    @router.get("/verifications/correction-tasks", dependencies=[Depends(g104_read)])
+    def list_verification_correction_tasks():
+        with connect() as db:
+            rows = db.execute(
+                """SELECT * FROM manual_verification_correction_tasks
+                   WHERE tenant_id=? ORDER BY id""",
+                (TENANT_ID,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     @router.get("/instances/{instance_id}/delivery-status",
                 dependencies=[Depends(g104_read)])

@@ -1,4 +1,4 @@
-"""G1-04 live schema tests: table counts, migrations {1..17}, 29 g104 tables,
+"""G1-04 live schema tests: table counts, migrations {1..18}, 31 g104 tables,
 additive columns on company_settings/complaints, seed baseline, and restart idempotency.
 """
 import subprocess
@@ -39,6 +39,8 @@ G104_TABLES = (
     "external_document_receipts",
     "delivery_execution_receipts",
     "manual_delivery_verifications",
+    "manual_verification_corrections",
+    "manual_verification_correction_tasks",
     "report_required_sets",
 )
 
@@ -63,18 +65,18 @@ total_tables = int(h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE()"
 ))
-h.check("SC-01 total tables == 166", total_tables == 166, f"got {total_tables}")
+h.check("SC-01 total tables == 168", total_tables == 168, f"got {total_tables}")
 
-# 2. rental_schema_migrations == {1..17}
+# 2. rental_schema_migrations == {1..18}
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) FROM rental_schema_migrations"
 )
-expected_versions = ",".join(str(i) for i in range(1, 18))
-h.check("SC-02 rental_schema_migrations == {1..17}",
+expected_versions = ",".join(str(i) for i in range(1, 19))
+h.check("SC-02 rental_schema_migrations == {1..18}",
         versions == expected_versions, f"got {versions}")
 
-# 3. All 29 g104 tables exist
-h.check("SC-03a g104 table list has 29 tables", len(G104_TABLES) == 29,
+# 3. All 31 g104 tables exist
+h.check("SC-03a g104 table list has 31 tables", len(G104_TABLES) == 31,
         f"len={len(G104_TABLES)}")
 for table in G104_TABLES:
     exists = h.sql(
@@ -110,7 +112,7 @@ baseline = (
 h.check("SC-06 baseline counts 20/200/4680",
         baseline == (20, 200, 4680), f"got {baseline}")
 
-# 7. Idempotency: restart app container -> still healthy, migrations {1..17}, no duplicate tables
+# 7. Idempotency: restart app container -> still healthy, migrations {1..18}, no duplicate tables
 before_tables = int(h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE()"
@@ -136,8 +138,8 @@ dup_tables = int(h.sql(
     "WHERE TABLE_SCHEMA=DATABASE() GROUP BY TABLE_NAME HAVING COUNT(*) > 1"
     ") d"
 ))
-h.check("SC-08 post-restart tables == 166, migrations == {1..17}, no duplicates",
-        after_tables == before_tables == 166
+h.check("SC-08 post-restart tables == 168, migrations == {1..18}, no duplicates",
+        after_tables == before_tables == 168
         and after_versions == expected_versions
         and dup_tables == 0,
         f"tables={after_tables}, versions={after_versions}, dups={dup_tables}")

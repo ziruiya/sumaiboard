@@ -839,6 +839,22 @@ TABLE_DEFINITIONS = {
         verified_by INT NOT NULL, verified_at DATETIME(6) NOT NULL,
         verification_result VARCHAR(16) NOT NULL
     """,
+    # ---- G1-04 RW-6 M13 verification corrections (migration v18) ----
+    "manual_verification_corrections": """
+        delivery_id BIGINT NOT NULL, event_id BIGINT NOT NULL,
+        original_verification_id BIGINT NOT NULL, correction_effect VARCHAR(16) NOT NULL,
+        reason TEXT NOT NULL, evidence_file_id BIGINT NOT NULL,
+        evidence_sha256 CHAR(64) NOT NULL, corrected_by INT NOT NULL,
+        corrected_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, original_verification_id)
+    """,
+    "manual_verification_correction_tasks": """
+        correction_id BIGINT NOT NULL, delivery_id BIGINT NOT NULL,
+        event_id BIGINT NOT NULL, instance_id BIGINT NOT NULL,
+        task_kind VARCHAR(48) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+        detail TEXT NULL,
+        UNIQUE (tenant_id, correction_id)
+    """,
     # ---- G1-04 RW-4 required-set persistence (migration v16) ----
     "report_required_sets": """
         instance_id BIGINT NOT NULL, baseline_id BIGINT NULL,
@@ -3179,6 +3195,63 @@ def verify_g104_rw6_schema(db):
     return True
 
 
+G104_RW6_M13_TABLE_COLUMNS = {
+    "manual_verification_corrections": _G104_BASE_COLUMNS + (
+        "delivery_id", "event_id", "original_verification_id", "correction_effect",
+        "reason", "evidence_file_id", "evidence_sha256", "corrected_by", "corrected_at",
+    ),
+    "manual_verification_correction_tasks": _G104_BASE_COLUMNS + (
+        "correction_id", "delivery_id", "event_id", "instance_id",
+        "task_kind", "status", "detail",
+    ),
+}
+
+G104_RW6_M13_NEW_TABLES = tuple(G104_RW6_M13_TABLE_COLUMNS)
+
+
+def add_g104_rw6_m13_schema(db):
+    """G1-04 RW-6 M13 migration v18: append-only verification corrections."""
+    for table in G104_RW6_M13_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+
+
+def verify_g104_rw6_m13_schema(db):
+    """Startup gate for the G1-04 RW-6 M13 v18 objects."""
+    prefix = "G1-04 RW-6 M13 migration v18 blocked: "
+    missing = []
+    for table in G104_RW6_M13_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW6_M13_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: " + ", ".join(missing))
+    try:
+        for table in G104_RW6_M13_NEW_TABLES:
+            _g104_require_engine(db, table)
+        _g104_require_unique(
+            db, "manual_verification_corrections", ("tenant_id", "original_verification_id"),
+        )
+        _g104_require_unique(
+            db, "manual_verification_correction_tasks", ("tenant_id", "correction_id"),
+        )
+        _g104_require_column_exact(
+            db, "manual_verification_corrections", "evidence_sha256", "char(64)", "NO",
+        )
+        _g104_require_column_exact(
+            db, "manual_verification_corrections", "corrected_at", "datetime(6)", "NO",
+        )
+    except RuntimeError as error:
+        raise RuntimeError(prefix + str(error)) from error
+    return True
+
+
 def reconcile_g104_stage2a_schema(db):
     # Idempotent additive columns on existing entities, also needed on upgraded databases.
     for table, column, definition, sql_type in (
@@ -3250,7 +3323,8 @@ def ensure_rental_schema(db):
                              (14, add_g104_schema),
                              (15, add_g104_rw3_schema),
                              (16, add_g104_rw4_schema),
-                             (17, add_g104_rw6_schema)):
+                             (17, add_g104_rw6_schema),
+                             (18, add_g104_rw6_m13_schema)):
         if version in applied:
             continue
         if migrate:
@@ -3279,6 +3353,7 @@ def ensure_rental_schema(db):
     verify_g104_rw3_schema(db)
     verify_g104_rw4_schema(db)
     verify_g104_rw6_schema(db)
+    verify_g104_rw6_m13_schema(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
 
