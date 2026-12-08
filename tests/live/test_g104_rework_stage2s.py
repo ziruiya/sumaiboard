@@ -128,13 +128,23 @@ def lq_correction_jst():
         "GET", h.G104 + "/legal-confirmations/LQ-02/versions")
     assert s == 200, (s, vers)
     if not vers:
+        # R5 fixture correction (R5-03-A ruling, assertions
+        # unchanged): the original registration backdated the first
+        # CONFIRMED version to 2026-11-01 -- an elapsed, never-covered
+        # period at registration time (test-stack now is 2026-11-30),
+        # which is exactly the retroactive new-coverage registration
+        # R5-03-A forbids in the upsert itself. The whole LQ section
+        # is re-anchored to December 2026 below, preserving the
+        # relative geometry of GPT's frozen example (correction
+        # window inside the target DATE's JST natural day; the guard
+        # DATE's JST day ends at 15:00Z before the window).
         s, b = fixtures.manager.call("POST", h.G104 + "/legal-confirmations", {
             "lq_id": "LQ-02", "status": "CONFIRMED", "owner": "法務確認担当",
             "basis_ref": "stage2s-lq02-confirmed",
             "scope": "変更説明の電話完了可否",
-            "effective_from": "2026-11-01T00:00:00Z",
+            "effective_from": "2026-12-01T00:00:00Z",
         })
-        h.check("R5-01-B fixture: LQ-02 CONFIRMED from 2026-11-01 registered",
+        h.check("R5-01-B fixture: LQ-02 CONFIRMED from 2026-12-01 registered",
                 s in (200, 201), repr((s, b)))
     _, _, chg_ver = h.ensure_active_template(
         fixtures.manager, fixtures.executive, "EXPLANATION_CHANGE")
@@ -154,30 +164,30 @@ def lq_correction_jst():
         assert s == 201, (s, b)
         return b
 
-    target = phone_explain("2026-11-20")   # DATE fact, JST day 2026-11-20
-    guard = phone_explain("2026-11-19")    # DATE fact, JST day 2026-11-19
+    target = phone_explain("2026-12-20")   # DATE fact, JST day 2026-12-20
+    guard = phone_explain("2026-12-19")    # DATE fact, JST day 2026-12-19
     evf, _ = h.make_stored_file("stage2s-lq-evidence")
     s, b = fixtures.manager.call(
         "POST", h.G104 + "/legal-confirmations/LQ-02/corrections", {
             "correction_kind": "ORIGINAL_DETERMINATION_ERROR",
             "reason": "当初の法務確認判定が誤りであったことが判明した",
             "evidence_file_id": evf,
-            "affected_from": "2026-11-19T16:00:00Z",
-            "affected_to": "2026-11-19T18:00:00Z",
+            "affected_from": "2026-12-19T16:00:00Z",
+            "affected_to": "2026-12-19T18:00:00Z",
         })
-    h.check("R5-01-B fixture: correction 2026-11-19T16:00Z..18:00Z registered",
+    h.check("R5-01-B fixture: correction 2026-12-19T16:00Z..18:00Z registered",
             s == 201, repr((s, b)))
     s, tasks = fixtures.manager.call(
         "GET", h.G104 + "/legal-confirmations/LQ-02/correction-tasks")
     assert s == 200 and isinstance(tasks, list), (s, tasks)
     swept = {t["explanation_record_id"] for t in tasks}
-    h.check("R5-01-B GPT example: correction window 2026-11-19 "
+    h.check("R5-01-B GPT example: correction window 2026-12-19 "
             "16:00Z-18:00Z overlaps the JST natural day of DATE "
-            "2026-11-20, so its explanation is swept into correction "
+            "2026-12-20, so its explanation is swept into correction "
             "tasks (UTC-midnight pre-filter must not lose it)",
             target["id"] in swept, repr(swept))
-    h.check("R5-01-B guard: DATE 2026-11-19 (JST day ends "
-            "2026-11-19T15:00Z, before the correction window) is NOT "
+    h.check("R5-01-B guard: DATE 2026-12-19 (JST day ends "
+            "2026-12-19T15:00Z, before the correction window) is NOT "
             "swept", guard["id"] not in swept, repr(swept))
 
 

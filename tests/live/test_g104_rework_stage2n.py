@@ -297,6 +297,15 @@ h.check("R4-03-03 the historical COMPLETED row itself is preserved "
 # qualification in BOTH directions: LEGITIMATE legitimises a historical
 # explanation from an unconfirmed period; NOT_LEGITIMATE withdraws the
 # compliance effect of a completed one.
+# R5 CORRECTION (R5-03-B, GPT ruling
+# SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): the 04a positive
+# expectation below was WRONG under the R5 ruling -- a LEGITIMATE
+# review resolves only the historical legal-qualification dimension
+# and must NOT substitute for the record's own outcome == COMPLETED
+# and understanding_confirmed == True. The INCOMPLETE, understanding-
+# unconfirmed record in 04a therefore stays NOT ready after a
+# LEGITIMATE review; the assertion is corrected (True -> False) and
+# the scenario itself is unchanged.
 # ---------------------------------------------------------------------------
 inst4, contract4, party4 = make_instance("R403-04a", CHANGE, chg_ver)
 d4 = manual_delivery(inst4, party4, D(12, 9))
@@ -317,9 +326,12 @@ h.check("R4-03-04 unconfirmed-period explanation does not qualify "
 s, b = review("LQ-02", inc4["id"], "LEGITIMATE")
 h.check("R4-03-04 LEGITIMATE historical review is registered (guard)",
         s == 201, repr((s, b)))
-h.check("R4-03-04 LEGITIMATE historical review legitimises the "
-        "explanation for derived qualification",
-        ready(contract4, D(123)) is True,
+h.check("R4-03-04 CORRECTED by R5-03-B: LEGITIMATE historical review "
+        "does NOT legitimise an INCOMPLETE explanation without "
+        "confirmed understanding for derived qualification (READY "
+        "stays False; the review cures qualification only, never the "
+        "record's own completion/understanding facts)",
+        ready(contract4, D(123)) is False,
         repr(ready(contract4, D(123))))
 
 inst5, contract5, party5 = make_instance("R403-04b", CHANGE, chg_ver)

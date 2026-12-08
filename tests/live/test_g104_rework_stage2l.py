@@ -231,28 +231,36 @@ def lq_matrix():
     _, _, chg_ver = h.ensure_active_template(fixtures.manager,
                                              fixtures.executive,
                                              "EXPLANATION_CHANGE")
-    # First LQ-02 version starts INSIDE the JST day of 2026-11-20
-    # (day = [2026-11-19T15:00Z, 2026-11-20T15:00Z)).
-    set_lq("CONFIRMED", "2026-11-19T16:00:00Z")
+    # R5 fixture correction (R5-03-A ruling, assertions unchanged):
+    # this scenario originally registered CONFIRMED versions
+    # effective 2026-11-19/20 -- elapsed periods at registration
+    # time (test-stack now is 2026-11-30) with no prior CONFIRMED
+    # coverage, which is exactly the retroactive new-coverage
+    # registration R5-03-A now forbids in the upsert itself. The
+    # scenario is re-anchored to December 2026 with identical
+    # relative geometry; every assertion is unchanged.
+    # First LQ-02 version starts INSIDE the JST day of 2026-12-20
+    # (day = [2026-12-19T15:00Z, 2026-12-20T15:00Z)).
+    set_lq("CONFIRMED", "2026-12-19T16:00:00Z")
     party = h.clone_party(fixtures.tag())
     contract = h.clone_contract(fixtures.tag(), owner_party_id=party)
     inst = h.create_and_issue_doc(fixtures.manager, fixtures.executive,
                                   "EXPLANATION_CHANGE", chg_ver,
                                   contract, party)
-    s, b = phone_explain(inst, party, "2026-11-20")
-    h.check("R4-01-21 DATE 2026-11-20 PHONE completion is rejected when "
+    s, b = phone_explain(inst, party, "2026-12-20")
+    h.check("R4-01-21 DATE 2026-12-20 PHONE completion is rejected when "
             "LQ-02 only became CONFIRMED inside that JST day "
-            "(2026-11-19T16:00Z)", 400 <= s < 500, repr((s, b)))
-    s, b = phone_explain(inst, party, "2026-11-19T17:00:00Z")
+            "(2026-12-19T16:00Z)", 400 <= s < 500, repr((s, b)))
+    s, b = phone_explain(inst, party, "2026-12-19T17:00:00Z")
     h.check("R4-01-22 DATETIME PHONE completion after the CONFIRMED "
             "instant stays accepted (point semantics unchanged, guard)",
             s == 201, repr((s, b)))
-    # A version effective from the exact JST start of 2026-11-21 covers
+    # A version effective from the exact JST start of 2026-12-21 covers
     # that whole DATE day.
-    set_lq("CONFIRMED", "2026-11-20T15:00:00Z")
-    s, b = phone_explain(inst, party, "2026-11-21")
-    h.check("R4-01-23 DATE 2026-11-21 PHONE completion is accepted when "
-            "LQ-02 covers the whole JST day from 2026-11-20T15:00:00Z",
+    set_lq("CONFIRMED", "2026-12-20T15:00:00Z")
+    s, b = phone_explain(inst, party, "2026-12-21")
+    h.check("R4-01-23 DATE 2026-12-21 PHONE completion is accepted when "
+            "LQ-02 covers the whole JST day from 2026-12-20T15:00:00Z",
             s == 201, repr((s, b)))
 
 

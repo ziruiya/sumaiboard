@@ -961,6 +961,59 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # only be legitimised through the dedicated historical
             # review procedure, never by an ordinary status switch.
             governed = LQ_GOVERNED.get(values["lq_id"])
+            # R5-03-A (STAGE0-M20, GPT ruling
+            # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): the
+            # anti-backdating rule is intrinsic to this upsert and
+            # must NOT depend on any explanation fact being recorded
+            # yet (the R4-03 fact scan below left GPT's five-step
+            # bypass open: backdate first, register the historical
+            # explanation afterwards). An ordinary CONFIRMED version
+            # for a governed LQ must not create NEW coverage over an
+            # already-elapsed period: every segment of
+            # [effective_from, now) must already be CONFIRMED-covered
+            # by pre-existing versions (coverage impugned by a
+            # correction does not count -- lq_status_at already
+            # reflects that). Statuses are piecewise constant between
+            # version and correction boundaries, so checking every
+            # segment start inside the interval is exact.
+            # Future-effective registrations and continuations over
+            # already-confirmed periods are unaffected. Retroactive
+            # legitimisation remains reserved to the historical
+            # review procedure; the correction path is not this path.
+            if governed is not None and values["status"] == "CONFIRMED" \
+                    and effective_from < now:
+                points = {effective_from}
+                for v in versions:
+                    for col in ("effective_from", "effective_to"):
+                        boundary = v[col]
+                        if boundary is None:
+                            continue
+                        if isinstance(boundary, str):
+                            boundary = _check_datetime(boundary, col)
+                        if effective_from < boundary < now:
+                            points.add(boundary)
+                corr_rows = db.execute(
+                    """SELECT affected_from, affected_to
+                       FROM legal_confirmation_corrections
+                       WHERE tenant_id=? AND lq_id=?""",
+                    (TENANT_ID, values["lq_id"]),
+                ).fetchall()
+                for crow in corr_rows:
+                    for col in ("affected_from", "affected_to"):
+                        boundary = crow[col]
+                        if boundary is None:
+                            continue
+                        if isinstance(boundary, str):
+                            boundary = _check_datetime(boundary, col)
+                        if effective_from < boundary < now:
+                            points.add(boundary)
+                for point in sorted(points):
+                    if lq_status_at(db, values["lq_id"], point)[0] != "CONFIRMED":
+                        invalid(
+                            "effective_from を、既存の版で CONFIRMED として"
+                            "カバーされていない経過期間に遡って設定することは"
+                            "できません（履歴の適法化は履歴審査手続でのみ可能です）"
+                        )
             if governed is not None:
                 fact_rows = db.execute(
                     """SELECT e.ended_at, e.ended_on, e.started_at
@@ -5664,10 +5717,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         # R4-03 (R3-M20-02): the predicate also consumes LQ correction
         # and historical-review facts. A record under an OPEN LQ
         # correction task, or reviewed NOT_LEGITIMATE, keeps its
-        # historical row but loses its compliance effect; a record
-        # reviewed LEGITIMATE through the dedicated historical review
-        # procedure is legitimised even though its stored outcome is
-        # not COMPLETED (re-legitimisation never rewrites the row).
+        # historical row but loses its compliance effect.
+        # R5-03-B (STAGE0-M20, GPT ruling
+        # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): a LEGITIMATE
+        # historical review resolves ONLY the historical
+        # legal-qualification dimension. It never substitutes for the
+        # record's own completion facts: qualification always requires
+        # outcome == COMPLETED and understanding_confirmed == True on
+        # the record itself (re-legitimisation never rewrites the row,
+        # and the review does not compensate for missing facts).
         for record in records:
             review = db.execute(
                 """SELECT decision FROM legal_confirmation_historical_reviews
@@ -5687,7 +5745,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             legitimised = (
                 review is not None and review["decision"] == "LEGITIMATE"
             )
-            if not legitimised and not (
+            # R5-03-B: outcome / understanding are the record's own
+            # mandatory facts in EVERY case; a LEGITIMATE review does
+            # not compensate for either (it is consumed below, for the
+            # qualification dimension only).
+            if not (
                 record["outcome"] == "COMPLETED"
                 and record["understanding_confirmed"]
             ):
