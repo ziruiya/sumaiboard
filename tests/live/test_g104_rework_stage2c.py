@@ -282,14 +282,24 @@ def precision_comparison():
         inst = fixtures.issue(payload)
         # Date-only seeded issue attribution is out of scope. Use an exact historical issuance.
         h.sql(f"UPDATE document_instances SET issued_at='2026-11-18 00:00:00' WHERE id={inst['id']}")
-        delivery = manual(inst, party, "HAND", "DELIVERED_BASIS", at=material_at or BEFORE)
+        # R5 fixture repair (R5-05-A ruling, assertions unchanged):
+        # for a DATE material fact, a bound delivery completed on the
+        # SAME DATE cannot prove D <= E (left.upper <= right.lower
+        # fails for two same-day DATE facts), which would mask the
+        # explanation-vs-conclusion comparison under test. The
+        # delivery is therefore placed on the previous DATE, whose
+        # interval provably precedes the explanation day.
+        delivery_at = material_at
+        if material_at == "2026-11-20":
+            delivery_at = "2026-11-19"
+        delivery = manual(inst, party, "HAND", "DELIVERED_BASIS", at=delivery_at or BEFORE)
         verify(delivery, delivery["events"][0])
         explanation = post("/explanations", fixtures.explain(inst, party, delivery_id=delivery["id"],
                                                             ended_at=material_at))
         if material_at == "2026-11-20":
             event = delivery["events"][0]
             h.check("M19 DATE facts have no invented timestamp",
-                    event.get("occurred_on") == material_at and event["occurred_at"] is None
+                    event.get("occurred_on") == delivery_at and event["occurred_at"] is None
                     and explanation.get("ended_on") == material_at and explanation["ended_at"] is None,
                     repr((event, explanation)))
         actual = fixtures.get(f"/criteria/expl-compliant?contract_id={contract}&conclusion_event_id={ce['id']}")

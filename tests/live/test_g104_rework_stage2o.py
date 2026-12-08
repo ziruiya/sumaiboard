@@ -24,8 +24,13 @@ explanation interval [started_at S, ended_at/ended_on E]):
               otherwise D < E. A delivery at/after the start, or after
               the end, never cures the beforehand condition.
 DATE-precision facts use the R4-01 JST-day interval semantics: a DATE
-end denotes the whole JST natural day, so a delivery inside that day is
-not after it, and a delivery on a later day is.
+end denotes the whole JST natural day. (Correction, R5-05-A ruling
+SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208: "not after" requires
+left.upper <= right.lower, so a delivery merely inside that day is
+NOT proven not-after; only a delivery provably ending at or before
+the day's start qualifies, and a delivery on a later day never does.
+The original R4-05 sentence above this note, and the former R4-05-14
+positive expectation, stated the superseded upper<=upper rule.)
 Registration time is NOT a fact time: an explanation honestly recorded
 after the fact, with independent materials evidence and truthful fact
 times (D <= E), keeps its qualification path (guard case below).
@@ -282,16 +287,21 @@ def boundaries():
             "explanation end does not qualify (boundary)",
             ready(contract) is False)
 
-    # DATE-precision end: delivery inside the ended DATE's JST day is
-    # not after it; delivery on the next DATE is.
+    # DATE-precision end. CORRECTED EXPECTATION (R5-05-A, GPT ruling
+    # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): the former
+    # R4-05-14 positive expectation was an erroneous positive example.
+    # "Not after" must be proven as left.upper <= right.lower; two
+    # same-day DATE facts share the same JST-day interval, so no
+    # order between them can be proven and the case must NOT qualify.
     inst, contract, party = s2c.issued()
     h.sql(f"UPDATE document_instances SET issued_at='2026-11-18 00:00:00' "
           f"WHERE id={inst['id']}")
     row = manual_hand(inst, party, "2026-11-20")
     post("/explanations", fixtures.explain(
         inst, party, delivery_id=row["id"], ended_at="2026-11-20"))
-    h.check("R4-05-14 DATE end: delivery on the same DATE qualifies "
-            "(boundary, guard)", ready(contract) is True)
+    h.check("R4-05-14 DATE end: delivery on the same DATE does NOT "
+            "qualify (order unprovable; expectation corrected by "
+            "R5-05-A ruling)", ready(contract) is False)
 
     inst, contract, party = s2c.issued()
     h.sql(f"UPDATE document_instances SET issued_at='2026-11-18 00:00:00' "

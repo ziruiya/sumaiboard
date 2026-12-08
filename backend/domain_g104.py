@@ -324,6 +324,11 @@ def _check_fact_time(value, field):
 
 
 def _fact_interval(fact):
+    # R5-05-B: a composite fact (the synthetic interval built by
+    # _delivery_completion_fact for MEDIA) is already an interval
+    # pair on this axis; pass it through unchanged.
+    if isinstance(fact, tuple):
+        return fact
     # The day is half-open. An exact timestamp is a single instant.
     if isinstance(fact, datetime):
         day = fact.toordinal()
@@ -349,16 +354,19 @@ def _fact_before(left, right, *, inclusive=False):
 
 
 def _fact_not_after(left, right):
-    # R4-05: left is provably not after right when the latest instant
-    # left can denote does not exceed the latest instant right can
-    # denote. For exact timestamps this is plain <=; for a DATE right
-    # (the whole JST natural day, R4-01) a left inside that day is not
-    # after it, and a left on a later day is.
+    # R5-05-A (GPT ruling SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208,
+    # superseding the R4-05 upper<=upper rule): "left not after right"
+    # is PROVEN only when the latest instant left can denote does not
+    # exceed the EARLIEST instant right can denote
+    # (left.upper <= right.lower). Comparing upper <= upper cannot
+    # prove an order: a left inside a DATE right's JST day, and two
+    # same-day DATE facts, are unprovable and fail closed here. For
+    # exact timestamps this is plain <=, so D == E still qualifies.
     if left is None or right is None:
         return False
     _, left_upper = _fact_interval(left)
-    _, right_upper = _fact_interval(right)
-    return left_upper <= right_upper
+    right_lower, _ = _fact_interval(right)
+    return left_upper <= right_lower
 
 
 def _now_utc():
@@ -1152,11 +1160,32 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                          AND COALESCE(e.ended_at, CAST(e.ended_on AS DATETIME(6)), e.started_at) < ?
                        ORDER BY e.id FOR UPDATE OF e""",
                     (TENANT_ID, governed[0], governed[1],
-                     affected_from, affected_to),
+                     scan_from, scan_to),
                 ).fetchall()
+                win_lo, _ = _fact_interval(affected_from)
+                win_hi, _ = _fact_interval(affected_to)
                 for candidate in candidates:
                     fact_dt = _expl_fact_dt(candidate)
                     if fact_dt is None:
+                        continue
+                    raw_fact = (candidate["ended_at"]
+                                if candidate["ended_at"] is not None
+                                else candidate["ended_on"]
+                                if candidate["ended_on"] is not None
+                                else candidate["started_at"])
+                    if raw_fact is None:
+                        continue
+                    fact_value = _check_fact_time(raw_fact, "ended_at")
+                    f_lo, f_hi = _fact_interval(fact_value)
+                    if f_lo == f_hi:
+                        # A point fact is covered iff it lies in
+                        # [affected_from, affected_to).
+                        overlaps = win_lo <= f_lo < win_hi
+                    else:
+                        # A DATE fact is covered iff its JST-day
+                        # interval overlaps the correction window.
+                        overlaps = f_lo < win_hi and win_lo < f_hi
+                    if not overlaps:
                         continue
                     version = lq_version_at(db, lq_id, fact_dt)
                     if version is not None and version["status"] == "CONFIRMED":
@@ -3845,10 +3874,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         """R4-05: the fact time at which this delivery's trusted
         completion event set became satisfied, or None. EMAIL_SEND
         completes at its RECORD_COMPLETED event; HAND / PAPER_MAIL at
-        DELIVERED_BASIS; MEDIA at the later of RECORD_COMPLETED and
-        (RECEIPT_CONFIRMED or DELIVERED_BASIS). Only trusted events
-        (the same set delivery_completed consumes) count, and only
-        events passing fact_filter, so the completion time and the
+        DELIVERED_BASIS; MEDIA at the composite interval of
+        RECORD_COMPLETED and (RECEIPT_CONFIRMED or DELIVERED_BASIS)
+        (R5-05-B: lower = max of lowers, upper = max of uppers,
+        returned as an interval pair). Only trusted events (the same
+        set delivery_completed consumes) count, and only events
+        passing fact_filter, so the completion time and the
         completion judgement can never disagree."""
         method = delivery["method"]
         if method not in ("EMAIL_SEND", "MEDIA", "HAND", "PAPER_MAIL"):
@@ -3864,8 +3895,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             events.append((fact, event["event_type"]))
         events.sort(key=lambda pair: _fact_interval(pair[0]))
         seen = set()
+        first_of_type = {}
         for fact, event_type in events:
             seen.add(event_type)
+            first_of_type.setdefault(event_type, fact)
             if method == "EMAIL_SEND" and "RECORD_COMPLETED" in seen:
                 return fact
             if method in ("HAND", "PAPER_MAIL") \
@@ -3874,7 +3907,25 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if method == "MEDIA" and "RECORD_COMPLETED" in seen and (
                 "RECEIPT_CONFIRMED" in seen or "DELIVERED_BASIS" in seen
             ):
-                return fact
+                # R5-05-B: the MEDIA completion fact is the COMPOSITE
+                # of the necessary events' intervals, not the single
+                # event that completed the set: completion cannot be
+                # proven before the latest possible instant of EVERY
+                # necessary event. lower = max of the necessary
+                # events' lowers, upper = max of their uppers. The
+                # confirming event is the one that completed the set
+                # (the other necessary event is RECORD_COMPLETED).
+                confirm_candidates = [
+                    t for t in ("RECEIPT_CONFIRMED", "DELIVERED_BASIS")
+                    if t in seen
+                ]
+                confirm_type = min(
+                    confirm_candidates,
+                    key=lambda t: _fact_interval(first_of_type[t]))
+                parts = [first_of_type["RECORD_COMPLETED"],
+                         first_of_type[confirm_type]]
+                lowers, uppers = zip(*(_fact_interval(f) for f in parts))
+                return max(lowers), max(uppers)
         return None
 
     def delivery_completed(db, delivery, *, events=None, fact_filter=None):
@@ -5611,10 +5662,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ):
                 ended_fact = _check_fact_time(ended_fact, "ended_at")
             if record["method"] == "IT_REMOTE":
-                begin_fact = record["started_at"] or ended_fact
-                if begin_fact is not None and not isinstance(
-                    begin_fact, (datetime, date)
-                ):
+                # R5-05-C: materials_sent_beforehand is a relation to
+                # the explanation START. A missing started_at leaves
+                # that relation UNVERIFIED; the end fact must not
+                # stand in for the start.
+                begin_fact = record["started_at"]
+                if begin_fact is None:
+                    continue
+                if not isinstance(begin_fact, (datetime, date)):
                     begin_fact = _check_fact_time(begin_fact, "started_at")
                 if not _fact_before(completion_fact, begin_fact):
                     continue
@@ -7342,8 +7397,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         # instance. The former independent existence path (any
         # completed delivery + any COMPLETED explanation, unrelated
         # to each other and to their fact times) is removed.
+        # R5-05-D: current validity may only credit facts already
+        # completed at the query instant; a timed fact that has not
+        # yet happened (its interval ends after now) is not a current
+        # completion. Same inclusive at-instant semantics as
+        # expl-ready's at_dt filter.
         if not _explanation_and_delivery_at(
-            db, inst, lambda fact: fact is not None
+            db, inst,
+            lambda fact: fact is not None and _fact_before(
+                fact, _now_utc(), inclusive=True),
         ):
             reasons.append(
                 "完了した交付に紐付き、その時間関係を満たす完了した"

@@ -21,6 +21,8 @@ Coverage: DATE<->DATETIME cross-day counterexamples in both directions
 authorisation intervals, and DATE-precision LQ-02 (PHONE change
 explanation) whole-day coverage.
 """
+from datetime import date, timedelta
+
 import g104harness as h
 import test_g104_rework_stage2b as fixtures
 import test_g104_rework_stage2c as s2c
@@ -53,8 +55,19 @@ def compliant_case(material_at, conclusion_at, precision, expected, label):
     inst = fixtures.issue(payload)
     h.sql(f"UPDATE document_instances SET issued_at='2026-11-18 00:00:00' "
           f"WHERE id={inst['id']}")
+    # R5 fixture repair (R5-05-A ruling, assertions unchanged): when
+    # the explanation end is a DATE fact, a delivery completed on
+    # that same DATE cannot prove D <= E (left.upper <= right.lower
+    # fails for two same-day DATE facts), so the bound delivery is
+    # placed on the previous DATE, whose interval provably precedes
+    # the explanation day. The explanation-vs-conclusion comparison
+    # under test is untouched.
+    delivery_at = material_at
+    if len(material_at) == 10:
+        delivery_at = (date.fromisoformat(material_at)
+                       - timedelta(days=1)).isoformat()
     delivery = s2c.manual(inst, party, "HAND", "DELIVERED_BASIS",
-                          at=material_at)
+                          at=delivery_at)
     s2c.verify(delivery, delivery["events"][0])
     post("/explanations", fixtures.explain(
         inst, party, delivery_id=delivery["id"], ended_at=material_at))
