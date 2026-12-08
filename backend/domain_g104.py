@@ -1130,6 +1130,17 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             governed = LQ_GOVERNED.get(lq_id)
             affected = []
             if governed is not None:
+                # R5-01-B: the SQL pre-filter must not exclude a DATE
+                # fact whose JST natural day overlaps the correction
+                # window: a DATE denotes [D-1 15:00Z, D 15:00Z) on the
+                # UTC axis, while CAST(ended_on AS DATETIME) places it
+                # at UTC midnight, so a window such as
+                # 2026-11-19T16:00Z..18:00Z vs DATE 2026-11-20 was
+                # lost by the unwidened pre-filter. Widen the SQL
+                # window by one day on both sides and make the precise
+                # overlap judgement in code on _fact_interval.
+                scan_from = affected_from - timedelta(days=1)
+                scan_to = affected_to + timedelta(days=1)
                 candidates = db.execute(
                     """SELECT e.id, e.instance_id, e.ended_at, e.ended_on,
                               e.started_at
@@ -5712,10 +5723,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ):
                 return {"compliant": True, "branch": "A", "instance_id": inst["id"]}
 
-        if statutory_recipients_exempt(
-            db, contract,
-            conclusion_time if conclusion_time is not None else fact_at,
-        ):
+        # R5-01-A: when the conclusion fact's precision is UNKNOWN
+        # (conclusion_time is None) there is no determinate time at
+        # which the exemption could be proven; the stored fact_at
+        # instant must NOT be substituted. exemption_valid_at(None)
+        # is False, so branch B fails closed for UNKNOWN precision.
+        if statutory_recipients_exempt(db, contract, conclusion_time):
             return {"compliant": True, "branch": "B"}
 
         if ce["event_kind"] == "CHANGE" and unique_source:
