@@ -237,9 +237,16 @@ h.check("R5-02-T03 no corrective task while independent judgement holds",
 # R5-02-T04 (table row 3, independent evidence basis, EVIDENCE_ERROR):
 # a PASSED bound to a DIFFERENT evidence file/sha keeps its effect even
 # when another evidence basis is discredited.
+# R6-02-01 adjustment: "independent" now requires a different sha256
+# (content identity, ruling SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R5-
+# 20261208); the T04/T05 fixtures previously reused the harness default
+# content for both files (same sha, different file id only) and are
+# corrected below to use genuinely distinct content. Assertions are
+# unchanged in strength.
 # ---------------------------------------------------------------------------
 evf_a, _ = h.make_stored_file("stage2t-t04-a")
-evf_b, _ = h.make_stored_file("stage2t-t04-b")
+evf_b, _ = h.make_stored_file("stage2t-t04-b",
+                              b"%PDF-1.4 dummy t04-b independent\n")  # R6-02-01: distinct content/sha (see note above)
 inst, d, evs = make_delivery("T04", [(OCC1, evf_a), (OCC1, evf_b)])
 ev_a, ev_b = evs[0], evs[1]
 s, v_a = verify(d["id"], ev_a["id"], evf_a, "PASSED")
@@ -260,7 +267,8 @@ h.check("R5-02-T04 independent-evidence PASSED keeps completion",
 # same independence under the other category.
 # ---------------------------------------------------------------------------
 evf_a, _ = h.make_stored_file("stage2t-t05-a")
-evf_b, _ = h.make_stored_file("stage2t-t05-b")
+evf_b, _ = h.make_stored_file("stage2t-t05-b",
+                              b"%PDF-1.4 dummy t05-b independent\n")  # R6-02-01: distinct content/sha (see note above)
 inst, d, evs = make_delivery("T05", [(OCC1, evf_a), (OCC1, evf_b)])
 ev_a, ev_b = evs[0], evs[1]
 s, v_a = verify(d["id"], ev_a["id"], evf_a, "PASSED")

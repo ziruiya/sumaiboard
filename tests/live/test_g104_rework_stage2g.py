@@ -202,15 +202,23 @@ h.check("M13-02 historical PASSED and FAILED rows are both preserved",
 # premise is rejected -- verifier independence is not evidence
 # independence. The scene is therefore rebuilt so the surviving PASSED
 # rests on a genuinely independent EVIDENCE basis: a second event
-# carrying its own evidence file. The correction below is an
+# correction below is an
 # EVIDENCE_ERROR against the first basis only. Assertions (independent
 # PASSED keeps completion; no corrective task) are unchanged.
+# R6-02-01 adjustment (GPT ruling SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R5-
+# 20261208): EVIDENCE_ERROR now propagates by evidence CONTENT identity
+# (delivery, sha256). This scene's two files previously shared the
+# harness default content (same sha256, different file ids only), so
+# under the new key they were one evidence class, not two independent
+# bases. The second file's fixture is corrected to genuinely distinct
+# content/sha -- what this scene always asserted. Assertions unchanged.
 # ---------------------------------------------------------------------------
 party3, contract3 = clone_pair("M13-03")
 inst3 = h.create_and_issue_doc(manager, executive, EXPLANATION,
                                expl_ver_id, contract3, party3)
 evf3a, _ = h.make_stored_file("stage2g-M13-03-a")
-evf3b, _ = h.make_stored_file("stage2g-M13-03-b")
+evf3b, _ = h.make_stored_file("stage2g-M13-03-b",
+                              b"%PDF-1.4 dummy M13-03-b independent\n")  # R6-02-01: distinct content/sha (see note below)
 s, d3 = post("/deliveries/register-manual", {
     "instance_id": inst3["id"], "method": "PAPER_MAIL",
     "destination_snapshot": {"party_id": party3, "address": "郵送先"},

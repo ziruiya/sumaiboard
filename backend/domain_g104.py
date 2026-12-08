@@ -3819,6 +3819,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         }
         correction_rows = db.execute(
             """SELECT c.original_verification_id AS orig_id,
+                      c.delivery_id AS d_id,
                       c.reason AS c_reason,
                       v.event_id AS ev_id, v.evidence_file_id AS ef_id,
                       v.evidence_sha256 AS e_sha, v.verified_by AS v_by
@@ -3838,22 +3839,33 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         # reason category, because verifier independence is NOT
         # evidence independence -- a second person reading the same
         # wrong evidence does not make it true.
-        # - EVIDENCE_ERROR: the shared evidence itself is discredited,
-        #   so EVERY PASSED bound to (event, evidence file, evidence
-        #   hash) falls, whoever verified it; duplicate records over
-        #   one piece of evidence are not independent verifications
-        #   and cannot keep or restore credibility.
+        # - EVIDENCE_ERROR: the shared evidence itself is discredited.
+        #   R6-02-01 (R5 ruling
+        #   SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R5-20261208): the taint
+        #   key is (delivery, evidence sha256) -- evidence CONTENT
+        #   identity within this delivery. The R5-02 key (event,
+        #   evidence file, evidence hash) let the same wrong physical
+        #   evidence, re-registered under a new evidence file id (or
+        #   a new event), escape the taint and keep/restore
+        #   LEGAL/COMPLETED; content identity closes that: EVERY
+        #   PASSED in this delivery whose evidence content hash
+        #   equals the corrected evidence's hash falls, whoever
+        #   verified it, whatever event or file id it is bound to,
+        #   and re-uploading the same wrong file cannot restore
+        #   credibility. The taint never crosses deliveries/tenants
+        #   (this query is already scoped to THIS delivery).
         # - JUDGMENT_ERROR: only the misjudging verifier's own records
         #   over that evidence fall (event, evidence file, evidence
         #   hash, verifier); another verifier's judgement over sound
-        #   evidence stands.
+        #   evidence stands. Judgement errors do NOT propagate by
+        #   content (key unchanged from R5-02).
         # Records on a genuinely different evidence basis (another
-        # evidence file / hash) are independent and keep their effect
-        # under either category. This is NOT a "latest FAILED
-        # overturns PASSED" rule: FAILED records never taint
-        # anything; only a formal INVALIDATE correction does.
+        # evidence hash) are independent and keep their effect under
+        # either category. This is NOT a "latest FAILED overturns
+        # PASSED" rule: FAILED records never taint anything; only a
+        # formal INVALIDATE correction does.
         tainted_evidence_keys = {
-            (int(row["ev_id"]), int(row["ef_id"]), row["e_sha"])
+            (int(row["d_id"]), row["e_sha"])
             for row in correction_rows
             if _correction_category_of(row["c_reason"]) == "EVIDENCE_ERROR"
         }
@@ -3878,8 +3890,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             for v in vers:
                 if int(v["id"]) in invalidated_verification_ids:
                     continue
-                if (int(v["event_id"]), int(v["evidence_file_id"]),
-                        v["evidence_sha256"]) in tainted_evidence_keys:
+                if (int(delivery["id"]), v["evidence_sha256"]) \
+                        in tainted_evidence_keys:
                     continue
                 if (int(v["event_id"]), int(v["evidence_file_id"]),
                         v["evidence_sha256"], int(v["verified_by"])) \
@@ -4831,13 +4843,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalidated_ids = {
                 int(row["orig_id"]) for row in correction_rows
             }
-            # R5-02: same category-aware scopes as
-            # _verified_manual_events (EVIDENCE_ERROR taints the
-            # evidence regardless of verifier; JUDGMENT_ERROR taints
-            # only the misjudging verifier's records).
+            # R5-02 as corrected by R6-02-01 (R5 ruling): same
+            # category-aware scopes as _verified_manual_events --
+            # EVIDENCE_ERROR taints by evidence CONTENT identity,
+            # key (delivery, evidence sha256), regardless of event,
+            # evidence file id or verifier; JUDGMENT_ERROR taints
+            # only the misjudging verifier's records (key unchanged).
             tainted_evidence_keys = {
-                (int(row["c_delivery_id"]), int(row["ev_id"]),
-                 int(row["ef_id"]), row["e_sha"])
+                (int(row["c_delivery_id"]), row["e_sha"])
                 for row in correction_rows
                 if _correction_category_of(row["c_reason"]) == "EVIDENCE_ERROR"
             }
@@ -4853,8 +4866,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             passed_ids, failed_ids = groups.setdefault(key, ([], []))
             if (row["verification_result"] == "PASSED"
                     and int(row["id"]) not in invalidated_ids
-                    and (int(row["delivery_id"]), int(row["event_id"]),
-                         int(row["evidence_file_id"]), row["evidence_sha256"])
+                    and (int(row["delivery_id"]), row["evidence_sha256"])
                         not in tainted_evidence_keys
                     and (int(row["delivery_id"]), int(row["event_id"]),
                          int(row["evidence_file_id"]), row["evidence_sha256"],

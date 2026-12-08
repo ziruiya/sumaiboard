@@ -203,11 +203,18 @@ h.check("R4-02-01 fresh duplicate PASSED does NOT restore completion "
 # ---------------------------------------------------------------------------
 # R4-02-02: genuinely independent verifications keep their effect.
 # (a) different event + different evidence file;
+# R6-02-01 adjustment (GPT ruling SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R5-
+# 20261208): EVIDENCE_ERROR now propagates by evidence CONTENT identity
+# (delivery, sha256), so "independent" requires a different sha256. The
+# 02a fixture previously gave both files the harness default content
+# (same sha256, different file ids only); the second file is corrected
+# to genuinely distinct content/sha. Assertions unchanged.
 # (b) CORRECTED by R5-02 (see below): same event + same evidence but a
 #     DIFFERENT verifier is NOT an independent evidence basis.
 # ---------------------------------------------------------------------------
 evf2a, _ = h.make_stored_file("stage2m-02a")
-evf2b, _ = h.make_stored_file("stage2m-02b")
+evf2b, _ = h.make_stored_file("stage2m-02b",
+                              b"%PDF-1.4 dummy 02b independent\n")  # R6-02-01: distinct content/sha (see note below)
 inst2, d2, evs2 = make_delivery("R402-02", [(OCC1, evf2a), (OCC1, evf2b)])
 ev2a, ev2b = evs2[0], evs2[1]
 s, v2a = verify(d2["id"], ev2a["id"], evf2a, "PASSED")
