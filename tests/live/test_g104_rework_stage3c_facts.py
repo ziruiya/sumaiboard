@@ -50,12 +50,41 @@ def post_entry(payload, client=finance):
     return client.call("POST", f"{G}/book-entries", payload)
 
 
+# R4 fixture alignment (disclosed): base entries bind a real terms
+# document stating the six facts of FULL (N05 eliminated the
+# no-source shape pass).
+import json as _json_r4f
+_TERMS_R4F = {}
+
+
+def terms_for(contract, party):
+    if contract in _TERMS_R4F:
+        return _TERMS_R4F[contract]
+    snap = _json_r4f.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to,created_by) "
+          f"VALUES (1,{contract},91,'{h.sql_escape(snap)}',"
+          f"'2025-04-01',NULL,2)")
+    tid = int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={contract} "
+        "AND terms_version=91"))
+    _TERMS_R4F[contract] = tid
+    return tid
+
+
 def base_entry(branch, fy, contract, party, ref, items=None, **kw):
     payload = {"recorded_branch_id": branch, "recorded_fiscal_year": fy,
                "entry_kind": "ORIGINAL", "management_contract_id": contract,
                "owner_party_id": party,
                "statutory_items": dict(items if items is not None else FULL),
-               "source_event_ref": ref}
+               "source_event_ref": ref,
+               "terms_version_id": terms_for(contract, party)}
     payload.update(kw)
     return payload
 
@@ -131,7 +160,8 @@ s, e = post_entry(corr_own)
 h.check("S3C-M03 correction re-attributing the fact to a different owner is rejected",
         s >= 400, f"{s} {e}")
 
-corr_ok = dict(corr, correction_event_ref=f"S3C03-EV2-{tag}")
+corr_ok = dict(corr, correction_event_ref=f"S3C03-EV2-{tag}",
+               terms_version_id=terms_for(c, p))
 exec1.call("POST", f"{G}/book-entries/confirm", corr_ok)
 s, e = post_entry(corr_ok)
 h.check("S3C-M03 correction preserving the target fact identity succeeds",
@@ -153,7 +183,8 @@ supp = {"recorded_branch_id": b, "recorded_fiscal_year": 2026,
         "corrects_entry_id": None, "management_contract_id": c,
         "owner_party_id": p, "statutory_items": dict(FULL),
         "source_event_ref": f"S3C04-{tag}", "correction_reason": "検証用補記",
-        "original_fact_date": "2026-10-15"}
+        "original_fact_date": "2026-10-15",
+        "terms_version_id": terms_for(c, p)}
 exec1.call("POST", f"{G}/book-entries/confirm", supp)
 s, e = post_entry(supp)
 h.check("S3C-M04 SUPPLEMENT whose origin_fiscal_year contradicts original_fact_date is rejected",
@@ -187,7 +218,8 @@ supp10 = {"recorded_branch_id": b10, "recorded_fiscal_year": 2027,
           "corrects_entry_id": None, "management_contract_id": c10,
           "owner_party_id": p10, "statutory_items": dict(FULL),
           "source_event_ref": f"S3C10-{tag}", "correction_reason": "検証用補記",
-          "original_fact_date": "2026-06-01"}
+          "original_fact_date": "2026-06-01",
+          "terms_version_id": terms_for(c10, p10)}
 exec1.call("POST", f"{G}/book-entries/confirm", supp10)
 s10, e10 = post_entry(supp10)
 assert s10 == 201, (s10, e10)
@@ -209,7 +241,15 @@ h.check("S3C-M10 origin view still finds the row by its true recorded pair",
 # ---------------------------------------------------------------------------
 def make_terms(contract, party, effective_from, effective_to, version):
     import json as _json
-    snapshot = _json.dumps({"owner_party_id": party, "fee": version}, sort_keys=True)
+    # R4 fixture alignment (disclosed): the M08 terms versions are
+    # real statutory documents stating the six facts (their owner
+    # still differs per version, which is what M08 exercises).
+    snapshot = _json.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
     to_sql = "NULL" if effective_to is None else f"'{effective_to}'"
     h.sql("INSERT INTO contract_terms_versions "
           "(tenant_id,contract_id,terms_version,terms_snapshot,effective_from,effective_to) "

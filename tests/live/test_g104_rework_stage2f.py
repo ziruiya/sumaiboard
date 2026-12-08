@@ -169,7 +169,21 @@ if not any(r["fiscal_year"] == 2026 for r in get("/fiscal-years")):
                                end_date="2027-03-31"))
 branch = h.clone_branch(tag())
 c_i, p_i = contract_fixture()
-tv_i = make_terms(c_i, p_i, "2026-12-07", None)
+# R4 fixture alignment (disclosed): the terms document bound to the
+# M27-11 supplement states the six facts the supplement records.
+_snapshot_i = json.dumps(
+    {"owner_party_id": p_i, "fee_amount": 50000,
+     "business": "維持管理", "special": "NONE_CONFIRMED",
+     "conclusion_date": "2026-05-01",
+     "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+    sort_keys=True, ensure_ascii=False)
+h.sql("INSERT INTO contract_terms_versions "
+      "(tenant_id,contract_id,terms_version,terms_snapshot,"
+      "effective_from,effective_to) "
+      f"VALUES (1,{c_i},1,'{h.sql_escape(_snapshot_i)}',"
+      f"'2026-12-07',NULL)")
+tv_i = int(h.sql(f"SELECT id FROM contract_terms_versions WHERE contract_id={c_i} "
+                 "AND terms_version=1"))
 s_ev, ev = manager.call("POST", h.G104 + "/conclusion-events",
                         conclusion_event(c_i, "2026-12-06T15:30:00Z",
                                          terms_version_id=tv_i))

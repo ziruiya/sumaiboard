@@ -12,6 +12,18 @@ probe or a data_lock_waits snapshot printed to this log.
 
 Frozen matrix source: stage3 predisposition ruling M22-D2 (T01-T12)
 plus the Stage-3 R2 signoff residuals for each T item.
+
+R4 (S3-R3-04): assertion strengthening per the Stage-3 R3 signoff
+table for S3-R2-04 -- T01 thread-bound prepare wait + real gap
+basis, T03 specific rejection categories + final fact sets, T04
+per-request MySQL waiting threads, T05/T06 injection-point
+attribution (HTTP 500 + differential) and full rollback scope,
+T07 full export-set difference (N11), T08 generation-point vs
+metadata-INSERT faults as separate legs, T09/T10 full physical
+hash chains, T11 lock-wait observation of A's waiting point, T12
+dependency-labelled current-predicate run -- plus the REOPEN-GEN
+(N10 generation replay) and REOPEN-FILEBIND (confirmation-time
+content hash) legs for R3-04-A.
 """
 import http.cookiejar
 import json
@@ -117,6 +129,70 @@ def lock_waits_snapshot(label):
     return rows
 
 
+def thread_map():
+    """THREAD_ID -> row(processlist_id, trx_query) for live threads."""
+    rows = q("SELECT t.THREAD_ID AS tid, t.PROCESSLIST_ID AS pid, "
+             "trx.trx_query AS query FROM performance_schema.threads t "
+             "LEFT JOIN information_schema.innodb_trx trx "
+             "ON trx.trx_mysql_thread_id = t.PROCESSLIST_ID")
+    return {int(r["tid"]): r for r in rows}
+
+
+def waits_by_thread():
+    """Waiting locks grouped by requesting THREAD_ID, with the set of
+    blocking THREAD_IDs (data_lock_waits) and waited object names
+    (data_locks WAITING rows)."""
+    by = {}
+    for r in q("SELECT REQUESTING_THREAD_ID AS rt, "
+               "BLOCKING_THREAD_ID AS bt FROM "
+               "performance_schema.data_lock_waits"):
+        by.setdefault(int(r["rt"]), {"blocking": set(), "objects": set()})
+        by[int(r["rt"])]["blocking"].add(int(r["bt"]))
+    for r in q("SELECT THREAD_ID AS tid, OBJECT_NAME AS obj FROM "
+               "performance_schema.data_locks "
+               "WHERE LOCK_STATUS='WAITING'"):
+        by.setdefault(int(r["tid"]), {"blocking": set(), "objects": set()})
+        by[int(r["tid"])]["objects"].add(r["obj"])
+    return by
+
+
+def ps_thread_id(pymysql_conn):
+    """performance_schema THREAD_ID for a pymysql connection."""
+    rows = q("SELECT THREAD_ID AS tid FROM performance_schema.threads "
+             "WHERE PROCESSLIST_ID=%s", (pymysql_conn.thread_id(),))
+    return int(rows[0]["tid"]) if rows else None
+
+
+def closure_fileset():
+    rows = q("SELECT id, storage_key, sha256, size_bytes FROM "
+             "stored_files WHERE tenant_id=1 AND storage_key LIKE %s",
+             ("g104/closures/%",))
+    return {int(r["id"]): r for r in rows}
+
+
+def closure_physet():
+    d = "/app/attachments/g104/closures"
+    return set(os.listdir(d)) if os.path.isdir(d) else set()
+
+
+def export_hash_chain(closure):
+    """Physical bytes <-> stored_files row <-> closure.export_hash."""
+    import hashlib as _h
+    row = q1("SELECT * FROM stored_files WHERE id=%s",
+             (closure["export_file_id"],))
+    if row is None:
+        return False, "no stored_files row"
+    fpath = os.path.join("/app/attachments", row["storage_key"])
+    if not os.path.isfile(fpath):
+        return False, "no physical file"
+    with open(fpath, "rb") as fh:
+        digest = _h.sha256(fh.read()).hexdigest()
+    ok = (digest == row["sha256"] == closure["export_hash"]
+          and int(row["size_bytes"]) == os.path.getsize(fpath))
+    return ok, (f"digest={digest} row={row['sha256']} "
+                f"closure={closure['export_hash']}")
+
+
 def wait_until(pred, label, timeout=20):
     # Iteration-counted, NOT wall-clock: this script runs inside the
     # app container where LD_PRELOAD faketime freezes time.time() at
@@ -182,6 +258,49 @@ FULL = {
     "特約・参考事項": "NONE_CONFIRMED",
 }
 
+# R4 fixture alignment (disclosed, single-point fix 3): every book
+# entry this protocol constructs binds a REAL terms document stating
+# the six facts recorded in FULL (N05) -- the same alignment the R4
+# A cluster applied to the neighbour suites and the r4fix / r4fix2
+# single-point fixes applied to rework_rw6 and the FI closure
+# fixture.  The protocol previously carried terms_version_id=NULL
+# rows and payloads throughout: no terms document, a bare
+# source_event_ref tag (no bound conclusion event), no source
+# confirmation and no gap disposition proved five of the six items
+# (only the entrustor name was proven, by the cloned party record),
+# and they passed only through the shape-pass compatibility fallback
+# that R4 eliminated (S3-R3-01/03).  The cloned fixture contracts
+# carry NO unit assignment (clone_row copies the contract row only;
+# the template contract's own assignment stays with the template),
+# so the bound document's snapshot-stated housing is the
+# authoritative housing source (A-3).  A CORRECTION must bind the
+# SAME terms version as its target (COV03-M03), so the corrected
+# payloads below record FULL verbatim: the previously used fee
+# overrides (51000 / 52000 / 53000) stated a fee no authoritative
+# source proves -- the same drift class.  No check assertion,
+# injection point or wait relation is changed.
+_TERMS = {}
+
+
+def terms_for(contract, party):
+    if contract in _TERMS:
+        return _TERMS[contract]
+    snap = json.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+        ensure_ascii=False)
+    exe("INSERT INTO contract_terms_versions (tenant_id, contract_id, "
+        "terms_version, terms_snapshot, effective_from, effective_to, "
+        "created_by) VALUES (1, %s, 91, %s, '2025-04-01', NULL, 2)",
+        (contract, snap))
+    tid = int(q1("SELECT id FROM contract_terms_versions WHERE "
+                 "tenant_id=1 AND contract_id=%s AND terms_version=91",
+                 (contract,))["id"])
+    _TERMS[contract] = tid
+    return tid
+
 
 def ensure_fys():
     _, fys = FIN.call("GET", f"{G}/fiscal-years")
@@ -237,10 +356,11 @@ def seed_entry(branch, fy, contract, party, ref, items=None):
     exe("INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
         "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, "
         "entry_kind, management_contract_id, owner_party_id, statutory_items, "
-        "source_event_ref, recorded_by) VALUES (1, %s, %s, %s, %s, "
-        "'ORIGINAL', %s, %s, %s, %s, 3)",
+        "source_event_ref, recorded_by, terms_version_id) VALUES "
+        "(1, %s, %s, %s, %s, 'ORIGINAL', %s, %s, %s, %s, 3, %s)",
         (branch, fy, branch, fy, contract, party,
-         json.dumps(items or FULL, ensure_ascii=False), ref))
+         json.dumps(items or FULL, ensure_ascii=False), ref,
+         terms_for(contract, party)))
 
 
 def supplement(branch, contract, party, ref, fact_date="2025-08-01",
@@ -250,6 +370,7 @@ def supplement(branch, contract, party, ref, fact_date="2025-08-01",
                "entry_kind": "SUPPLEMENT", "supplement_kind": "OMISSION",
                "corrects_entry_id": None, "management_contract_id": contract,
                "owner_party_id": party, "statutory_items": dict(FULL),
+               "terms_version_id": terms_for(contract, party),
                "source_event_ref": ref, "correction_reason": "競合検証用補記",
                "original_fact_date": fact_date}
     guest().call("POST", f"{G}/book-entries/confirm", payload)
@@ -319,33 +440,123 @@ def spawn(fn, *args):
 # Frozen: no closure; registration takes the common lock first,
 # prepare takes it after; the committed registration is inside the
 # closure completeness set / closed set.
-log("=== T01 registration-first vs prepare (barrier: contract row) ===")
+# R4 STRENGTHENING (S3-R3-04; signoff table T01 = PARTIAL):
+#  (a) the transaction observed under the barrier is the actual
+#      book-entry WRITE transaction -- the executive confirmation is
+#      completed BEFORE the barrier is set (the R3 leg's in-flight
+#      supplement was still in its confirm phase when the barrier
+#      was observed, and the write itself only proceeded after
+#      prepare had created the PREPARED window);
+#  (b) the prepare waiting point is proven by THREAD-BOUND lock
+#      evidence: data_lock_waits mapped through
+#      performance_schema.threads must show the chain
+#      ctl thread -> registration thread (waiting on
+#      management_contracts, blocked by ctl) -> prepare thread
+#      (waiting on branches, blocked BY the registration thread);
+#  (c) the historical supplement's lawfulness premise is a REAL gap
+#      basis: a gap disposition for the contract fact is created
+#      BEFORE the supplement and is discharged by THIS supplement
+#      entry (mark-supplemented) before the closure is finalized.
+#      DEPENDENCY (disclosed): the A cluster (S3-R3-01/02, N02) is
+#      tightening the rule that PREPARED alone must not authorize a
+#      historical supplement without an actual gap basis.  This leg
+#      constructs the strongest basis the CURRENT tree expresses
+#      (PREPARED window + a real gap disposition discharged by the
+#      very entry under test) and must be re-run on the merged tree
+#      by the coordinator.
+log("=== T01 registration-first vs prepare (thread-bound waits) ===")
 b, p, c = fixture("PT01")
+exe("UPDATE management_contracts SET branch_id=%s, "
+    "start_date='2025-06-01', end_date=NULL WHERE id=%s", (b, c))
+# The gap disposition is created BEFORE any book entry records the
+# contract fact (a disposition for an already-recorded fact is
+# lawfully refused: it would not be a real gap).
+s_d, disp01 = FIN.call("POST", f"{G}/gap-dispositions", {
+    "branch_id": b, "fiscal_year": 2025, "fact_ref": f"CONTRACT:{c}",
+    "gap_reason": "T01補記根拠の欠落", "supplement_plan": "補記予定"})
+assert s_d == 201, (s_d, disp01)
 seed_entry(b, 2025, c, p, f"PT01-SEED-{TAG}")
+prep01 = prepare(b, 2025)
+supp_payload = {"recorded_branch_id": b, "recorded_fiscal_year": 2025,
+                "origin_branch_id": b, "origin_fiscal_year": 2025,
+                "entry_kind": "SUPPLEMENT", "supplement_kind": "OMISSION",
+                "corrects_entry_id": None, "management_contract_id": c,
+                "owner_party_id": p, "statutory_items": dict(FULL),
+                "terms_version_id": terms_for(c, p),
+                "source_event_ref": f"PT01-S-{TAG}",
+                "correction_reason": "欠落補記（T01）",
+                "original_fact_date": "2025-08-01"}
+s_cf, cf_body = EXEC.call("POST", f"{G}/book-entries/confirm",
+                          supp_payload)
+assert s_cf == 200, (s_cf, cf_body)
 ctl = hold_lock("management_contracts", c)
-t_reg, reg = spawn(supplement, b, c, p, f"PT01-S-{TAG}")
-ok_wait = wait_until(lambda: lock_probe("branches", b),
-                     "T01 registration holds the branches common lock "
-                     "while blocked on the contract row")
-waits = lock_waits_snapshot("T01 registration in flight")
+ctl_tid = ps_thread_id(ctl)
+t_reg, reg = spawn(lambda: FIN.call("POST", f"{G}/book-entries",
+                                    supp_payload))
+reg_wait = {}
+
+
+def _reg_waiting():
+    for rtid, info in waits_by_thread().items():
+        if ("management_contracts" in info["objects"]
+                and ctl_tid in info["blocking"]):
+            reg_wait["tid"] = rtid
+            return True
+    return False
+
+
+ok_wait = wait_until(
+    _reg_waiting,
+    "T01 write txn waits on the contract row, blocked by ctl thread")
 t_prep, prepbox = spawn(prepare, b, 2025)
-time.sleep(1.0)
-prep_blocked = "result" not in prepbox and lock_probe("branches", b)
-lock_waits_snapshot("T01 registration + prepare in flight")
+prep_wait = {}
+
+
+def _prep_waiting():
+    if "tid" not in reg_wait:
+        return False
+    for rtid, info in waits_by_thread().items():
+        if ("branches" in info["objects"]
+                and reg_wait["tid"] in info["blocking"]):
+            prep_wait["tid"] = rtid
+            return True
+    return False
+
+
+prep_blocked = wait_until(
+    _prep_waiting,
+    "T01 prepare waits on branches, blocked by registration thread")
+log(f"T01 thread chain: ctl={ctl_tid} reg={reg_wait.get('tid')} "
+    f"prep={prep_wait.get('tid')}")
 release(ctl)
 t_reg.join(30); t_prep.join(30)
 s_reg, reg_body = reg["result"]
-prep_id = prepbox["result"]["id"]
-s_cl, closed = close(prep_id)
+new_entry = q1("SELECT id FROM statutory_book_entries WHERE "
+               "tenant_id=1 AND source_event_ref=%s",
+               (f"PT01-S-{TAG}",))
+s_ms, ms_body = (0, None)
+if new_entry is not None:
+    s_ms, ms_body = FIN.call(
+        "POST", f"{G}/gap-dispositions/{disp01['id']}/mark-supplemented",
+        {"supplement_entry_id": int(new_entry["id"])})
+disp01_now = q1("SELECT disposition_status FROM "
+                "closure_gap_dispositions WHERE id=%s", (disp01["id"],))
+s_cl, closed = close(prep01["id"])
 cl = closure_row(b, 2025)
-check("T01 actual registration transaction competed with prepare for "
-      "the common lock (registration held branches first, prepare "
-      "waited), committed registration is inside the closed set",
-      ok_wait and prep_blocked and s_reg == 201 and s_cl == 200
-      and cl["status"] == "CLOSED"
+check("T01 write transaction (not its confirm) held the branches "
+      "common lock while blocked on the contract row by the ctl "
+      "thread; prepare waited on branches blocked BY the write "
+      "thread (thread-bound chain ctl->reg->prep); the supplement "
+      "discharges a real pre-created gap disposition and the "
+      "committed registration is inside the closed set",
+      ok_wait and prep_blocked and s_reg == 201 and s_ms == 200
+      and disp01_now["disposition_status"] == "SUPPLEMENTED"
+      and s_cl == 200 and cl["status"] == "CLOSED"
       and int(cl["entry_count"]) == recorded_count(b, 2025) == 2,
-      f"reg={s_reg} close={s_cl} state={cl and cl['status']} "
-      f"count={cl and cl['entry_count']} recorded={recorded_count(b, 2025)}")
+      f"reg={s_reg} ms={s_ms} {ms_body} close={s_cl} "
+      f"state={cl and cl['status']} count={cl and cl['entry_count']} "
+      f"recorded={recorded_count(b, 2025)} chain=({ctl_tid},"
+      f"{reg_wait.get('tid')},{prep_wait.get('tid')})")
 
 # ================================================================ T02
 # Frozen: no closure; prepare takes the common lock and commits;
@@ -358,6 +569,7 @@ for kind in ("ORIGINAL", "CHANGE"):
         "recorded_branch_id": b, "recorded_fiscal_year": 2026,
         "entry_kind": kind, "management_contract_id": c,
         "owner_party_id": p, "statutory_items": dict(FULL),
+        "terms_version_id": terms_for(c, p),
         "source_event_ref": f"PT02-{kind}-{TAG}"})
     check(f"T02 PREPARED-first: {kind} registration rejected with the "
           "PREPARED freeze as the stated reason",
@@ -393,7 +605,8 @@ def race_finalize(label, kind):
                 "entry_kind": "CORRECTION",
                 "corrects_entry_id": int(seed["id"]),
                 "management_contract_id": c, "owner_party_id": p,
-                "statutory_items": dict(FULL, **{"報酬の額": 51000}),
+                "statutory_items": dict(FULL),
+                "terms_version_id": terms_for(c, p),
                 "source_event_ref": f"{label}-SEED-{TAG}",
                 "correction_reason": "競合検証用訂正",
                 "correction_event_ref": f"{label}-CE-{TAG}"}
@@ -405,31 +618,86 @@ def race_finalize(label, kind):
                 "recorded_branch_id": b, "recorded_fiscal_year": 2025,
                 "entry_kind": kind, "management_contract_id": c,
                 "owner_party_id": p, "statutory_items": dict(FULL),
+                "terms_version_id": terms_for(c, p),
                 "source_event_ref": f"{label}-{kind}-{TAG}"})
     t_rg, rgbox = spawn(fn)
-    time.sleep(1.0)
+    # Poll (bounded) until the racing registration is SEEN waiting
+    # on the branches common lock -- a single fixed-point snapshot
+    # can precede the request reaching its first lock.
+    waits = []
+    rg_waits_branch = False
+    for _poll in range(200):
+        waits = lock_waits_snapshot(f"T03-{kind} poll {_poll}")
+        if any(r["OBJECT_NAME"] == "branches" for r in waits):
+            rg_waits_branch = True
+            break
+        if "result" in rgbox:
+            break
+        time.sleep(0.05)
     rg_blocked = "result" not in rgbox
-    waits = lock_waits_snapshot(f"T03-{kind}")
     release(ctl)
     t_cl.join(30); t_rg.join(30)
     s_close, _ = clbox["result"]
     s_rg, rg_body = rgbox["result"]
     cl = closure_row(b, 2025)
     rows = recorded_count(b, 2025)
+    # R4 STRENGTHENING (signoff T03 = PARTIAL): the racing write's
+    # outcome is asserted by SPECIFIC rejection category and by the
+    # FINAL FACT SET (exact recorded refs / correction lineage), not
+    # by a generic >=400.
+    fact_rows = q("SELECT source_event_ref, entry_kind, "
+                  "corrects_entry_id FROM statutory_book_entries "
+                  "WHERE tenant_id=1 AND recorded_branch_id=%s "
+                  "AND recorded_fiscal_year=2025", (b,))
+    seed_ref = f"{label}-SEED-{TAG}"
+    detail = detail_text(rg_body)
     if kind in ("ORIGINAL", "CHANGE"):
-        ok = (held and rg_blocked and s_close == 200 and s_rg >= 400
-              and cl["status"] == "CLOSED" and rows == 1)
-        why = "ordinary registration must not succeed"
-    else:
-        inside = (s_rg == 201 and int(cl["entry_count"]) == rows)
-        rejected = s_rg >= 400 and "確定" in detail_text(rg_body)
-        ok = (held and rg_blocked and s_close == 200
-              and cl["status"] == "CLOSED" and (inside or rejected))
-        why = "protected registration inside the closed set or " \
-              "CLOSED-rejected, never lost"
+        category = ("閉鎖準備中" in detail) or ("既に確定" in detail)
+        ok = (held and rg_blocked and rg_waits_branch
+              and s_close == 200 and s_rg >= 400 and category
+              and cl["status"] == "CLOSED" and rows == 1
+              and [r["source_event_ref"] for r in fact_rows]
+                  == [seed_ref]
+              and int(cl["entry_count"]) == 1)
+        why = "ordinary registration rejected with the PREPARED-freeze "              "or CLOSED category; final fact set is exactly the seed"
+    elif kind == "SUPPLEMENT":
+        if s_rg == 201:
+            outcome = (rows == 2 and int(cl["entry_count"]) == 2
+                       and sorted(r["source_event_ref"]
+                                  for r in fact_rows)
+                           == sorted([seed_ref, f"{label}-S-{TAG}"]))
+            cat = "inside closed set with exact fact set"
+        else:
+            outcome = (s_rg >= 400 and "既に確定" in detail
+                       and rows == 1 and int(cl["entry_count"]) == 1
+                       and [r["source_event_ref"] for r in fact_rows]
+                           == [seed_ref])
+            cat = "CLOSED-category rejection, fact set unchanged"
+        ok = (held and rg_blocked and rg_waits_branch
+              and s_close == 200 and cl["status"] == "CLOSED" and outcome)
+        why = f"protected supplement: {cat}"
+    else:  # CORRECTION
+        corr_rows = [r for r in fact_rows
+                     if r["entry_kind"] == "CORRECTION"]
+        if s_rg == 201:
+            outcome = (rows == 2 and int(cl["entry_count"]) == 2
+                       and len(corr_rows) == 1
+                       and int(corr_rows[0]["corrects_entry_id"])
+                           == int(seed["id"]))
+            cat = "inside closed set, exactly one correction of the seed"
+        else:
+            outcome = (s_rg >= 400 and "既に確定" in detail
+                       and rows == 1 and int(cl["entry_count"]) == 1
+                       and not corr_rows)
+            cat = "CLOSED-category rejection, no correction row"
+        ok = (held and rg_blocked and rg_waits_branch
+              and s_close == 200 and cl["status"] == "CLOSED" and outcome)
+        why = f"protected correction: {cat}"
     check(f"T03-{kind} PREPARED + finalize race: {why}",
           ok, f"close={s_close} reg={s_rg} state={cl['status']} "
-              f"count={cl['entry_count']} recorded={rows} body={rg_body}")
+              f"count={cl['entry_count']} recorded={rows} "
+              f"held={held} blocked={rg_blocked} "
+              f"waits_branch={rg_waits_branch} body={rg_body}")
 
 
 for _kind in ("ORIGINAL", "CHANGE", "SUPPLEMENT", "CORRECTION"):
@@ -454,10 +722,23 @@ t_s2, s2box = spawn(supplement, b, c, p, f"PT04-S2-{TAG}",
                     "2025-08-02")
 both_blocked = "result" not in s1box and "result" not in s2box
 wait_on_branch = False
+# R4 STRENGTHENING (signoff T04 = PARTIAL): each competing request
+# is bound to a CONCRETE MySQL waiting thread -- the two supplement
+# requests must appear as two DISTINCT requesting threads waiting on
+# the branches common lock, and the finalize as a third distinct
+# thread waiting on the seed entry row (held by ctl).
+supp_threads = set()
+fin_threads = set()
 for _i in range(100):
     waits = lock_waits_snapshot(f"T04 contention poll {_i}")
     if any(r["OBJECT_NAME"] == "branches" for r in waits):
         wait_on_branch = True
+    for rtid, info in waits_by_thread().items():
+        if "branches" in info["objects"]:
+            supp_threads.add(rtid)
+        if "statutory_book_entries" in info["objects"]:
+            fin_threads.add(rtid)
+    if len(supp_threads) >= 2 and len(fin_threads) >= 1:
         break
     if _i in (10, 50, 99):
         for tr in q("SELECT trx_state, LEFT(trx_query, 90) AS qq "
@@ -467,16 +748,22 @@ for _i in range(100):
     if "result" in s1box and "result" in s2box:
         break
     time.sleep(0.2)
+log(f"T04 waiting threads: supplements={sorted(supp_threads)} "
+    f"finalize={sorted(fin_threads)}")
+threads_bound = (len(supp_threads) >= 2 and len(fin_threads) >= 1
+                 and not (supp_threads & fin_threads))
 both_blocked = both_blocked and "result" not in s1box
 release(ctl)
 t_cl.join(30); t_s1.join(30); t_s2.join(30)
 s_close, _ = clbox["result"]
 cl = closure_row(b, 2025)
 res = [s1box["result"], s2box["result"]]
-check("T04/DC-30 contention point is the branches common lock and "
-      "every racing supplement is rejected with the CLOSED reason; "
-      "no post-close stray rows",
-      held and both_blocked and wait_on_branch and s_close == 200
+check("T04/DC-30 contention point is the branches common lock, "
+      "each racing supplement is bound to its own MySQL waiting "
+      "thread (finalize on a third), and every racing supplement is "
+      "rejected with the CLOSED reason; no post-close stray rows",
+      held and both_blocked and wait_on_branch and threads_bound
+      and s_close == 200
       and cl["status"] == "CLOSED"
       and all(s >= 400 and "既に確定" in detail_text(body)
               for s, body in res)
@@ -502,13 +789,18 @@ exe("""CREATE TRIGGER r3b_fi_book_audit BEFORE INSERT ON audit_logs
              SET MESSAGE_TEXT='R3B FI book audit failure';
          END IF;
        END""")
+trig = q1("SELECT TRIGGER_NAME AS n FROM information_schema.triggers "
+          "WHERE TRIGGER_SCHEMA='sb_g104' AND "
+          "TRIGGER_NAME='r3b_fi_book_audit'")
 b, p, c = fixture("PT05")
 exe("INSERT INTO r3b_fi_flags (k) VALUES ('book')")
-s, e = FIN.call("POST", f"{G}/book-entries", {
+pt05_payload = {
     "recorded_branch_id": b, "recorded_fiscal_year": 2026,
     "entry_kind": "ORIGINAL", "management_contract_id": c,
     "owner_party_id": p, "statutory_items": dict(FULL),
-    "source_event_ref": f"PT05-{TAG}"})
+    "terms_version_id": terms_for(c, p),
+    "source_event_ref": f"PT05-{TAG}"}
+s, e = FIN.call("POST", f"{G}/book-entries", pt05_payload)
 exe("DELETE FROM r3b_fi_flags")
 exe("DROP TRIGGER IF EXISTS r3b_fi_book_audit")
 ghost = int(q1("SELECT COUNT(*) AS n FROM statutory_book_entries "
@@ -517,11 +809,38 @@ ghost = int(q1("SELECT COUNT(*) AS n FROM statutory_book_entries "
 audits = int(q1("SELECT COUNT(*) AS n FROM audit_events WHERE "
                 "action='g104.book_entries.create' AND reason LIKE %s",
                 (f"%PT05-{TAG}%",))["n"])
-check("T05 fault injected mid-write (after entry INSERT, at audit "
-      "write) rolls the whole registration transaction back: no ghost "
-      "row, no audit fact",
-      s >= 400 and ghost == 0 and audits == 0,
-      f"status={s} ghost={ghost} audits={audits} body={e}")
+audit_logs_n = int(q1(
+    "SELECT COUNT(*) AS n FROM audit_logs WHERE "
+    "action='g104.book_entries.create' AND detail LIKE %s",
+    (f"%PT05-{TAG}%",))["n"])
+# R4 STRENGTHENING (signoff T05 = PARTIAL): the failure must be
+# attributable to the SPECIFIED injection point.  The API surfaces a
+# trigger SIGNAL (SQLSTATE 45000) as HTTP 500 -- a business
+# rejection (M21 predicate, permission, validation) would be a 4xx
+# with a reason body.  Attribution is completed by the differential
+# below: the IDENTICAL request succeeds once the FI flag is cleared,
+# which excludes every upstream rejection cause.  Rollback scope is
+# asserted over ALL side-effect tables of the registration
+# transaction (book entries, audit_events, audit_logs).
+check("T05 fault injected mid-write (after entry INSERT, at the "
+      "audit write) rolls the whole registration transaction back: "
+      "HTTP 500 from the named trigger (not a 4xx business "
+      "rejection), no ghost row, no audit fact in audit_events or "
+      "audit_logs",
+      trig is not None and s == 500 and ghost == 0 and audits == 0
+      and audit_logs_n == 0,
+      f"status={s} ghost={ghost} audits={audits} "
+      f"audit_logs={audit_logs_n} trig={trig} body={e}")
+s_ok, ok_body = FIN.call("POST", f"{G}/book-entries", pt05_payload)
+ghost2 = int(q1("SELECT COUNT(*) AS n FROM statutory_book_entries "
+                "WHERE tenant_id=1 AND source_event_ref=%s",
+                (f"PT05-{TAG}",))["n"])
+check("T05 differential: the identical registration succeeds (201, "
+      "exactly one row) once the FI flag is cleared -- the 500 above "
+      "was caused by the injected audit point, not by an upstream "
+      "M21/permission/validation rejection",
+      s_ok == 201 and ghost2 == 1,
+      f"status={s_ok} rows={ghost2} body={ok_body}")
 
 # ================================================================ T06
 # Frozen: prepare/finalize transaction takes locks, then ROLLS BACK
@@ -540,28 +859,50 @@ exe("""CREATE TRIGGER r3b_fi_closure_upd BEFORE UPDATE
              SET MESSAGE_TEXT='R3B FI closure update failure';
          END IF;
        END""")
+trig6 = q1("SELECT TRIGGER_NAME AS n FROM information_schema.triggers "
+           "WHERE TRIGGER_SCHEMA='sb_g104' AND "
+           "TRIGGER_NAME='r3b_fi_closure_upd'")
 b, p, c = fixture("PT06")
 seed_entry(b, 2025, c, p, f"PT06-SEED-{TAG}")
 prep = prepare(b, 2025)
-exports_before = int(q1(
-    "SELECT COUNT(*) AS n FROM stored_files WHERE tenant_id=1 AND "
-    "storage_key LIKE %s", (f"g104/closures/{prep['id']}-%",))["n"])
+cl_before = closure_row(b, 2025)
+fileset_before = closure_fileset()
+physet_before = closure_physet()
 exe("INSERT INTO r3b_fi_flags (k) VALUES ('closure')")
 s_c, closed = close(prep["id"])
 exe("DELETE FROM r3b_fi_flags")
 exe("DROP TRIGGER IF EXISTS r3b_fi_closure_upd")
 cl = closure_row(b, 2025)
-exports_after = int(q1(
-    "SELECT COUNT(*) AS n FROM stored_files WHERE tenant_id=1 AND "
-    "storage_key LIKE %s", (f"g104/closures/{prep['id']}-%",))["n"])
+close_audits = int(q1(
+    "SELECT COUNT(*) AS n FROM audit_events WHERE "
+    "action='g104.book_closures.close' AND object_type="
+    "'statutory_book_closures' AND object_id=%s AND "
+    "result='SUCCEEDED'", (prep["id"],))["n"])
+# R4 STRENGTHENING (signoff T06 = PARTIAL): FULL rollback scope --
+# the closure row is byte-identical to its pre-attempt snapshot
+# (status, export_file_id, export_hash, entry_count, version), the
+# stored_files FULL set and the physical file set are unchanged,
+# and no successful close audit exists.  Attribution: HTTP 500 from
+# the named UPDATE trigger + the differential retry below.
+same_row = all(cl[k] == cl_before[k] for k in
+               ("status", "export_file_id", "export_hash",
+                "entry_count", "version", "original_set_hash"))
 check("T06 fault injected mid-finalize (at the CLOSED update, after "
-      "the export insert) rolls everything back: still PREPARED, no "
-      "export fact, no incomplete closure fact",
-      s_c >= 400 and cl["status"] == "PREPARED"
-      and cl["export_file_id"] is None
-      and exports_before == exports_after == 0,
+      "the export insert) rolls EVERYTHING back: closure row "
+      "identical to the pre-attempt snapshot, full stored_files set "
+      "and physical set unchanged, no close audit",
+      trig6 is not None and s_c == 500 and same_row
+      and closure_fileset() == fileset_before
+      and closure_physet() == physet_before and close_audits == 0,
       f"close={s_c} state={cl['status']} export={cl['export_file_id']} "
-      f"exports {exports_before}->{exports_after}")
+      f"audits={close_audits}")
+s_c2, closed2 = close(prep["id"])
+cl2 = closure_row(b, 2025)
+check("T06 differential: the identical finalize succeeds once the "
+      "FI flag is cleared -- the 500 was the injected closure-update "
+      "point, not an upstream rejection",
+      s_c2 == 200 and cl2["status"] == "CLOSED",
+      f"retry={s_c2} state={cl2['status']}")
 
 
 # ================================================================ T07
@@ -574,6 +915,8 @@ seed_entry(b, 2025, c, p, f"PT07-SEED-{TAG}")
 seed = q1("SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
           "AND source_event_ref=%s", (f"PT07-SEED-{TAG}",))
 prep = prepare(b, 2025)
+fileset_before = closure_fileset()
+physet_before = closure_physet()
 ctl = hold_lock("statutory_book_entries", int(seed["id"]))
 t1, box1 = spawn(close, prep["id"], guest())
 t2, box2 = spawn(close, prep["id"], guest())
@@ -585,23 +928,39 @@ release(ctl)
 t1.join(30); t2.join(30)
 outs = [box1["result"], box2["result"]]
 cl = closure_row(b, 2025)
-n_exports = int(q1("SELECT COUNT(*) AS n FROM stored_files WHERE "
-                   "tenant_id=1 AND id=%s", (cl["export_file_id"],))["n"])
+# R4 / N11 (signoff T07 = PARTIAL, explicit evidence defect): the R3
+# leg counted stored_files BY PRIMARY KEY (id = export_file_id),
+# which proves only that the bound row exists -- it cannot detect a
+# second export generated by the losing finalize.  This leg asserts
+# the FULL export set difference: the stored_files closure set and
+# the physical file set each gain EXACTLY ONE member, and that
+# member is the row bound to closure.export_file_id.
+fileset_after = closure_fileset()
+physet_after = closure_physet()
+new_file_ids = set(fileset_after) - set(fileset_before)
+new_phys = physet_after - physet_before
+bound_key = (fileset_after.get(cl["export_file_id"]) or {}).get(
+    "storage_key") or ""
 n_close_audits = int(q1(
     "SELECT COUNT(*) AS n FROM audit_events WHERE "
     "action='g104.book_closures.close' AND object_type="
     "'statutory_book_closures' AND object_id=%s AND result='SUCCEEDED'",
     (prep["id"],))["n"])
-check("T07 concurrent finalizes produce exactly one closure effect: "
-      "one CLOSED row, one export file, one successful close audit; "
+check("T07 concurrent finalizes produce exactly one closure effect "
+      "over the FULL export set (N11): stored_files closure set and "
+      "physical set each gain exactly one member -- the bound "
+      "export -- plus one CLOSED row and one successful close audit; "
       "both callers observe the same export_file_id",
       held and all(s == 200 for s, _ in outs)
-      and cl["status"] == "CLOSED" and n_exports == 1
+      and cl["status"] == "CLOSED"
+      and new_file_ids == {cl["export_file_id"]}
+      and new_phys == {bound_key.split("/")[-1]}
       and n_close_audits == 1
       and all(body.get("export_file_id") == cl["export_file_id"]
               for _, body in outs),
       f"outs={[s for s, _ in outs]} audits={n_close_audits} "
-      f"export={cl['export_file_id']}")
+      f"export={cl['export_file_id']} new_ids={new_file_ids} "
+      f"new_phys={new_phys}")
 
 # ================================================================ T08
 # Frozen: export generation failure -> must NOT enter CLOSED.
@@ -620,19 +979,78 @@ exe("""CREATE TRIGGER r3b_fi_export_ins BEFORE INSERT ON stored_files
              SET MESSAGE_TEXT='R3B FI export generation failure';
          END IF;
        END""")
+trig8 = q1("SELECT TRIGGER_NAME AS n FROM information_schema.triggers "
+           "WHERE TRIGGER_SCHEMA='sb_g104' AND "
+           "TRIGGER_NAME='r3b_fi_export_ins'")
+# --- leg A: metadata INSERT fault at the export stored_files row.
 b, p, c = fixture("PT08")
 seed_entry(b, 2025, c, p, f"PT08-SEED-{TAG}")
 prep = prepare(b, 2025)
+fileset_before = closure_fileset()
+physet_before = closure_physet()
 exe("INSERT INTO r3b_fi_flags (k) VALUES ('export')")
 s_c, closed = close(prep["id"])
 exe("DELETE FROM r3b_fi_flags")
-exe("DROP TRIGGER IF EXISTS r3b_fi_export_ins")
 cl = closure_row(b, 2025)
-check("T08 export generation failure inside the finalize "
-      "transaction: closure stays PREPARED, no export fact",
-      s_c >= 400 and cl["status"] == "PREPARED"
-      and cl["export_file_id"] is None,
+check("T08-A export metadata INSERT fault (named trigger on "
+      "stored_files): HTTP 500, closure stays PREPARED, full "
+      "stored_files set and physical set unchanged",
+      trig8 is not None and s_c == 500 and cl["status"] == "PREPARED"
+      and cl["export_file_id"] is None
+      and closure_fileset() == fileset_before
+      and closure_physet() == physet_before,
       f"close={s_c} state={cl['status']} body={closed}")
+s_c2, closed2 = close(prep["id"])
+cl = closure_row(b, 2025)
+check("T08-A differential: with the trigger still installed but the "
+      "flag cleared, the identical finalize succeeds -- the failure "
+      "was the injected INSERT point",
+      s_c2 == 200 and cl["status"] == "CLOSED",
+      f"retry={s_c2} state={cl['status']}")
+exe("DROP TRIGGER IF EXISTS r3b_fi_export_ins")
+# --- leg B: REAL generation failure, independent of the metadata
+# INSERT -- the export payload build / tmp-file write point is
+# broken by displacing the closures storage directory with a
+# regular file, so generation fails BEFORE any stored_files INSERT
+# is attempted (no FI trigger is installed in this leg).  The
+# independent FI harness (g104_rw6_fault_injection.py FI-3,
+# delivered as protocol-fi.log) proves the same generation point at
+# function level: audit fault after generation and publish (link)
+# fault both leave no committed export fact.
+b, p, c = fixture("PT08B")
+seed_entry(b, 2025, c, p, f"PT08B-SEED-{TAG}")
+prep = prepare(b, 2025)
+fileset_before = closure_fileset()
+clos_dir = "/app/attachments/g104/closures"
+bak_dir = clos_dir + ".r4b-bak"
+displaced = False
+if os.path.isdir(clos_dir):
+    os.rename(clos_dir, bak_dir)
+    displaced = True
+with open(clos_dir, "wb") as fh:
+    fh.write(b"R4B generation-point displacement")
+try:
+    s_g, closed_g = close(prep["id"])
+finally:
+    os.unlink(clos_dir)
+    if displaced:
+        os.rename(bak_dir, clos_dir)
+cl = closure_row(b, 2025)
+check("T08-B real export GENERATION failure (storage displaced, no "
+      "metadata trigger installed): finalize fails, closure stays "
+      "PREPARED, no export fact in the full stored_files set",
+      s_g == 500 and cl["status"] == "PREPARED"
+      and cl["export_file_id"] is None
+      and closure_fileset() == fileset_before,
+      f"close={s_g} state={cl['status']} body={closed_g}")
+s_g2, closed_g2 = close(prep["id"])
+cl = closure_row(b, 2025)
+chain_ok, chain_detail = export_hash_chain(cl)
+check("T08-B differential: after restoring the storage directory "
+      "the identical finalize succeeds and the export hash chain "
+      "(physical bytes = stored sha256 = closure export_hash) holds",
+      s_g2 == 200 and cl["status"] == "CLOSED" and chain_ok,
+      f"retry={s_g2} state={cl['status']} chain={chain_detail}")
 
 # ================================================================ T09
 # Frozen: lawful retry after an export failure -> success forms
@@ -652,10 +1070,19 @@ exe("""CREATE TRIGGER r3b_fi_export_ins BEFORE INSERT ON stored_files
              SET MESSAGE_TEXT='R3B FI export generation failure';
          END IF;
        END""")
+fileset_t09 = closure_fileset()
+physet_t09 = closure_physet()
 exe("INSERT INTO r3b_fi_flags (k) VALUES ('export')")
 s_c1, _ = close(prep["id"])
 exe("DELETE FROM r3b_fi_flags")
 exe("DROP TRIGGER IF EXISTS r3b_fi_export_ins")
+# R4 STRENGTHENING (signoff T09 = PARTIAL): the FAILED attempt is
+# asserted side-effect-free over the full sets BEFORE the retry, and
+# the successful retry is verified by the complete hash chain
+# (physical bytes = stored sha256 = closure export_hash = size).
+mid_clean = (closure_fileset() == fileset_t09
+             and closure_physet() == physet_t09
+             and closure_row(b, 2025)["status"] == "PREPARED")
 s_c2, closed = close(prep["id"])
 cl = closure_row(b, 2025)
 n_export_rows = int(q1(
@@ -666,15 +1093,24 @@ n_close_audits = int(q1(
     "action='g104.book_closures.close' AND object_type="
     "'statutory_book_closures' AND object_id=%s AND result='SUCCEEDED'",
     (prep["id"],))["n"])
-check("T09 failed finalize then lawful retry: exactly one persisted "
-      "closure effect (one export row bound to export_file_id, one "
-      "close audit, entry_count equals the recorded set)",
-      s_c1 >= 400 and s_c2 == 200 and cl["status"] == "CLOSED"
+new_ids = set(closure_fileset()) - set(fileset_t09)
+new_phys = closure_physet() - physet_t09
+chain_ok, chain_detail = export_hash_chain(cl)
+check("T09 failed finalize then lawful retry: failed attempt left "
+      "no side effect in the full stored/physical sets; retry forms "
+      "exactly one persisted closure effect (one export row bound "
+      "to export_file_id, one close audit, entry_count equals the "
+      "recorded set, full physical content hash chain holds)",
+      s_c1 == 500 and mid_clean and s_c2 == 200
+      and cl["status"] == "CLOSED"
       and n_export_rows == 1 and n_close_audits == 1
+      and new_ids == {cl["export_file_id"]} and len(new_phys) == 1
       and closed.get("export_file_id") == cl["export_file_id"]
-      and int(cl["entry_count"]) == recorded_count(b, 2025),
+      and int(cl["entry_count"]) == recorded_count(b, 2025)
+      and chain_ok,
       f"first={s_c1} retry={s_c2} exports={n_export_rows} "
-      f"audits={n_close_audits} export_id={cl['export_file_id']}")
+      f"audits={n_close_audits} export_id={cl['export_file_id']} "
+      f"chain={chain_detail}")
 
 # ================================================================ T10
 # Frozen: retry after CLOSED -> idempotent return or explicit
@@ -686,6 +1122,8 @@ seed_entry(b, 2025, c, p, f"PT10-SEED-{TAG}")
 prep = prepare(b, 2025)
 s1, cl1 = close(prep["id"])
 hash1 = closure_row(b, 2025)["original_set_hash"]
+fileset_t10 = closure_fileset()
+physet_t10 = closure_physet()
 s2, cl2 = close(prep["id"])
 cl = closure_row(b, 2025)
 n_export_rows = int(q1(
@@ -696,15 +1134,23 @@ n_close_audits = int(q1(
     "action='g104.book_closures.close' AND object_type="
     "'statutory_book_closures' AND object_id=%s AND result='SUCCEEDED'",
     (prep["id"],))["n"])
+chain_ok, chain_detail = export_hash_chain(cl)
 check("T10 second close of a CLOSED closure returns the same "
       "export_file_id and original_set_hash, with no new export row "
-      "and no new close audit",
+      "and no new close audit; the FULL stored_files and physical "
+      "export sets are byte-identical before/after the re-close and "
+      "the physical content hash chain holds",
       s1 == 200 and s2 == 200
       and cl1["export_file_id"] == cl2["export_file_id"]
       == cl["export_file_id"]
+      and cl2["export_hash"] == cl["export_hash"]
       and cl["original_set_hash"] == hash1
-      and n_export_rows == 1 and n_close_audits == 1,
-      f"s1={s1} s2={s2} exports={n_export_rows} audits={n_close_audits}")
+      and n_export_rows == 1 and n_close_audits == 1
+      and closure_fileset() == fileset_t10
+      and closure_physet() == physet_t10
+      and chain_ok,
+      f"s1={s1} s2={s2} exports={n_export_rows} audits={n_close_audits} "
+      f"chain={chain_detail}")
 
 # ================================================================ T11
 # Frozen: parallel operations on different branch/year must not
@@ -720,16 +1166,41 @@ bb, pb, cb = fixture("PT11B")
 seed_entry(bb, 2025, cb, pb, f"PT11B-SEED-{TAG}")
 ctl = hold_lock("branches", ba)
 t_a, abox = spawn(close, prepa["id"])
-time.sleep(1.0)
-a_blocked = "result" not in abox
+# R4 STRENGTHENING (signoff T11 = PARTIAL): A's specific waiting
+# point is proven by LOCK-WAIT OBSERVATION, not by "not returned
+# after a fixed sleep": poll data_lock_waits/data_locks until a
+# thread is SEEN waiting on the branches row of branch A, blocked
+# by the ctl thread; capture that thread id and re-verify the SAME
+# thread is still waiting after branch B's work has completed.
+ctl_tid = ps_thread_id(ctl)
+a_wait = {}
+
+
+def _a_waiting():
+    for rtid, info in waits_by_thread().items():
+        if ("branches" in info["objects"]
+                and ctl_tid in info["blocking"]):
+            a_wait["tid"] = rtid
+            return True
+    return False
+
+
+a_blocked = wait_until(_a_waiting,
+                       "T11 A finalize seen waiting on branches(A)")
 s_eb, eb = FIN.call("POST", f"{G}/book-entries", {
     "recorded_branch_id": bb, "recorded_fiscal_year": 2026,
     "entry_kind": "ORIGINAL", "management_contract_id": cb,
     "owner_party_id": pb, "statutory_items": dict(FULL),
+    "terms_version_id": terms_for(cb, pb),
     "source_event_ref": f"PT11B-E-{TAG}"})
 prepb = prepare(bb, 2025)
 s_cb, closedb = close(prepb["id"])
-b_done_while_a_blocked = "result" not in abox
+a_still_waiting = ("tid" in a_wait and any(
+    rtid == a_wait["tid"] and "branches" in info["objects"]
+    for rtid, info in waits_by_thread().items()))
+b_done_while_a_blocked = "result" not in abox and a_still_waiting
+log(f"T11 A waiting thread={a_wait.get('tid')} ctl={ctl_tid} "
+    f"still_waiting_after_B={a_still_waiting}")
 release(ctl)
 t_a.join(30)
 s_ca, closeda = abox["result"]
@@ -764,12 +1235,17 @@ cm = clone_row("management_contracts", 2,
 exe("UPDATE management_contracts SET branch_id=%s, "
     "start_date='2025-06-01', end_date=NULL WHERE id=%s", (b, cm))
 prep = prepare(b, 2025)
+fileset_t12 = closure_fileset()
 s_c, closed = close(prep["id"])
 cl = closure_row(b, 2025)
 check("T12 undisposed missing fact blocks the finalize inside the "
-      "closure transaction (closure stays PREPARED) "
-      "[M21 predicate dependency: current deployed predicate]",
+      "closure transaction (closure stays PREPARED, no export side "
+      "effect) [M21 predicate dependency: A cluster S3-R3-03 is "
+      "reworking the predicate in parallel; this leg runs the "
+      "CURRENT tree predicate and must be re-run on the merged tree]",
       s_c >= 400 and cl["status"] == "PREPARED"
+      and cl["export_file_id"] is None
+      and closure_fileset() == fileset_t12
       and f"CONTRACT:{cm}" in detail_text(closed),
       f"close={s_c} state={cl['status']} body={closed}")
 
@@ -791,12 +1267,23 @@ seed_entry(b, 2025, c, p, f"PDL1-SEED-{TAG}")
 seed = q1("SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
           "AND source_event_ref=%s", (f"PDL1-SEED-{TAG}",))
 prep = prepare(b, 2025)
+# R4 fixture alignment (disclosed, single-point fix 3, second
+# layer): the correction is recorded in the CURRENT open fiscal
+# year (2026), not in the ended origin year 2025.  Under the frozen
+# S3-R3-01 rule (N02) an ended year under PREPARED accepts a
+# correction only when it binds to an ACTUAL gap disposition for
+# the target entry, and a disposition for a complete entry cannot
+# be created (its creation refuses complete rows) -- the lawful
+# construction is the S3-R2-01 residual-2 discipline: the recorded
+# year of a correction is the year the correcting act occurs.
+# The lock-order experiment itself is unchanged.
 corr_payload = {
-    "recorded_branch_id": b, "recorded_fiscal_year": 2025,
+    "recorded_branch_id": b, "recorded_fiscal_year": 2026,
     "origin_branch_id": b, "origin_fiscal_year": 2025,
     "entry_kind": "CORRECTION", "corrects_entry_id": int(seed["id"]),
     "management_contract_id": c, "owner_party_id": p,
-    "statutory_items": dict(FULL, **{"報酬の額": 52000}),
+    "statutory_items": dict(FULL),
+    "terms_version_id": terms_for(c, p),
     "source_event_ref": f"PDL1-SEED-{TAG}",
     "correction_reason": "死锁交错検証用訂正",
     "correction_event_ref": f"PDL1-CE-{TAG}"}
@@ -845,11 +1332,17 @@ seed = q1("SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
 # lock) is unchanged.
 prepare(b, 2025)
 corr_payload = {
-    "recorded_branch_id": b, "recorded_fiscal_year": 2025,
+    # R4 fixture alignment (disclosed, single-point fix 3, second
+    # layer): recorded in the CURRENT open fiscal year (2026) for
+    # the same N02 / S3-R2-01 residual-2 reason as DL-1 above; the
+    # PREPARED window constructed above remains in place and the
+    # lock-order experiment is unchanged.
+    "recorded_branch_id": b, "recorded_fiscal_year": 2026,
     "origin_branch_id": b, "origin_fiscal_year": 2025,
     "entry_kind": "CORRECTION", "corrects_entry_id": int(seed["id"]),
     "management_contract_id": c, "owner_party_id": p,
-    "statutory_items": dict(FULL, **{"報酬の額": 53000}),
+    "statutory_items": dict(FULL),
+    "terms_version_id": terms_for(c, p),
     "source_event_ref": f"PDL2-SEED-{TAG}",
     "correction_reason": "死锁交错検証用訂正2",
     "correction_event_ref": f"PDL2-CE-{TAG}"}
@@ -952,6 +1445,96 @@ check("REOPEN basis-only refused; evidence without confirmation "
       and "previous_final_disposition" in (audit_row["reason"] or ""),
       f"s1={s1} s2={s2} confirm={s3} sameperson={s4} lawful={s5} "
       f"audit={audit_row}")
+
+# ================================================================ REOPEN-GEN
+# S3-R3-04 / N10: a confirmation recorded against the FIRST final
+# disposition generation must NOT authorize a reopen after the gap
+# reaches FINAL_DISPOSITION a second time -- even with the identical
+# basis text, the identical evidence file and the same disposer.
+# (disp is PENDING_SUPPLEMENT here, lawfully reopened above; the
+# first generation's confirmation hash was returned in e3.)
+log("=== REOPEN-GEN generation binding (N10) ===")
+gen1_hash = (e3 or {}).get("confirmation_hash")
+s_f2, fin2 = FIN.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/final",
+    {"final_disposition_basis": "当初最終処置根拠R3B"})
+assert s_f2 == 200, (s_f2, fin2)
+s_rp, rp_body = FIN.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/reopen",
+    {"reopen_basis": basis, "reopen_evidence_file_id": ev_id})
+disp_mid = q1("SELECT disposition_status FROM closure_gap_dispositions "
+              "WHERE id=%s", (disp["id"],))
+s_c2, e_c2 = EXEC.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/reopen-confirm",
+    {"reopen_basis": basis, "reopen_evidence_file_id": ev_id})
+gen2_hash = (e_c2 or {}).get("confirmation_hash")
+s_r2, r2_body = FIN.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/reopen",
+    {"reopen_basis": basis, "reopen_evidence_file_id": ev_id})
+disp_end = q1("SELECT disposition_status FROM closure_gap_dispositions "
+              "WHERE id=%s", (disp["id"],))
+check("REOPEN-GEN (N10): replaying the FIRST generation's "
+      "confirmation (same basis, same evidence file, same disposer) "
+      "against the SECOND final disposition is refused and the "
+      "disposition stays FINAL_DISPOSITION; a fresh confirmation "
+      "carries a different confirmation hash and only then does the "
+      "reopen succeed",
+      s_rp >= 400
+      and disp_mid["disposition_status"] == "FINAL_DISPOSITION"
+      and s_c2 == 200 and gen1_hash and gen2_hash
+      and gen1_hash != gen2_hash
+      and s_r2 == 200
+      and disp_end["disposition_status"] == "PENDING_SUPPLEMENT",
+      f"replay={s_rp} confirm2={s_c2} reopen2={s_r2} "
+      f"gen1={gen1_hash} gen2={gen2_hash} mid={disp_mid} "
+      f"end={disp_end}")
+
+# ================================================================ REOPEN-FILEBIND
+# S3-R3-04: the confirmation binds the evidence file's CONTENT HASH
+# AT CONFIRMATION TIME.  After confirming, the file's bytes are
+# replaced AND the stored_files metadata (sha256, size_bytes) is
+# moved along, so the physical-vs-registered verification still
+# passes -- the reopen must nevertheless be refused, because what
+# the executive confirmed is no longer what is on disk.
+log("=== REOPEN-FILEBIND confirmation-time content hash ===")
+s_f3, fin3 = FIN.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/final",
+    {"final_disposition_basis": "当初最終処置根拠R3B"})
+assert s_f3 == 200, (s_f3, fin3)
+s_c3, e_c3 = EXEC.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/reopen-confirm",
+    {"reopen_basis": basis, "reopen_evidence_file_id": ev_id})
+assert s_c3 == 200, (s_c3, e_c3)
+tampered = b"R3B reopen evidence TAMPERED\n"
+t_digest = _hl.sha256(tampered).hexdigest()
+exe("UPDATE stored_files SET sha256=%s, size_bytes=%s WHERE id=%s",
+    (t_digest, len(tampered), ev_id))
+with open(path, "wb") as fh:
+    fh.write(tampered)
+s_t, t_body = FIN.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/reopen",
+    {"reopen_basis": basis, "reopen_evidence_file_id": ev_id})
+disp_t = q1("SELECT disposition_status FROM closure_gap_dispositions "
+            "WHERE id=%s", (disp["id"],))
+exe("UPDATE stored_files SET sha256=%s, size_bytes=%s WHERE id=%s",
+    (digest, len(content), ev_id))
+with open(path, "wb") as fh:
+    fh.write(content)
+s_ok2, ok2_body = FIN.call(
+    "POST", f"{G}/gap-dispositions/{disp['id']}/reopen",
+    {"reopen_basis": basis, "reopen_evidence_file_id": ev_id})
+disp_ok = q1("SELECT disposition_status FROM closure_gap_dispositions "
+             "WHERE id=%s", (disp["id"],))
+check("REOPEN-FILEBIND: after the evidence file's bytes are changed "
+      "post-confirmation (with the registered sha256/size updated to "
+      "match the new bytes, so metadata self-consistency still "
+      "holds), the reopen is refused; restoring the confirmed bytes "
+      "makes the same confirmation valid again",
+      s_t >= 400
+      and disp_t["disposition_status"] == "FINAL_DISPOSITION"
+      and s_ok2 == 200
+      and disp_ok["disposition_status"] == "PENDING_SUPPLEMENT",
+      f"tampered={s_t} restored={s_ok2} body={t_body}")
 
 print(f"PROTOCOL SUMMARY: PASS={sum(1 for _, ok in RESULTS if ok)} "
       f"FAIL={len(FAILURES)} {FAILURES}")

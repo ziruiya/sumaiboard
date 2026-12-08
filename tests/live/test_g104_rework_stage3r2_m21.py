@@ -6,6 +6,7 @@ the conclusion-date UNKNOWN exception; the exception survives only on
 the genuine historical-inheritance path (stored historical facts at
 closure revalidation).
 """
+import hashlib
 import json
 import os
 import sys
@@ -45,6 +46,11 @@ owner_name = h.sql(f"SELECT display_name FROM parties WHERE id={p}")
 
 def make_terms(contract, snapshot, effective_from="2026-04-01",
                effective_to=None, version=1):
+    # R4 fixture alignment (disclosed): the formal document states the
+    # managed housing -- an authoritative housing source (A-3).
+    snapshot = dict(snapshot)
+    snapshot.setdefault(
+        "housing", [{"building": "帳簿検証住宅", "unit": "101"}])
     snap = json.dumps(snapshot, sort_keys=True)
     to_sql = "NULL" if effective_to is None else f"'{effective_to}'"
     h.sql("INSERT INTO contract_terms_versions "
@@ -191,15 +197,25 @@ h.sql(
     "'2025-03-31', '2025-04-01', 'POSTED', '{}', 3, 3)")
 batch_id = int(h.sql(
     f"SELECT id FROM migration_batches WHERE batch_code='MB-R3A-{tag}'"))
-zero_hash = "0" * 64
+# R4 criterion correction (disclosed): the R3 signoff (R3-03-E, A-1
+# third group) rejected the all-zero-hash migration record as proof
+# of a real inheritance chain.  The takeover record now carries a
+# real integrity hash over a source payload that states the row's
+# statutory items -- the same genuine-record intent, in genuine form.
+_payload = json.dumps(
+    {"statutory_items": hist_items, "source_event_ref":
+     f"HISTORICAL:R2M21H-{tag}"}, sort_keys=True, ensure_ascii=False)
+_real_hash = hashlib.sha256(_payload.encode()).hexdigest()
 h.sql(
     "INSERT INTO migration_batch_items (tenant_id, batch_id, source_system, "
     "source_namespace, source_record_key, source_identity_key, "
-    "object_category, source_payload_hash, target_entity_type, "
+    "object_category, source_payload_hash, source_payload, "
+    "target_entity_type, "
     "target_entity_id, source_amount, result, item_role, created_by) VALUES "
     f"(1, {batch_id}, 'LEGACY_BOOK', 'statutory_book', 'R2M21H-{tag}', "
     f"'statutory_book_entries:{hist_entry_id}', 'BOOK_ENTRY', "
-    f"'{zero_hash}', 'statutory_book_entries', {hist_entry_id}, 0, "
+    f"'{_real_hash}', '{h.sql_escape(_payload)}', "
+    f"'statutory_book_entries', {hist_entry_id}, 0, "
     "'POSTED', 'ROOT', 3)")
 s_c, closed = exec1.call("POST", f"{G}/book-closures/{prep['id']}/close", {})
 h.check("S3-R1-11 genuine historical fact (proven by a POSTED migration "

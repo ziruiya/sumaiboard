@@ -7,6 +7,7 @@ only the conclusion date may carry, and only on the historical
 inheritance path; a lawful zero fee is SET; an explicit confirmation
 of no special terms is a valid fact.
 """
+import json
 import os
 import sys
 import uuid
@@ -51,11 +52,38 @@ p = h.clone_party("S3C21")
 c = h.clone_contract("S3C21", owner_party_id=p)
 
 
+def _make_terms_c21(snapshot, version):
+    snap = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to,created_by) "
+          f"VALUES (1,{c},{version},'{h.sql_escape(snap)}',"
+          f"'2026-04-01',NULL,2)")
+    return int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={c} "
+        f"AND terms_version={version}"))
+
+
+# R4 fixture alignment (disclosed): entries bind a real terms
+# document stating the six facts of FULL (no-source shape pass was
+# eliminated by the R3 signoff, N05).
+TV_FULL_C21 = _make_terms_c21(
+    {"owner_party_id": p, "fee_amount": 50000,
+     "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+     "conclusion_date": "2026-05-01",
+     "housing": [{"building": "検証住宅", "unit": "101"}]}, 81)
+TV_ZERO_C21 = _make_terms_c21(
+    {"owner_party_id": p, "fee_amount": 0,
+     "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+     "conclusion_date": "2026-05-01",
+     "housing": [{"building": "検証住宅", "unit": "101"}]}, 82)
+
+
 def attempt(items, ref, **kw):
     payload = {"recorded_branch_id": b, "recorded_fiscal_year": 2026,
                "entry_kind": "ORIGINAL", "management_contract_id": c,
                "owner_party_id": p, "statutory_items": items,
-               "source_event_ref": ref}
+               "source_event_ref": ref, "terms_version_id": TV_FULL_C21}
     payload.update(kw)
     return finance.call("POST", f"{G}/book-entries", payload)
 
@@ -103,7 +131,8 @@ h.check("S3C-M21 UNKNOWN conclusion date on a non-historical path is rejected",
 # Lawful zero fee is a SET fact, not a missing amount.
 items = dict(FULL)
 items["報酬の額"] = 0
-s, e = attempt(items, f"S3C21-ZERO-{tag}")
+s, e = attempt(items, f"S3C21-ZERO-{tag}",
+               terms_version_id=TV_ZERO_C21)
 h.check("S3C-M21 zero fee is accepted as a lawful fact",
         s == 201, f"{s} {e}")
 

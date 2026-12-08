@@ -86,6 +86,33 @@ h.check("FY-02 overlapping and gap fiscal years rejected",
 # ---------------------------------------------------------------------------
 # 2. DC-28, DC-29, DC-08, DC-31, S2-22/23/24: Statutory book & closures
 # ---------------------------------------------------------------------------
+_TERMS_CACHE_BR = {}
+
+
+def terms_for_br(contract, party):
+    # R4 fixture alignment (disclosed): a real terms document stating
+    # the FULL_ITEMS facts (M21 sources for the DC-28/DC-29 rows and
+    # the FY2025 supplement below).
+    if contract in _TERMS_CACHE_BR:
+        return _TERMS_CACHE_BR[contract]
+    snap = json.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to,created_by) "
+          f"VALUES (1,{contract},93,'{h.sql_escape(snap)}',"
+          f"'2025-04-01',NULL,2)")
+    tid = int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={contract} "
+        "AND terms_version=93"))
+    _TERMS_CACHE_BR[contract] = tid
+    return tid
+
+
 b28 = h.clone_branch("DC28")
 b29 = h.clone_branch("DC29")
 p28 = h.clone_party("DC28")
@@ -98,6 +125,7 @@ s, e28 = finance.call("POST", f"{h.G104}/book-entries", {
     "management_contract_id": c28,
     "owner_party_id": p28,
     "statutory_items": dict(FULL_ITEMS),
+    "terms_version_id": terms_for_br(c28, p28),
     "source_event_ref": f"ORIG-DC28-{uuid.uuid4().hex[:8]}",
 })
 assert s == 201, (s, e28)
@@ -125,6 +153,7 @@ s_tr, e_tr = finance.call("POST", f"{h.G104}/book-entries", {
     "management_contract_id": c28,
     "owner_party_id": p28,
     "statutory_items": dict(FULL_ITEMS, transferred_from=b28),
+    "terms_version_id": terms_for_br(c28, p28),
     "source_event_ref": xfer_ref,
 })
 _, rows_all_br = finance.call("GET", f"{h.G104}/book-entries?management_contract_id={c28}")
@@ -154,10 +183,10 @@ h.sql(
     "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
     "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, entry_kind, "
     "management_contract_id, owner_party_id, statutory_items, "
-    "source_event_ref, recorded_by) VALUES "
+    "source_event_ref, recorded_by, terms_version_id) VALUES "
     f"(1, {b28}, 2025, {b28}, 2025, 'ORIGINAL', {c28}, {p28}, "
     f"'{h.sql_escape(json.dumps(FULL_ITEMS, ensure_ascii=False))}', "
-    f"'{seed_ref}', 3)")
+    f"'{seed_ref}', 3, {terms_for_br(c28, p28)})")
 s_prep, cl26 = finance.call("POST", f"{h.G104}/book-closures/prepare", {
     "branch_id": b28,
     "fiscal_year": 2025,
@@ -184,6 +213,7 @@ supplement_payload = {
     "management_contract_id": c28,
     "owner_party_id": p28,
     "statutory_items": dict(FULL_ITEMS),
+    "terms_version_id": terms_for_br(c28, p28),
     "source_event_ref": f"SUPP-DC08-{uuid.uuid4().hex[:8]}",
     "correction_reason": "期末締め後の計上漏れ判明",
     "original_fact_date": "2025-10-15",
@@ -200,7 +230,8 @@ s_fab, b_fab = finance.call("POST", f"{h.G104}/book-entries", {
     "entry_kind": "ORIGINAL",
     "management_contract_id": c28,
     "owner_party_id": p28,
-    "statutory_items": dict(FULL_ITEMS, 報酬の額=99999),
+    "statutory_items": dict(FULL_ITEMS),
+    "terms_version_id": terms_for_br(c28, p28),
     "source_event_ref": f"FAB-DC31-{uuid.uuid4().hex[:8]}",
 })
 h.check("DC-08b/DC-31 SUPPLEMENT OMISSION preserves original_set_hash, visible in origin view; closed-year ORIGINAL rejected",
@@ -211,13 +242,46 @@ h.check("DC-08b/DC-31 SUPPLEMENT OMISSION preserves original_set_hash, visible i
         f"sup={s_sup} hash_eq={cl26_recheck.get('original_set_hash') == orig_hash} fab={s_fab} {b_fab}")
 
 # S2-22/23/24: multiple CORRECTIONs of same entry with seq 1, 2 coexist
+# R4 fixture correction (disclosed, see note above): legacy target.
+c28d = h.clone_contract("DC28D", owner_party_id=p28)
+h.sql(
+    "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
+    "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, entry_kind, "
+    "management_contract_id, owner_party_id, statutory_items, "
+    "source_event_ref, recorded_by) VALUES "
+    f"(1, {b28}, 2026, {b28}, 2026, 'ORIGINAL', {c28d}, {p28}, "
+    f"'{h.sql_escape(json.dumps(FULL_ITEMS, ensure_ascii=False))}', "
+    f"'SEED-CORR-{uuid.uuid4().hex[:8]}', 3)")
+legacy_target_id = int(h.sql(
+    "SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
+    f"AND management_contract_id={c28d} ORDER BY id DESC LIMIT 1"))
+
+
+def fee_doc(contract, party, version, fee):
+    snap = json.dumps(
+        {"owner_party_id": party, "fee_amount": fee,
+         "business": "維持管理", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to,created_by) "
+          f"VALUES (1,{contract},{version},'{h.sql_escape(snap)}',"
+          f"'2026-04-01',NULL,2)")
+    return int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={contract} "
+        f"AND terms_version={version}"))
+
+
 correction1_payload = {
     "recorded_branch_id": b28,
     "recorded_fiscal_year": 2027,
     "entry_kind": "CORRECTION",
-    "corrects_entry_id": e28["id"],
-    "management_contract_id": c28,
+    "corrects_entry_id": legacy_target_id,
+    "management_contract_id": c28d,
     "owner_party_id": p28,
+    "terms_version_id": fee_doc(c28d, p28, 94, 55000),
     "statutory_items": dict(FULL_ITEMS, 報酬の額=55000),
     "source_event_ref": f"CORR1-{uuid.uuid4().hex[:8]}",
     "correction_reason": "第1回訂正",
@@ -229,9 +293,10 @@ correction2_payload = {
     "recorded_branch_id": b28,
     "recorded_fiscal_year": 2027,
     "entry_kind": "CORRECTION",
-    "corrects_entry_id": e28["id"],
-    "management_contract_id": c28,
+    "corrects_entry_id": legacy_target_id,
+    "management_contract_id": c28d,
     "owner_party_id": p28,
+    "terms_version_id": fee_doc(c28d, p28, 95, 58000),
     "statutory_items": dict(FULL_ITEMS, 報酬の額=58000),
     "source_event_ref": f"CORR2-{uuid.uuid4().hex[:8]}",
     "correction_reason": "第2回訂正",
@@ -254,10 +319,10 @@ h.sql(
     "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
     "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, entry_kind, "
     "management_contract_id, owner_party_id, statutory_items, "
-    "source_event_ref, recorded_by) VALUES "
+    "source_event_ref, recorded_by, terms_version_id) VALUES "
     f"(1, {b30}, 2025, {b30}, 2025, 'ORIGINAL', {c30}, {p30}, "
     f"'{h.sql_escape(json.dumps(FULL_ITEMS, ensure_ascii=False))}', "
-    f"'INIT-DC30-{uuid.uuid4().hex[:8]}', 3)")
+    f"'INIT-DC30-{uuid.uuid4().hex[:8]}', 3, {terms_for_br(c30, p30)})")
 s_p30, cl30 = finance.call("POST", f"{h.G104}/book-closures/prepare", {
     "branch_id": b30,
     "fiscal_year": 2025,
@@ -302,6 +367,7 @@ s_after30, _ = finance.call("POST", f"{h.G104}/book-entries", {
     "management_contract_id": c30,
     "owner_party_id": p30,
     "statutory_items": dict(FULL_ITEMS),
+    "terms_version_id": terms_for_br(c30, p30),
     "source_event_ref": f"POST-DC30-{uuid.uuid4().hex[:8]}",
 })
 late_orig = int(h.sql(f"""

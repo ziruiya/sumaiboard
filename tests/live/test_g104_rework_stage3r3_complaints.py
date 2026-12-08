@@ -376,8 +376,11 @@ assert s == 200, (s, b)
 inst = issue_report(cA, pA, MAY)
 assert s in (200, 201), (s, inst)
 # actions append retry
+# R4 criterion adjustment (disclosed, S3-R3-06-A): retry identity is
+# now the stable request_id, not content equality -- the re-send below
+# carries the SAME request_id, which is what makes it a retry.
 p = {"action_type": "CONTACT", "occurred_at": "2026-05-15T00:00:00Z",
-     "summary": "再送同一連絡"}
+     "summary": "再送同一連絡", "request_id": "R3C06-A1"}
 s1, b1 = append_action(c, p)
 n_act = len(actions_of(c)["actions"])
 n_imp = len(get_impacts(c))
@@ -399,7 +402,8 @@ h.check("R3C-06 actions independent change: new row and new impact",
 # classify retry
 cp = {"statutory_class": "STATUTORY_TENANT",
       "classification_note": "R3C再送判定",
-      "management_contract_id": cB, "change_kind": "SUBSEQUENT_CHANGE"}
+      "management_contract_id": cB, "change_kind": "SUBSEQUENT_CHANGE",
+      "request_id": "R3C06-C1"}
 s1, b1 = manager.call("POST", f"{G}/complaints/{c}/classify", cp)
 h1 = h.sql(f"SELECT classification_history FROM complaints WHERE id={c}")
 n_imp = len(get_impacts(c))
@@ -573,10 +577,13 @@ expect_reject("R3C-08 exclude on classified complaint: 422 + identity",
                   "POST", f"{G}/complaints/{cmp_l}/exclude-from-report",
                   {"contract_id": cA, "basis": "監査確認"}),
               422, "complaints", cmp_l, 2)
+# R4 criterion adjustment (disclosed, S3-R3-08-B): the role-gate audit
+# now records the requested complaint id as an UNVERIFIED request
+# target instead of dropping it (object_id None -> cmp_a).
 expect_reject("R3C-08 role gate classify by finance: 403 + actor=finance",
               "g104.complaints.access.rejected",
               lambda: classify(cmp_a, client=finance),
-              403, "complaints", None, 3)
+              403, "complaints", cmp_a, 3, "UNVERIFIED")
 cmp_o = make_complaint("2026-05-10T01:00:00Z", f"R3C-08c-{tag}")
 old_transition(cmp_o, "start")
 n0 = int(h.sql("SELECT COUNT(*) FROM audit_events WHERE result='REJECTED' "

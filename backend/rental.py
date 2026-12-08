@@ -7064,6 +7064,41 @@ def register_rental_routes(app, connect, require_actor, audit):
                 actions = _g104.legacy_virtual_actions(crow)
         return _g104.derive_complaint_status(actions)
 
+    def _workflow_projection(derived_status, current_status, *,
+                             closing=False):
+        """S3-R3-05-B: the ONE mapping from the core's business
+        derived status to the old UI workflow status. The old path
+        NEVER falls back to the row's previous status: a derived
+        RESOLVED projects to RESOLVED (CLOSED when the operation is
+        the closing transition), and a derived OPEN projects to OPEN
+        whenever the row still claims a terminal state (RESOLVED /
+        CLOSED) -- the stale terminal projection is exactly the
+        failure this mapping removes -- and to IN_PROGRESS while the
+        complaint is being worked in the old workflow."""
+        if derived_status == "RESOLVED":
+            return "CLOSED" if closing else "RESOLVED"
+        if current_status in ("RESOLVED", "CLOSED"):
+            return "OPEN"
+        return "IN_PROGRESS"
+
+    def _materialize_legacy(db, actor, row):
+        """S3-R3-05-A (rental side): first-write materialisation of
+        a legacy row's own recorded facts, in the caller's
+        transaction (see domain_g104.legacy_materialization_rows)."""
+        from backend import domain_g104 as _g104
+        existing = db.execute(
+            """SELECT 1 FROM complaint_actions
+               WHERE tenant_id=? AND complaint_id=? LIMIT 1""",
+            (TENANT_ID, int(row["id"])),
+        ).fetchone()
+        if existing is not None:
+            return 0
+        n = 0
+        for vals in _g104.legacy_materialization_rows(row):
+            insert(db, actor, "complaint_actions", vals)
+            n += 1
+        return n
+
     def _rental_occ_date(row):
         if row["occurred_unknown"] == 1 or row["occurred_at"] is None:
             return None
@@ -7261,6 +7296,10 @@ def register_rental_routes(app, connect, require_actor, audit):
             order = create_work_order_record(db, actor, dict(
                 values, building_id=row["building_id"], unit_id=row["unit_id"], complaint_id=row_id,
             ), row)
+            # S3-R3-05-A: a legacy row's recorded facts are
+            # materialised in this transaction before the first real
+            # action lands.
+            _materialize_legacy(db, actor, row)
             # S3-R2-05(1): the INVESTIGATION fact is appended FIRST,
             # the single core re-derives the state, and only the
             # resulting projection is written to the complaints row
@@ -7274,10 +7313,15 @@ def register_rental_routes(app, connect, require_actor, audit):
                 actor=actor.user_id,
                 summary="対応開始（修繕化）",
             ))
-            (conv_derived, _l, _r, _s) = _rental_derive(db, row_id)
+            (conv_derived, _l, conv_resolved_at, _s) = \
+                _rental_derive(db, row_id)
+            # S3-R3-05-B: projection AND resolved_at both come from
+            # the single core via the unified mapping -- the convert
+            # path no longer leaves a stale resolved_at behind.
             change_case(db, actor, "complaints", row, "create-work-order",
-                        {"status": "RESOLVED" if conv_derived == "RESOLVED"
-                         else "IN_PROGRESS"},
+                        {"status": _workflow_projection(
+                            conv_derived, row["status"]),
+                         "resolved_at": conv_resolved_at},
                         f" / 修繕 {order['id']}")
             act_d = act_at.astimezone(JST).date()
             _record_rental_impacts(
@@ -7332,6 +7376,10 @@ def register_rental_routes(app, connect, require_actor, audit):
             else:
                 values = fields("complaints", data, ())
                 resolved_dt = None
+            # S3-R3-05-A: a legacy row's recorded facts are
+            # materialised in this transaction before the first real
+            # action lands.
+            _materialize_legacy(db, actor, row)
             # S3-R1-06: ONE write discipline for both paths -- the
             # authoritative action fact is appended FIRST, the
             # derived state is recomputed by the single core, and
@@ -7373,15 +7421,14 @@ def register_rental_routes(app, connect, require_actor, audit):
             # fact exists derives OPEN, and the projection must say
             # so (status stays in-progress, resolved_at=None).
             values["resolved_at"] = derived_resolved_at
-            if action == "start":
-                projected = ("RESOLVED" if derived_status == "RESOLVED"
-                             else "IN_PROGRESS")
-            elif action == "resolve":
-                projected = ("RESOLVED" if derived_status == "RESOLVED"
-                             else row["status"])
-            else:  # close
-                projected = ("CLOSED" if derived_status == "RESOLVED"
-                             else row["status"])
+            # S3-R3-05-B: the final projection is decided ONLY by
+            # the unified mapping over the core's derived status --
+            # the former fallback to row["status"] (which kept a
+            # stale RESOLVED/CLOSED terminal state whenever the core
+            # derived OPEN) is removed.
+            projected = _workflow_projection(
+                derived_status, row["status"],
+                closing=(action == "close"))
             result = change_case(db, actor, "complaints", row, action,
                                  dict(values, status=projected))
             if act_id is not None:

@@ -72,16 +72,17 @@ def make_event(contract, fact_at, terms_id=None):
     return ev["id"]
 
 
-def seed_entry(branch, fy, contract, party, ref, items=None):
+def seed_entry(branch, fy, contract, party, ref, items=None,
+               terms_id="NULL"):
     items = dict(items if items is not None else FULL)
     h.sql(
         "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
         "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, "
         "entry_kind, management_contract_id, owner_party_id, statutory_items, "
-        "source_event_ref, recorded_by) VALUES "
+        "source_event_ref, recorded_by, terms_version_id) VALUES "
         f"(1, {branch}, {fy}, {branch}, {fy}, 'ORIGINAL', {contract}, {party}, "
         f"'{h.sql_escape(json.dumps(items, ensure_ascii=False))}', "
-        f"'{ref}', 3)")
+        f"'{ref}', 3, {terms_id})")
     return int(h.sql(
         "SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
         f"AND source_event_ref='{ref}'"))
@@ -96,14 +97,32 @@ p2 = h.clone_party("R2C02")
 c2 = h.clone_contract("R2C02", owner_party_id=p2)
 h.sql(f"UPDATE management_contracts SET branch_id={b2}, "
       f"start_date='2025-04-01', end_date=NULL WHERE id={c2}")
-ev1 = make_event(c2, "2025-05-01T00:00:00Z")
+# R4 fixture alignment (disclosed): the terms document for c2 is
+# created BEFORE the events so ev1 is bound to the same document as
+# its book row (coverage identity verifies event terms == row terms).
+_snap_c2 = json.dumps(
+    {"owner_party_id": p2, "fee_amount": 50000,
+     "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+     "conclusion_date": "2025-05-01",
+     "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+    sort_keys=True, ensure_ascii=False)
+h.sql("INSERT INTO contract_terms_versions "
+      "(tenant_id,contract_id,terms_version,terms_snapshot,"
+      "effective_from,effective_to,created_by) "
+      f"VALUES (1,{c2},71,'{h.sql_escape(_snap_c2)}',"
+      f"'2025-04-01',NULL,2)")
+_tv_c2 = int(h.sql(
+    f"SELECT id FROM contract_terms_versions WHERE contract_id={c2} "
+    "AND terms_version=71"))
+ev1 = make_event(c2, "2025-05-01T00:00:00Z", terms_id=_tv_c2)
 ev2 = make_event(c2, "2025-09-01T00:00:00Z")
 # FIXTURE ALIGNMENT (S3-R2-03 item 6, disclosed): the seeded row is
 # bound to ev1 (fact date 2025-05-01); its recorded conclusion date
 # must not postdate the fact it records -- closure revalidation now
 # applies the same trusted fact date as registration.
 seed_entry(b2, 2025, c2, p2, f"CONCL:{ev1}",
-           items=dict(FULL, 締結年月日="2025-05-01"))
+           items=dict(FULL, 締結年月日="2025-05-01"),
+           terms_id=str(_tv_c2))
 s_p, prep2 = prepare(b2, 2025)
 s_c, closed2 = close(prep2["id"])
 h.check("S3-R1-02 closure is blocked when one of several recordable events "
@@ -159,6 +178,11 @@ h.check("S3-R1-02 closure succeeds after the boundary carryover fact is disposed
 # the previous row's contents under new references.
 # ---------------------------------------------------------------------------
 def make_terms(contract, snapshot, effective_from, effective_to, version):
+    # R4 fixture alignment (disclosed): the formal document states
+    # the managed housing (authoritative housing source, A-3).
+    snapshot = dict(snapshot)
+    snapshot.setdefault(
+        "housing", [{"building": "帳簿検証住宅", "unit": "101"}])
     snap = json.dumps(snapshot, sort_keys=True)
     to_sql = "NULL" if effective_to is None else f"'{effective_to}'"
     h.sql("INSERT INTO contract_terms_versions "

@@ -357,26 +357,57 @@ def closure_file_checks(manager, executive, contract, party, tag):
     ended_years = [y for y in years if str(y["end_date"]) < "2026-11-30"]
     if ended_years:
         fiscal_year = int(ended_years[0]["fiscal_year"])
-    elif years:
-        fiscal_year = int(years[0]["fiscal_year"])
     else:
-        fiscal_year = 2026
+        # R4 fixture alignment (disclosed): the closure scenario needs
+        # an ENDED fiscal year (COV03-M06 forbids final closure of a
+        # year that has not ended).  On a fresh stack only the current
+        # un-ended year is seeded, so create the ended FY2025 here --
+        # the same ensure pattern as the stage3c closure suite.  The
+        # previous fallback silently used the un-ended current year.
+        fiscal_year = 2025
         status, year = manager.call("POST", f"{h.G104}/fiscal-years", {
             "fiscal_year": fiscal_year,
-            "start_date": "2026-04-01",
-            "end_date": "2027-03-31",
+            "start_date": "2025-04-01",
+            "end_date": "2026-03-31",
         })
         assert status == 201, (status, year)
 
     branch = h.clone_branch(f"RW6-{tag}")
+    # R4 fixture alignment (disclosed): bind a REAL terms document
+    # stating the six facts recorded in FULL_ITEMS_JSON (N05) -- the
+    # same alignment the R4 A cluster applied to the neighbour
+    # closure suites (stage3c_closure / stage3r2_closure).  The entry
+    # previously carried terms_version_id=NULL: no terms document, no
+    # conclusion event, no source confirmation and no unit assignment
+    # proved five of its six items (only the entrustor name was proven,
+    # by the cloned party record), and it passed closure only through
+    # the shape-pass compatibility fallback that R4 eliminated.
+    # Assertions below are unchanged.
+    terms_snapshot = (
+        '{"owner_party_id": %d, "fee_amount": 50000, '
+        '"business": "\u7dad\u6301\u7ba1\u7406", '
+        '"special": "NONE_CONFIRMED", '
+        '"conclusion_date": "2026-05-01", '
+        '"housing": [{"building": "\u5e33\u7c3f\u691c\u8a3c\u4f4f\u5b85", '
+        '"unit": "101"}]}'
+    ) % party
+    h.sql(
+        "INSERT INTO contract_terms_versions "
+        "(tenant_id, contract_id, terms_version, terms_snapshot, "
+        "effective_from, effective_to, created_by) VALUES "
+        f"(1, {contract}, 91, '{h.sql_escape(terms_snapshot)}', "
+        "'2025-04-01', NULL, 2)")
+    terms_id = int(h.sql(
+        "SELECT id FROM contract_terms_versions "
+        f"WHERE contract_id={contract} AND terms_version=91"))
     h.sql(
         "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
         "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, "
         "entry_kind, management_contract_id, owner_party_id, "
-        "statutory_items, source_event_ref, recorded_by) VALUES "
+        "statutory_items, source_event_ref, recorded_by, terms_version_id) VALUES "
         f"(1, {branch}, {fiscal_year}, {branch}, {fiscal_year}, 'ORIGINAL', "
         f"{contract}, {party}, '{h.sql_escape(FULL_ITEMS_JSON)}', "
-        f"'ORIG-RW6-{tag}', 3)")
+        f"'ORIG-RW6-{tag}', 3, {terms_id})")
     entry = {"id": int(h.sql(
         "SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
         f"AND source_event_ref='ORIG-RW6-{tag}'"))}

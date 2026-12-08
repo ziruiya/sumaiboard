@@ -8,6 +8,7 @@ Frozen principle (R3 signoff section IV): absence of an authoritative
 source is NOT the absence of a contradiction -- unproven facts fail
 into the gap mechanism; they never pass by shape.
 """
+import hashlib
 import json
 import os
 import sys
@@ -43,6 +44,15 @@ ensure_fys()
 
 def make_terms(contract, snapshot, effective_from="2026-04-01",
                effective_to=None, version=1):
+    # R4 fixture alignment (disclosed): the formal document states
+    # the managed housing -- an authoritative housing source (A-3).
+    # Snapshots that deliberately state other facts keep them; the
+    # legacy {owner_party_id, fee:N} snapshots of the coverage case
+    # are NOT given statutory facts by this (see case 4 below).
+    snapshot = dict(snapshot)
+    if "fee" not in snapshot:
+        snapshot.setdefault(
+            "housing", [{"building": "帳簿検証住宅", "unit": "101"}])
     snap = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
     to_sql = "NULL" if effective_to is None else f"'{effective_to}'"
     h.sql("INSERT INTO contract_terms_versions "
@@ -251,10 +261,19 @@ s, e = post_book({
 h.check("S3-R2-03 conclusion date with no date source, no bound event "
         "and no recorded confirmation is rejected (two-layer binding is "
         "necessary, not sufficient)", s >= 400, f"{s} {e}")
+# R4 criterion correction (disclosed, R3-03-B): the confirmation is
+# a REAL record created by an authenticated actor through the
+# confirmation endpoint, binding this contract + the conclusion-date
+# fact + its exact value; the snapshot cites that record.
+s_cf, cf_d = manager.call("POST", f"{G}/book/source-confirmations", {
+    "contract_id": c_d, "fact": "締結年月日", "value": "2026-05-01"})
+assert s_cf == 201, (s_cf, cf_d)
 tv_d2 = make_terms(c_d, dict(
     snap_nodate,
     source_confirmation={"kind": "MANUAL_CONFIRMATION",
-                         "ref": f"CONF-R3A-{tag}", "confirmed_by": 2}),
+                         "ref": cf_d["confirmation_ref"],
+                         "confirmed_by": cf_d["confirmed_by"],
+                         "fact": "締結年月日", "value": "2026-05-01"}),
     version=2)
 s, e = post_book({
     "recorded_branch_id": b, "recorded_fiscal_year": 2026,
@@ -316,7 +335,35 @@ p_g = h.clone_party("R3A03G")
 c_g = h.clone_contract("R3A03G", owner_party_id=p_g)
 h.sql(f"UPDATE management_contracts SET start_date='2024-06-01', "
       f"end_date=NULL WHERE id={c_g}")
-seed_row(b_g, 2024, c_g, p_g, f"R3A-PREV-{tag}", HIST_ITEMS)
+prev_g_id = seed_row(b_g, 2024, c_g, p_g, f"HISTORICAL:R3A-PREV-{tag}",
+                     HIST_ITEMS)
+# R4 criterion correction (disclosed, R3-03-E): the previous-year
+# row carries a REAL migration provenance record (POSTED batch with
+# an identified poster, POSTED item targeting this row, integrity
+# hash over a payload stating the row's items).  Carryover inherits
+# only from a provenance-chained origin row.
+_payload_g = json.dumps(
+    {"statutory_items": HIST_ITEMS,
+     "source_event_ref": f"HISTORICAL:R3A-PREV-{tag}"},
+    sort_keys=True, ensure_ascii=False)
+_hash_g = hashlib.sha256(_payload_g.encode()).hexdigest()
+h.sql("INSERT INTO migration_batches (tenant_id, batch_code, "
+      "migration_kind, source_description, cutoff_date, "
+      "first_open_month, status, posted_by, control_totals, "
+      "created_by) VALUES (1, "
+      f"'MB-R4G-{tag}', 'INITIAL_ONBOARDING', 'R4検証用移行', "
+      "'2024-03-31', '2024-04-01', 'POSTED', 2, '{}', 2)")
+_batch_g = int(h.sql(
+    f"SELECT id FROM migration_batches WHERE batch_code='MB-R4G-{tag}'"))
+h.sql("INSERT INTO migration_batch_items (tenant_id, batch_id, "
+      "source_system, source_namespace, source_record_key, "
+      "source_identity_key, object_category, source_payload_hash, "
+      "source_payload, target_entity_type, target_entity_id, "
+      "source_amount, result, created_by) VALUES (1, "
+      f"{_batch_g}, 'LEGACY', 'BOOK', 'HISTORICAL:R3A-PREV-{tag}', "
+      f"'LEGACY:BOOK:STATUTORY_BOOK:HISTORICAL:R3A-PREV-{tag}', "
+      f"'STATUTORY_BOOK', '{_hash_g}', '{h.sql_escape(_payload_g)}', "
+      f"'statutory_book_entries', {prev_g_id}, 0, 'POSTED', 2)")
 s_co, co = finance.call("POST", f"{G}/book/carryover",
                         {"fiscal_year": 2025, "branch_id": b_g})
 h.check("S3-R2-03 carryover operation carries the historical row into "
@@ -468,36 +515,52 @@ print(f"stage3r3_book part2: PASS={h.PASS_COUNT} FAIL={len(h.FAILURES)} "
 b_1 = h.clone_branch("R3A01")
 p_1 = h.clone_party("R3A01")
 c_1 = h.clone_contract("R3A01", owner_party_id=p_1)
+# R4 criterion correction (disclosed, R3-01-A / N01): the basis must
+# prove CORRESPONDENCE with the target fact itself.  The target fact
+# is bound to its own conclusion event from the start; a claimed date
+# that is not that event's date is rejected, and the event's own date
+# is accepted.  (The R3 form -- an unbound target plus a later event
+# of the same contract with a matching date -- is exactly the
+# same-contract + same-date shape the R3 signoff held insufficient.)
+tv_u = make_terms(c_1, {"owner_party_id": p_1, "fee_amount": 50000,
+                        "business": "維持管理", "special": "特約A"},
+                  version=51)
+s_ev, ev = manager.call("POST", f"{G}/conclusion-events", {
+    "contract_id": c_1, "event_kind": "INITIAL", "source": "MANUAL",
+    "fact_at": "2026-05-20T00:00:00Z", "terms_version_id": tv_u})
+assert s_ev == 201, (s_ev, ev)
 s, e = post_book({
     "recorded_branch_id": b_1, "recorded_fiscal_year": 2026,
     "entry_kind": "ORIGINAL", "management_contract_id": c_1,
-    "owner_party_id": p_1, "statutory_items": dict(FULL),
-    "source_event_ref": f"R3A-UNK-{tag}"})
+    "owner_party_id": p_1,
+    "statutory_items": dict(FULL, 締結年月日="2026-05-20"),
+    "source_event_ref": f"CONCL:{ev['id']}", "terms_version_id": tv_u})
 assert s == 201, (s, e)
 target_id = e["id"]
 corr = {"recorded_branch_id": b_1, "recorded_fiscal_year": 2026,
         "entry_kind": "CORRECTION", "corrects_entry_id": target_id,
         "management_contract_id": c_1, "owner_party_id": p_1,
-        "statutory_items": dict(FULL),
+        "statutory_items": dict(FULL, 締結年月日="2026-05-21"),
         "source_event_ref": f"R3A-UNKC-{tag}",
         "correction_reason": "未知だった事実日の具体化試行",
         "correction_event_ref": f"R3A-UNKEV-{tag}",
-        "original_fact_date": "2026-05-20"}
+        "original_fact_date": "2026-05-21",
+        "terms_version_id": tv_u}
+exec1.call("POST", f"{G}/book-entries/confirm", corr)
 s, e = post_book(corr)
-h.check("S3-R2-01 correction concretizing an UNKNOWN fact date with no "
-        "evidentiary basis is rejected (a caller-typed date is not proof)",
+h.check("S3-R2-01 correction concretizing an UNKNOWN fact date to a "
+        "date that is NOT the target fact's own event date is rejected "
+        "(a caller-typed date is not proof)",
         s >= 400, f"{s} {e}")
-s_ev, ev = manager.call("POST", f"{G}/conclusion-events", {
-    "contract_id": c_1, "event_kind": "INITIAL", "source": "MANUAL",
-    "fact_at": "2026-05-20T00:00:00Z"})
-assert s_ev == 201, (s_ev, ev)
 corr2 = dict(corr, correction_event_ref=f"CONCL:{ev['id']}",
-             source_event_ref=f"R3A-UNKC2-{tag}")
+             source_event_ref=f"R3A-UNKC2-{tag}",
+             statutory_items=dict(FULL, 締結年月日="2026-05-20"),
+             original_fact_date="2026-05-20")
 exec1.call("POST", f"{G}/book-entries/confirm", corr2)
 s, e = post_book(corr2)
 h.check("S3-R2-01 correction concretizing an UNKNOWN fact date IS "
-        "accepted when a conclusion event of the same contract proves "
-        "that exact date",
+        "accepted when the target fact's OWN bound conclusion event "
+        "proves that exact date",
         s == 201 and e.get("original_fact_date") == "2026-05-20",
         f"{s} {e}")
 
@@ -593,8 +656,8 @@ s_ev, ev = manager.call("POST", f"{G}/conclusion-events", {
 assert s_ev == 201, (s_ev, ev)
 ev_id = ev["id"]
 items_v = dict(FULL, 締結年月日="2025-05-01")
-seed_row(b_v, 2025, c_v, p_v, f"CONCL:{ev_id}", items_v,
-         terms_id=str(tv_v_other), fact_date="'2025-05-01'")
+row_v_id = seed_row(b_v, 2025, c_v, p_v, f"CONCL:{ev_id}", items_v,
+                    terms_id=str(tv_v_other), fact_date="'2025-05-01'")
 s_p, prep = prepare(b_v, 2025)
 s_c, closed = close(prep["id"])
 h.check("S3-R2-02 a row with the event's ref string but a different "
@@ -604,9 +667,27 @@ h.check("S3-R2-02 a row with the event's ref string but a different "
 # version: now the same row's identity fully verifies.
 h.sql(f"UPDATE statutory_book_entries SET terms_version_id={tv_v} "
       f"WHERE tenant_id=1 AND source_event_ref='CONCL:{ev_id}'")
+# R4 criterion correction (disclosed, R3-03-A / N05): with the terms
+# identity corrected, the event fact IS covered -- but the row itself
+# is bound to the legacy {owner_party_id, fee:1} snapshot, which
+# states NO statutory fact, so the row cannot pass closure on shape.
+# Closure is blocked by the row's ENTRY gap and succeeds only after
+# that gap is finally disposed.
 s_c, closed = close(prep["id"])
-h.check("S3-R2-02 closure succeeds once a row whose contract, terms "
-        "version and fact date all verify covers the event fact",
+h.check("S3-R2-02 the event fact is covered once contract, terms "
+        "version and fact date all verify, but the legacy-snapshot "
+        "row itself blocks closure as an incomplete ENTRY fact",
+        s_c >= 400 and f"CONCL:{ev_id}" not in str(closed)
+        and f"ENTRY:{row_v_id}" in str(closed), f"{s_c} {closed}")
+s_d, d = gap(b_v, 2025, f"ENTRY:{row_v_id}")
+assert s_d == 201, (s_d, d)
+s_f, fin = finance.call(
+    "POST", f"{G}/gap-dispositions/{d['id']}/final",
+    {"final_disposition_basis": "R4検証: 旧形式スナップショット行の最終処置"})
+assert s_f == 200, (s_f, fin)
+s_c, closed = close(prep["id"])
+h.check("S3-R2-02 closure succeeds once the covered event's row is "
+        "discharged through its ENTRY gap disposition",
         s_c == 200 and closed["status"] == "CLOSED", f"{s_c} {closed}")
 
 # ===========================================================================
@@ -696,7 +777,9 @@ try:
             s_c >= 400 and f"CONCL-UNKNOWN:{c_u}" in str(closed)
             and f"CONTRACT:{c_u}" not in str(closed),
             f"{s_c} {closed}")
-    s_d, d = gap(b_u, 2025, f"CONCL-UNKNOWN:{c_u}")
+    # R4 identity change (disclosed, N03): the unknown fact_ref is
+    # event-level -- CONCL-UNKNOWN:<contract>:<event>.
+    s_d, d = gap(b_u, 2025, f"CONCL-UNKNOWN:{c_u}:{ev_u}")
     h.check("S3-R2-02 the CONCL-UNKNOWN fact has a lawful gap "
             "disposition path", s_d == 201, f"{s_d} {d}")
     s_f, fin = finance.call(

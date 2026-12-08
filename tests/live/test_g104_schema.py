@@ -125,7 +125,12 @@ restart = subprocess.run(
     ["docker", "restart", h.APP_CONTAINER],
     capture_output=True, text=True,
 )
-healthy = (restart.returncode == 0) and h.wait_health(18299, seconds=180)
+# R4 fixture alignment (disclosed): poll the port this stack
+# actually serves (harness BASE), not a hard-coded port of another
+# stack; on the original stack BASE is 18299 and behaviour is
+# unchanged.
+healthy = (restart.returncode == 0) and h.wait_health(
+    int(h.BASE.rsplit(":", 1)[1].strip("/")), seconds=180)
 h.check("SC-07 app container restarts healthy", healthy,
         restart.stderr[:200] if restart.returncode != 0 else "health timeout")
 

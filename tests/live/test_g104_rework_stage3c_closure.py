@@ -33,6 +33,34 @@ FULL = {
 }
 
 
+
+
+# R4 fixture alignment (disclosed): entries bind a real terms
+# document stating the six facts of FULL (N05).
+import json as _json_r4c
+_TERMS_R4C = {}
+
+
+def terms_for(contract, party):
+    if contract in _TERMS_R4C:
+        return _TERMS_R4C[contract]
+    snap = _json_r4c.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to,created_by) "
+          f"VALUES (1,{contract},91,'{h.sql_escape(snap)}',"
+          f"'2025-04-01',NULL,2)")
+    tid = int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={contract} "
+        "AND terms_version=91"))
+    _TERMS_R4C[contract] = tid
+    return tid
+
 def ensure_fys():
     _, fys = finance.call("GET", f"{G}/fiscal-years")
     have = {int(f["fiscal_year"]) for f in fys}
@@ -57,7 +85,8 @@ def original(branch, fy, contract, party, ref, items=None):
             "entry_kind": "ORIGINAL", "management_contract_id": contract,
             "owner_party_id": party,
             "statutory_items": dict(items if items is not None else FULL),
-            "source_event_ref": ref}
+            "source_event_ref": ref,
+            "terms_version_id": terms_for(contract, party)}
 
 
 def prepare(branch, fy):
@@ -155,7 +184,8 @@ supp7 = {"recorded_branch_id": b7, "recorded_fiscal_year": 2026,
          "corrects_entry_id": None, "management_contract_id": c7a,
          "owner_party_id": p7, "statutory_items": dict(FULL),
          "source_event_ref": f"S3C07-{tag}", "correction_reason": "検証用補記",
-         "original_fact_date": "2025-08-01"}
+         "original_fact_date": "2025-08-01",
+         "terms_version_id": terms_for(c7a, p7)}
 exec1.call("POST", f"{G}/book-entries/confirm", supp7)
 s_s, e_s = post_entry(supp7)
 assert s_s == 201, (s_s, e_s)
@@ -165,7 +195,8 @@ s_m, marked = finance.call(
 h.check("S3C-M07 a supplement of a different contract cannot discharge this gap",
         s_m >= 400, f"{s_m} {marked}")
 supp7b = dict(supp7, management_contract_id=c7b,
-              source_event_ref=f"S3C07B-{tag}")
+              source_event_ref=f"S3C07B-{tag}",
+              terms_version_id=terms_for(c7b, p7))
 exec1.call("POST", f"{G}/book-entries/confirm", supp7b)
 s_s, e_sb = post_entry(supp7b)
 assert s_s == 201, (s_s, e_sb)
@@ -213,7 +244,8 @@ supp11 = {"recorded_branch_id": b11, "recorded_fiscal_year": 2026,
           "corrects_entry_id": None, "management_contract_id": c11,
           "owner_party_id": p11, "statutory_items": dict(FULL),
           "source_event_ref": f"S3C11-{tag}", "correction_reason": "検証用補記",
-          "original_fact_date": "2025-09-01"}
+          "original_fact_date": "2025-09-01",
+          "terms_version_id": terms_for(c11, p11)}
 exec1.call("POST", f"{G}/book-entries/confirm", supp11)
 s_s, e_s11 = post_entry(supp11)
 assert s_s == 201, (s_s, e_s11)

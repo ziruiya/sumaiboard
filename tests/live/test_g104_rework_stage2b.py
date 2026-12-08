@@ -262,6 +262,27 @@ def histories_and_qualification():
                 and r.get("confirmed_by") for r in records), repr(records))
 
 
+def full_terms(contract, party, version=7):
+    # R4 fixture alignment (disclosed): a formal terms document
+    # stating the six facts the book entries below record (M21
+    # sources).  The legacy terms() helper keeps its marker snapshot
+    # for the sections that exercise it.
+    snapshot = json.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to) "
+          f"VALUES (1,{contract},{version},'{h.sql_escape(snapshot)}',"
+          f"'2026-01-01',NULL)")
+    return int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={contract} "
+        f"AND terms_version={version}"))
+
+
 def book_and_complaints():
     contract, party = contract_fixture()
     foreign, former_owner = contract_fixture()
@@ -275,7 +296,8 @@ def book_and_complaints():
                     "委託者名": "帳簿検証委託者", "締結年月日": "2026-05-01",
                     "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理",
                     "報酬の額": 50000, "特約・参考事項": "NONE_CONFIRMED",
-                }, source_event_ref=tag())
+                }, source_event_ref=tag(),
+                terms_version_id=full_terms(contract, party))
     path = "/book-entries"
     foreign_tv, _, _ = terms(foreign, former_owner)
     post(path, dict(orig, owner_party_id=former_owner), 422, "owner_party_id", client=finance)
@@ -283,6 +305,17 @@ def book_and_complaints():
          422, "terms_version_id", client=finance)
     original = post(path, dict(orig, source_event_ref=tag()), client=finance)
     same_owner_tv, _, _ = terms(foreign, former_owner, 2)
+    # R4 fixture alignment (disclosed): the version-2 document states
+    # the six facts the positive leg records (M21 sources); its
+    # identity / effective range are unchanged.
+    _snap_full = json.dumps(
+        {"owner_party_id": former_owner, "fee_amount": 50000,
+         "business": "維持管理", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql(f"UPDATE contract_terms_versions SET terms_snapshot="
+          f"'{h.sql_escape(_snap_full)}' WHERE id={same_owner_tv}")
     archived = dict(orig, management_contract_id=foreign, owner_party_id=former_owner,
                     terms_version_id=foreign_tv, original_fact_date="2026-05-31",
                     source_event_ref=tag())
@@ -290,6 +323,10 @@ def book_and_complaints():
     post(path, dict(archived, terms_version_id=same_owner_tv, original_fact_date="2026-06-01",
                     source_event_ref=tag()), client=finance)
     historical_tv, _, _ = terms(contract, former_owner)
+    # R4 fixture alignment (disclosed): same full-facts statement for
+    # the historical document bound by the CONCL success leg.
+    h.sql(f"UPDATE contract_terms_versions SET terms_snapshot="
+          f"'{h.sql_escape(_snap_full)}' WHERE id={historical_tv}")
     historical = dict(orig, owner_party_id=former_owner, terms_version_id=historical_tv,
                       original_fact_date="2026-05-31", source_event_ref=tag())
     post(path, dict(historical, original_fact_date="2026-06-01", source_event_ref=tag()),

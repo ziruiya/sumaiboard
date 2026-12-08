@@ -28,6 +28,35 @@ FULL = {
 }
 
 
+
+
+# R4 fixture alignment (disclosed): book entries now bind a real
+# terms document whose snapshot states the six statutory facts of
+# FULL (the R3 signoff eliminated the no-source shape pass, N05).
+import json as _json_r4
+_TERMS_R4 = {}
+
+
+def terms_for(contract, party):
+    if contract in _TERMS_R4:
+        return _TERMS_R4[contract]
+    snap = _json_r4.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to,created_by) "
+          f"VALUES (1,{contract},91,'{h.sql_escape(snap)}',"
+          f"'2025-04-01',NULL,2)")
+    tid = int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={contract} "
+        "AND terms_version=91"))
+    _TERMS_R4[contract] = tid
+    return tid
+
 def ensure_fys():
     _, fys = finance.call("GET", f"{G}/fiscal-years")
     have = {int(f["fiscal_year"]) for f in fys}
@@ -52,7 +81,8 @@ def original(branch, fy, contract, party, ref, items=None):
             "entry_kind": "ORIGINAL", "management_contract_id": contract,
             "owner_party_id": party,
             "statutory_items": dict(items if items is not None else FULL),
-            "source_event_ref": ref}
+            "source_event_ref": ref,
+            "terms_version_id": terms_for(contract, party)}
 
 
 def gap(branch, fy, ref):
@@ -77,7 +107,8 @@ corr = {"recorded_branch_id": b_right, "recorded_fiscal_year": 2026,
         "management_contract_id": c1, "owner_party_id": p1,
         "statutory_items": dict(FULL), "source_event_ref": f"R2F01-C-{tag}",
         "correction_reason": "帰属支店の誤りを訂正事実として表現",
-        "correction_event_ref": f"R2F01-EV-{tag}"}
+        "correction_event_ref": f"R2F01-EV-{tag}",
+        "terms_version_id": terms_for(c1, p1)}
 exec1.call("POST", f"{G}/book-entries/confirm", corr)
 s, ec = post_entry(corr)
 h.check("S3-R1-01 attribution correction is expressed as a correction fact "
@@ -101,7 +132,8 @@ supp = {"recorded_branch_id": b_wrong, "recorded_fiscal_year": 2026,
         "corrects_entry_id": None, "management_contract_id": c1,
         "owner_party_id": p1, "statutory_items": dict(FULL),
         "source_event_ref": f"R2F01-S-{tag}", "correction_reason": "検証用補記",
-        "original_fact_date": "2026-05-20"}
+        "original_fact_date": "2026-05-20",
+        "terms_version_id": terms_for(c1, p1)}
 exec1.call("POST", f"{G}/book-entries/confirm", supp)
 s, es = post_entry(supp)
 assert s == 201, (s, es)
@@ -111,7 +143,8 @@ corr2 = {"recorded_branch_id": b_wrong, "recorded_fiscal_year": 2026,
          "statutory_items": dict(FULL), "source_event_ref": f"R2F01-C2-{tag}",
          "correction_reason": "事実日のすり替え試行",
          "correction_event_ref": f"R2F01-EV2-{tag}",
-         "original_fact_date": "2026-08-15"}
+         "original_fact_date": "2026-08-15",
+         "terms_version_id": terms_for(c1, p1)}
 exec1.call("POST", f"{G}/book-entries/confirm", corr2)
 s, e = post_entry(corr2)
 h.check("S3-R1-01 a correction changing the original fact date is rejected "
@@ -188,7 +221,8 @@ corr_e = {"recorded_branch_id": b3e, "recorded_fiscal_year": 2026,
           "statutory_items": dict(FULL),
           "source_event_ref": f"R2F03-CE-{tag}",
           "correction_reason": "不完全な歴史行の訂正",
-          "correction_event_ref": f"R2F03-EVE-{tag}"}
+          "correction_event_ref": f"R2F03-EVE-{tag}",
+          "terms_version_id": terms_for(c3e, p3e)}
 exec1.call("POST", f"{G}/book-entries/confirm", corr_e)
 s, e_corr = post_entry(corr_e)
 assert s == 201, (s, e_corr)

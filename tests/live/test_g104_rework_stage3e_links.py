@@ -60,6 +60,11 @@ h.sql("DELETE FROM management_contract_units "
       f"WHERE tenant_id=1 AND management_contract_id={c_unrelated}")
 
 cmp1 = make_complaint(f"S3E-M07-{tag}", building=20)
+# R4 fixture alignment (S3-R3-07-A, disclosed): record the real
+# occurrence time on the fixture rows; the link relation is proven
+# at the occurrence, not via the received time.
+h.sql("UPDATE complaints SET occurred_at='2026-05-10 00:00:00', "
+      f"occurred_unknown=0 WHERE id={cmp1}")
 
 # ---------------------------------------------------------------------------
 # COV04-M07: a link with no business basis is rejected; a link to a
@@ -92,6 +97,8 @@ h.check("S3E-M10 same complaint+contract with a different case_id "
         "conflicts (409), not silently merged",
         s == 409, f"{s} {b}")
 cmp2 = make_complaint(f"S3E-M10-{tag}", building=20)
+h.sql("UPDATE complaints SET occurred_at='2026-05-10 00:00:00', "
+      f"occurred_unknown=0 WHERE id={cmp2}")
 s, b = link(cmp2, {"case_id": f"CASE-{tag}-1",
                    "management_contract_id": c_related,
                    "basis": "同一ケース番号の流用"})

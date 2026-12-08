@@ -464,6 +464,12 @@ h.check("R2E-09 identical resubmission is a true retry: same row, and "
 # the same not-yet-existing case_id; exactly one may succeed.
 cmp_r1 = make_complaint("2026-05-10T01:00:00Z", f"R2E-09r1-{tag}", building=20)
 cmp_r2 = make_complaint("2026-05-10T01:00:00Z", f"R2E-09r2-{tag}", building=20)
+# R4 fixture alignment (S3-R3-07-A, disclosed): the race fixtures
+# record a real occurrence time; the relation is proven at the
+# occurrence, not via the received time.
+for _rc in (cmp_r1, cmp_r2):
+    h.sql("UPDATE complaints SET occurred_at='2026-05-10 00:00:00', "
+          f"occurred_unknown=0 WHERE id={_rc}")
 barrier = threading.Barrier(2)
 results = {}
 

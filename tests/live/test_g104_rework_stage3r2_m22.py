@@ -49,6 +49,32 @@ def ensure_fys():
 ensure_fys()
 
 
+_TERMS_CACHE = {}
+
+
+def terms_for(contract, party):
+    # R4 fixture alignment (disclosed): a real terms document stating
+    # the fixture's six facts (M21 sources for every M22 row).
+    if contract in _TERMS_CACHE:
+        return _TERMS_CACHE[contract]
+    snap = json.dumps(
+        {"owner_party_id": party, "fee_amount": 50000,
+         "business": "維持管理・清掃", "special": "NONE_CONFIRMED",
+         "conclusion_date": "2026-05-01",
+         "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+        sort_keys=True, ensure_ascii=False)
+    h.sql("INSERT INTO contract_terms_versions "
+          "(tenant_id,contract_id,terms_version,terms_snapshot,"
+          "effective_from,effective_to,created_by) "
+          f"VALUES (1,{contract},92,'{h.sql_escape(snap)}',"
+          f"'2025-04-01',NULL,2)")
+    tid = int(h.sql(
+        f"SELECT id FROM contract_terms_versions WHERE contract_id={contract} "
+        "AND terms_version=92"))
+    _TERMS_CACHE[contract] = tid
+    return tid
+
+
 def fixture(label):
     b = h.clone_branch(label)
     p = h.clone_party(label)
@@ -61,9 +87,10 @@ def seed_entry(branch, fy, contract, party, ref):
         "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
         "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, "
         "entry_kind, management_contract_id, owner_party_id, statutory_items, "
-        "source_event_ref, recorded_by) VALUES "
+        "source_event_ref, recorded_by, terms_version_id) VALUES "
         f"(1, {branch}, {fy}, {branch}, {fy}, 'ORIGINAL', {contract}, {party}, "
-        f"'{h.sql_escape(json.dumps(FULL, ensure_ascii=False))}', '{ref}', 3)")
+        f"'{h.sql_escape(json.dumps(FULL, ensure_ascii=False))}', '{ref}', 3, "
+        f"{terms_for(contract, party)})")
 
 
 # CORRECTED CRITERION (S3-R2-01, disclosed): these SUPPLEMENTs record
@@ -80,7 +107,8 @@ def supplement(branch, contract, party, ref, fact_date="2025-08-01"):
                "corrects_entry_id": None, "management_contract_id": contract,
                "owner_party_id": party, "statutory_items": dict(FULL),
                "source_event_ref": ref, "correction_reason": "競合検証用補記",
-               "original_fact_date": fact_date}
+               "original_fact_date": fact_date,
+               "terms_version_id": terms_for(contract, party)}
     exec1.call("POST", f"{G}/book-entries/confirm", payload)
     return finance.call("POST", f"{G}/book-entries", payload)
 
@@ -135,6 +163,7 @@ s, e = finance.call("POST", f"{G}/book-entries", {
     "recorded_branch_id": b, "recorded_fiscal_year": 2026,
     "entry_kind": "ORIGINAL", "management_contract_id": c,
     "owner_party_id": p, "statutory_items": dict(FULL),
+    "terms_version_id": terms_for(c, p),
     "source_event_ref": f"R2T02-{tag}"})
 h.check("M22-T02 PREPARED first: ordinary registration is rejected",
         s >= 400, f"{s} {e}")
@@ -312,6 +341,7 @@ s_e, e = finance.call("POST", f"{G}/book-entries", {
     "recorded_branch_id": b2, "recorded_fiscal_year": 2026,
     "entry_kind": "ORIGINAL", "management_contract_id": c2,
     "owner_party_id": p2, "statutory_items": dict(FULL),
+    "terms_version_id": terms_for(c2, p2),
     "source_event_ref": f"R2T11Y-{tag}"})
 s_c, closed = close(prep["id"])
 h.check("M22-T11 closure of one branch/year does not block registration "

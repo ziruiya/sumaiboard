@@ -122,6 +122,25 @@ def closure_fixture(cleanup):
     tag = f"RW6-FI-{uuid.uuid4().hex[:12]}"
     with connect() as db:
         contract = contract_fixture(db)
+        # R4 fixture alignment (disclosed, continued): the closure
+        # scenario runs on a CLONE of the seed contract (the harness
+        # clone pattern, as in rework_rw6).  The seed contract itself
+        # carries a real unit assignment (サンプル物件 01 / 101) whose
+        # authoritative housing set takes precedence over any terms
+        # snapshot housing in the M21 predicate, so the recorded
+        # housing fact of this fixture (帳簿検証住宅 101号室) can only
+        # be proven on a contract with no assignment record, where
+        # the bound terms document is the housing source (A-3).
+        seed_contract = db.execute(
+            "SELECT * FROM management_contracts WHERE tenant_id=? AND id=?",
+            (TENANT_ID, contract["id"]),
+        ).fetchone()
+        clone_values = {
+            key: value for key, value in dict(seed_contract).items()
+            if key not in ("id", "created_at", "updated_at", "tenant_id")
+        }
+        clone_values["contract_code"] = f"FI-{tag}"[:40]
+        contract_id = add_fixture(db, cleanup, "management_contracts", **clone_values)
         branch = add_fixture(db, cleanup, "branches", branch_code=tag, branch_name=tag)
         year = db.execute(
             "SELECT fiscal_year, end_date FROM fiscal_years WHERE tenant_id=? AND end_date < '2026-11-30' ORDER BY id LIMIT 1",
@@ -147,6 +166,34 @@ def closure_fixture(cleanup):
             (TENANT_ID, contract["owner_party_id"]),
         ).fetchone()["display_name"]
         import json as _json
+        # R4 fixture alignment (disclosed): bind a REAL terms document
+        # stating the six facts recorded in fixture_items (N05) -- the
+        # same alignment the R4 A cluster applied to the neighbour
+        # closure suites and the r4fix single-point fix applied to
+        # rework_rw6.  The entry previously carried
+        # terms_version_id=NULL: no terms document, a bare
+        # source_event_ref tag (no bound conclusion event), no source
+        # confirmation and no gap disposition proved five of its six
+        # items (only the entrustor name was proven, by the owner
+        # party record), and it passed closure only through the
+        # shape-pass compatibility fallback that R4 eliminated
+        # (S3-R3-01/03).  Assertions below are unchanged.
+        terms_snapshot = _json.dumps(
+            {"owner_party_id": contract["owner_party_id"],
+             "fee_amount": 50000, "business": "維持管理",
+             "special": "NONE_CONFIRMED", "conclusion_date": "2026-05-01",
+             "housing": [{"building": "帳簿検証住宅", "unit": "101"}]},
+            ensure_ascii=False)
+        existing_versions = [row["terms_version"] for row in db.execute(
+            "SELECT terms_version FROM contract_terms_versions "
+            "WHERE tenant_id=? AND contract_id=?",
+            (TENANT_ID, contract_id)).fetchall()]
+        terms_version_no = 91 if 91 not in existing_versions else max(existing_versions) + 1
+        terms_id = add_fixture(
+            db, cleanup, "contract_terms_versions", contract_id=contract_id,
+            terms_version=terms_version_no, terms_snapshot=terms_snapshot,
+            effective_from=date(2025, 4, 1), effective_to=None, created_by=2,
+        )
         fixture_items = _json.dumps(
             {"委託者名": owner_name, "締結年月日": "2026-05-01",
              "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理",
@@ -156,8 +203,9 @@ def closure_fixture(cleanup):
             db, cleanup, "statutory_book_entries", recorded_branch_id=branch,
             origin_branch_id=branch, recorded_fiscal_year=fiscal_year,
             origin_fiscal_year=fiscal_year, entry_kind="ORIGINAL",
-            management_contract_id=contract["id"], owner_party_id=contract["owner_party_id"],
+            management_contract_id=contract_id, owner_party_id=contract["owner_party_id"],
             statutory_items=fixture_items, source_event_ref=tag, recorded_by=PREPARER_ID,
+            terms_version_id=terms_id,
         )
         closure_id = add_fixture(
             db, cleanup, "statutory_book_closures", branch_id=branch, fiscal_year=fiscal_year,
