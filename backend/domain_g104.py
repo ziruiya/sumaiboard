@@ -3679,6 +3679,26 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             method == "MEDIA" and event_type == "RECEIPT_CONFIRMED"
         )
 
+    # R5-02 (GPT ruling SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208,
+    # R5-02; disclosure D-R4-3 REJECTED): an INVALIDATE correction
+    # carries a reason category -- JUDGMENT_ERROR (the verifier
+    # misjudged; the evidence itself is sound) or EVIDENCE_ERROR (the
+    # shared evidence itself is discredited). Carrier, zero schema
+    # change: the category is stored as a leading structured token in
+    # the existing reason fact text ("[EVIDENCE_ERROR] <reason>").
+    # A fact whose category cannot be determined (legacy rows written
+    # before this token existed) conservatively derives as
+    # EVIDENCE_ERROR, the wider scope: keeping LEGAL/COMPLETED on
+    # possibly discredited evidence is the unsafe direction.
+    CORRECTION_CATEGORIES = ("EVIDENCE_ERROR", "JUDGMENT_ERROR")
+
+    def _correction_category_of(reason):
+        text = reason if isinstance(reason, str) else ""
+        for category in CORRECTION_CATEGORIES:
+            if text.startswith("[" + category + "]"):
+                return category
+        return "EVIDENCE_ERROR"
+
     def _verified_manual_events(db, delivery, inst, events):
         """The events of this MANUAL_REGISTERED delivery that carry a
         valid PASSED verification binding for THIS delivery and THIS
@@ -3699,6 +3719,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         }
         correction_rows = db.execute(
             """SELECT c.original_verification_id AS orig_id,
+                      c.reason AS c_reason,
                       v.event_id AS ev_id, v.evidence_file_id AS ef_id,
                       v.evidence_sha256 AS e_sha, v.verified_by AS v_by
                FROM manual_verification_corrections c
@@ -3712,20 +3733,35 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         invalidated_verification_ids = {
             int(row["orig_id"]) for row in correction_rows
         }
-        # R4-02 (R3-M13-01): common-evidence classes. An INVALIDATE
-        # whose ground is that the EVIDENCE itself is discredited
-        # taints the whole equivalence class of PASSED records that
-        # share (event, evidence file, evidence hash, verifier) with
-        # the invalidated record: duplicate records over one piece of
-        # evidence are not independent verifications and cannot keep
-        # or restore credibility. Records outside the class (another
-        # event, another evidence file, or another verifier) are
-        # genuinely independent and keep their effect. This is NOT a
-        # "latest FAILED overturns PASSED" rule: FAILED records never
-        # taint anything; only a formal INVALIDATE correction does.
+        # R4-02 (R3-M13-01) as corrected by R5-02 (R4 ruling; D-R4-3
+        # REJECTED): invalidation scope follows the correction's
+        # reason category, because verifier independence is NOT
+        # evidence independence -- a second person reading the same
+        # wrong evidence does not make it true.
+        # - EVIDENCE_ERROR: the shared evidence itself is discredited,
+        #   so EVERY PASSED bound to (event, evidence file, evidence
+        #   hash) falls, whoever verified it; duplicate records over
+        #   one piece of evidence are not independent verifications
+        #   and cannot keep or restore credibility.
+        # - JUDGMENT_ERROR: only the misjudging verifier's own records
+        #   over that evidence fall (event, evidence file, evidence
+        #   hash, verifier); another verifier's judgement over sound
+        #   evidence stands.
+        # Records on a genuinely different evidence basis (another
+        # evidence file / hash) are independent and keep their effect
+        # under either category. This is NOT a "latest FAILED
+        # overturns PASSED" rule: FAILED records never taint
+        # anything; only a formal INVALIDATE correction does.
         tainted_evidence_keys = {
+            (int(row["ev_id"]), int(row["ef_id"]), row["e_sha"])
+            for row in correction_rows
+            if _correction_category_of(row["c_reason"]) == "EVIDENCE_ERROR"
+        }
+        tainted_judgment_keys = {
             (int(row["ev_id"]), int(row["ef_id"]), row["e_sha"],
-             int(row["v_by"])) for row in correction_rows
+             int(row["v_by"]))
+            for row in correction_rows
+            if _correction_category_of(row["c_reason"]) == "JUDGMENT_ERROR"
         }
         verified = []
         for e in events:
@@ -3743,7 +3779,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if int(v["id"]) in invalidated_verification_ids:
                     continue
                 if (int(v["event_id"]), int(v["evidence_file_id"]),
-                        v["evidence_sha256"], int(v["verified_by"]))                         in tainted_evidence_keys:
+                        v["evidence_sha256"]) in tainted_evidence_keys:
+                    continue
+                if (int(v["event_id"]), int(v["evidence_file_id"]),
+                        v["evidence_sha256"], int(v["verified_by"])) \
+                        in tainted_judgment_keys:
                     continue
                 if v["package_hash"] != delivery["package_hash"]:
                     continue
@@ -4575,15 +4615,27 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                  status_code=201)
     def correct_manual_verification(delivery_id: int, verification_id: int,
                                     payload: dict, actor=Depends(manager)):
-        fields = ("correction_effect", "reason", "evidence_file_id")
-        values = body_of(payload, fields, required=fields)
+        fields = ("correction_effect", "reason", "evidence_file_id",
+                  "reason_category")
+        values = body_of(
+            payload, fields,
+            required=("correction_effect", "reason", "evidence_file_id"))
         if values["correction_effect"] != "INVALIDATE":
             invalid("correction_effect は INVALIDATE を指定してください")
         if not _is_int(values["evidence_file_id"]):
             invalid("evidence_file_id は整数で指定してください")
         if not isinstance(values["reason"], str) or not values["reason"].strip():
             invalid("訂正理由を入力してください")
-        reason = values["reason"].strip()
+        # R5-02: the reason category decides the invalidation scope
+        # (see _correction_category_of). It is optional at the API and
+        # defaults to EVIDENCE_ERROR -- the conservative, wider scope --
+        # when omitted; the chosen category is stored as a leading
+        # token in the reason fact text (zero schema change).
+        category = values.get("reason_category") or "EVIDENCE_ERROR"
+        if category not in CORRECTION_CATEGORIES:
+            invalid("reason_category は EVIDENCE_ERROR / JUDGMENT_ERROR "
+                    "のいずれかです")
+        reason = "[" + category + "] " + values["reason"].strip()
 
         def operation(db):
             deliv = get(db, "document_deliveries", delivery_id, lock=True)
@@ -4666,6 +4718,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             correction_rows = db.execute(
                 """SELECT c.original_verification_id AS orig_id,
                           c.delivery_id AS c_delivery_id,
+                          c.reason AS c_reason,
                           v.event_id AS ev_id, v.evidence_file_id AS ef_id,
                           v.evidence_sha256 AS e_sha, v.verified_by AS v_by
                    FROM manual_verification_corrections c
@@ -4678,10 +4731,21 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalidated_ids = {
                 int(row["orig_id"]) for row in correction_rows
             }
+            # R5-02: same category-aware scopes as
+            # _verified_manual_events (EVIDENCE_ERROR taints the
+            # evidence regardless of verifier; JUDGMENT_ERROR taints
+            # only the misjudging verifier's records).
             tainted_evidence_keys = {
+                (int(row["c_delivery_id"]), int(row["ev_id"]),
+                 int(row["ef_id"]), row["e_sha"])
+                for row in correction_rows
+                if _correction_category_of(row["c_reason"]) == "EVIDENCE_ERROR"
+            }
+            tainted_judgment_keys = {
                 (int(row["c_delivery_id"]), int(row["ev_id"]),
                  int(row["ef_id"]), row["e_sha"], int(row["v_by"]))
                 for row in correction_rows
+                if _correction_category_of(row["c_reason"]) == "JUDGMENT_ERROR"
             }
         groups = {}
         for row in rows:
@@ -4690,8 +4754,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if (row["verification_result"] == "PASSED"
                     and int(row["id"]) not in invalidated_ids
                     and (int(row["delivery_id"]), int(row["event_id"]),
+                         int(row["evidence_file_id"]), row["evidence_sha256"])
+                        not in tainted_evidence_keys
+                    and (int(row["delivery_id"]), int(row["event_id"]),
                          int(row["evidence_file_id"]), row["evidence_sha256"],
-                         int(row["verified_by"])) not in tainted_evidence_keys):
+                         int(row["verified_by"])) not in tainted_judgment_keys):
                 passed_ids.append(row["id"])
             elif row["verification_result"] == "FAILED":
                 failed_ids.append(row["id"])

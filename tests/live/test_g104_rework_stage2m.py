@@ -9,6 +9,11 @@ R3-M13-01, P1):
      that equivalence class invalidates the class.
   2. A genuinely independent verification (different event, or a
      different verifier for the same event) keeps its effect.
+     [R5-02 CORRECTION (R4 ruling, D-R4-3 REJECTED): point 2's
+     "different verifier" limb is withdrawn -- verifier independence
+     is not evidence independence. Scope now follows the correction's
+     reason category; see the R4-02-02b correction below and the
+     stage2t suite.]
   3. No "latest FAILED overturns PASSED" shortcut: PASSED/FAILED
      coexistence without a formal correction still only enters the
      manual review queue (R3 behaviour preserved).
@@ -85,11 +90,18 @@ def attempt_of(inst, delivery_id):
     return [a for a in body["attempts"] if a["id"] == delivery_id][0], body
 
 
-def correct(delivery_id, verification_id, *, evf=None, client=None):
+def correct(delivery_id, verification_id, *, evf=None, client=None,
+            category="EVIDENCE_ERROR",
+            reason="証憑自体が別交付のものと判明したため原核査を失効する"):
+    # R5-02: the fixture reason text states the EVIDENCE itself belongs
+    # to another delivery, so the category is declared explicitly as
+    # EVIDENCE_ERROR (the default); judgement-error scenes pass
+    # category="JUDGMENT_ERROR" with a matching reason.
     return post(
         f"/deliveries/{delivery_id}/verifications/{verification_id}/corrections",
         {"correction_effect": "INVALIDATE",
-         "reason": "証憑自体が別交付のものと判明したため原核査を失効する",
+         "reason": reason,
+         "reason_category": category,
          "evidence_file_id": corr_evf if evf is None else evf},
         client=client)
 
@@ -191,7 +203,8 @@ h.check("R4-02-01 fresh duplicate PASSED does NOT restore completion "
 # ---------------------------------------------------------------------------
 # R4-02-02: genuinely independent verifications keep their effect.
 # (a) different event + different evidence file;
-# (b) same event but a DIFFERENT verifier (independent subject).
+# (b) CORRECTED by R5-02 (see below): same event + same evidence but a
+#     DIFFERENT verifier is NOT an independent evidence basis.
 # ---------------------------------------------------------------------------
 evf2a, _ = h.make_stored_file("stage2m-02a")
 evf2b, _ = h.make_stored_file("stage2m-02b")
@@ -221,13 +234,28 @@ h.check("R4-02-02b setup PASSED by two different verifiers on same event",
         s == 201 and s2 == 201
         and int(v2c_mgr["verified_by"]) != int(v2c_exec["verified_by"]),
         repr(((s, v2c_mgr), (s2, v2c_exec))))
-s, _c = correct(d2b["id"], v2c_mgr["id"])
+# R5-02 CORRECTION (GPT ruling SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-
+# 20261208, R5-02; disclosure D-R4-3 REJECTED): as written by R4-02,
+# this scene expected the executive's PASSED to survive because a
+# DIFFERENT verifier produced it. That premise is rejected: both
+# verifiers judged the SAME evidence file, and the correction below
+# is an EVIDENCE_ERROR (the fixture reason states the evidence itself
+# belongs to another delivery) -- a second person reading the same
+# wrong evidence does not make it true. Original expectation
+# (completed=True / LEGAL) -> corrected expectation (completed=False /
+# UNVERIFIED, corrective task produced).
+s, _c = correct(d2b["id"], v2c_mgr["id"], category="EVIDENCE_ERROR")
 h.check("R4-02-02b INVALIDATE of manager's verification succeeds",
         s == 201, repr((s, _c)))
-att, _ = attempt_of(inst2b, d2b["id"])
-h.check("R4-02-02b other verifier's independent PASSED keeps completion",
-        att["completed"] is True and att["legality_assessment"] == "LEGAL",
-        repr(att))
+att, status2b = attempt_of(inst2b, d2b["id"])
+h.check("R4-02-02b CORRECTED (R5-02, D-R4-3 REJECTED): EVIDENCE_ERROR "
+        "taints the other verifier's PASSED on the same evidence -- "
+        "delivery must NOT stay LEGAL/COMPLETED",
+        att["completed"] is False and att["legality_assessment"] == "UNVERIFIED"
+        and status2b["delivered"] is False, repr(att))
+h.check("R4-02-02b CORRECTED (R5-02): corrective task produced after "
+        "evidence-class collapse",
+        len(tasks_for(d2b["id"])) >= 1, repr(tasks_for(d2b["id"])))
 
 # ---------------------------------------------------------------------------
 # R4-02-03: judgement-error corrections keep R3 behaviour, and a later
@@ -247,7 +275,8 @@ h.check("R4-02-03 later FAILED does NOT overturn PASSED (no auto-override)",
 q_ids, _q = queue_event_ids()
 h.check("R4-02-03 PASSED/FAILED conflict enters manual review queue",
         int(ev3["id"]) in q_ids, repr(q_ids))
-s, _c = correct(d3["id"], v3["id"])
+s, _c = correct(d3["id"], v3["id"], category="JUDGMENT_ERROR",
+                reason="核査担当者の判断誤りのため原核査を失効する")
 h.check("R4-02-03 formal INVALIDATE (judgement error) succeeds", s == 201,
         repr((s, _c)))
 att, status3 = attempt_of(inst3, d3["id"])

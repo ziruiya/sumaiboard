@@ -79,8 +79,12 @@ def attempt_of(inst, delivery_id):
 
 
 def correct(delivery_id, verification_id, *, client=None, **overrides):
+    # R5-02: the fixture reason states the evidence itself belongs to
+    # another delivery, so the category is declared explicitly as
+    # EVIDENCE_ERROR.
     payload = {"correction_effect": "INVALIDATE",
                "reason": "証憑が別交付のものと判明したため原核査を失效する",
+               "reason_category": "EVIDENCE_ERROR",
                "evidence_file_id": corr_evf}
     payload.update(overrides)
     return post(f"/deliveries/{delivery_id}/verifications/{verification_id}/corrections",
@@ -185,23 +189,49 @@ h.check("M13-02 historical PASSED and FAILED rows are both preserved",
 
 # ---------------------------------------------------------------------------
 # M13-03: INVALIDATE of one PASSED leaves completion intact when another
-# independent valid PASSED exists for the same event.
+# independent valid PASSED exists.
 # R4-02 DISCLOSURE (R3 ruling R3-M13-01): as originally written, both
 # PASSED records were created by the SAME verifier over the SAME event
 # and SAME evidence file -- under the R3 ruling that is one common-
 # evidence class, not two independent verifications, and INVALIDATE of
-# one now correctly collapses both (see stage2m R4-02-01). The second
-# verification below is therefore recorded by a DIFFERENT verifier
-# (executive), which is what makes it genuinely independent; the
-# assertions themselves are unchanged in strength.
+# one now correctly collapses both (see stage2m R4-02-01).
+# R5-02 CORRECTION (GPT ruling SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-
+# 20261208, R5-02; disclosure D-R4-3 REJECTED): the R4-02 repair of
+# this scene made the second PASSED "independent" merely by using a
+# DIFFERENT verifier (executive) over the SAME evidence file. That
+# premise is rejected -- verifier independence is not evidence
+# independence. The scene is therefore rebuilt so the surviving PASSED
+# rests on a genuinely independent EVIDENCE basis: a second event
+# carrying its own evidence file. The correction below is an
+# EVIDENCE_ERROR against the first basis only. Assertions (independent
+# PASSED keeps completion; no corrective task) are unchanged.
 # ---------------------------------------------------------------------------
-inst3, d3, evs3, evf3 = make_delivery("M13-03")
-ev3 = evs3[0]
-s, v3a = verify(d3["id"], ev3["id"], evf3, "PASSED")
-s2, v3b = verify(d3["id"], ev3["id"], evf3, "PASSED", client=executive)
-h.check("M13-03 setup two independent PASSED verifications",
+party3, contract3 = clone_pair("M13-03")
+inst3 = h.create_and_issue_doc(manager, executive, EXPLANATION,
+                               expl_ver_id, contract3, party3)
+evf3a, _ = h.make_stored_file("stage2g-M13-03-a")
+evf3b, _ = h.make_stored_file("stage2g-M13-03-b")
+s, d3 = post("/deliveries/register-manual", {
+    "instance_id": inst3["id"], "method": "PAPER_MAIL",
+    "destination_snapshot": {"party_id": party3, "address": "郵送先"},
+    "execution_idempotency_key": unique_key("manual"),
+    "occurred_at": OCC1,
+    "events": [
+        {"event_type": "DELIVERED_BASIS", "occurred_at": OCC1,
+         "evidence_file_id": evf3a},
+        {"event_type": "DELIVERED_BASIS", "occurred_at": OCC1,
+         "evidence_file_id": evf3b},
+    ],
+})
+assert s == 201, (s, d3)
+evs3 = d3["events"]
+ev3a, ev3b = evs3[0], evs3[1]
+s, v3a = verify(d3["id"], ev3a["id"], evf3a, "PASSED")
+s2, v3b = verify(d3["id"], ev3b["id"], evf3b, "PASSED", client=executive)
+h.check("M13-03 setup two PASSED verifications on independent evidence "
+        "bases (different event + different evidence file)",
         s == 201 and s2 == 201 and v3a["id"] != v3b["id"]
-        and int(v3a["verified_by"]) != int(v3b["verified_by"]),
+        and int(v3a["evidence_file_id"]) != int(v3b["evidence_file_id"]),
         repr(((s, v3a), (s2, v3b))))
 s, _c = correct(d3["id"], v3a["id"])
 h.check("M13-03 INVALIDATE of first PASSED succeeds", s == 201, repr((s, _c)))
