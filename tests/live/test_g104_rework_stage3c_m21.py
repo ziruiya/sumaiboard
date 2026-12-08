@@ -23,7 +23,7 @@ G = h.G104
 tag = uuid.uuid4().hex[:6]
 
 FULL = {
-    "委託者名": "検証委託者",
+    "委託者名": "帳簿検証委託者",
     "締結年月日": "2026-05-01",
     "対象住宅": "検証住宅 101号室",
     "受託業務内容": "維持管理・清掃",
@@ -86,12 +86,16 @@ for field in FIELDS:
     h.check(f"S3C-M21 UNKNOWN does not qualify an ordinary entry: {field}",
             s >= 400, f"{s} {e}")
 
-# Historical inheritance: conclusion date may be explicitly UNKNOWN.
+# CORRECTED CRITERION (S3-R1-11, disclosed): a caller-chosen HISTORICAL:
+# prefix on the ordinary registration path must NOT obtain the UNKNOWN
+# conclusion-date exception; the exception belongs only to the genuine
+# historical-inheritance context. This case previously expected 201 and
+# is corrected to the rejection side.
 items = dict(FULL)
 items["締結年月日"] = {"value_status": "UNKNOWN"}
 s, e = attempt(items, f"HISTORICAL:S3C21-{tag}")
-h.check("S3C-M21 historical inheritance may carry an explicit UNKNOWN conclusion date",
-        s == 201, f"{s} {e}")
+h.check("S3C-M21 a caller-chosen HISTORICAL: prefix does not obtain the UNKNOWN conclusion-date exception",
+        s >= 400, f"{s} {e}")
 s, e = attempt(items, f"S3C21-NOTHIST-{tag}")
 h.check("S3C-M21 UNKNOWN conclusion date on a non-historical path is rejected",
         s >= 400, f"{s} {e}")

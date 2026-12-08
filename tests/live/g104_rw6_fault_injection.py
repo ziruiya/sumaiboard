@@ -92,8 +92,20 @@ def draft_fixture(cleanup):
         version = add_fixture(
             db, cleanup, "document_template_versions", template_id=template, version_no=1,
             body_definition=domain.canonical_json(body),
-            content_hash=domain.canonical_sha256(body),
+            # Fixture-fact alignment: the stored content hash must be
+            # the product template-version hash (Gate DC-15 recomputes
+            # template_version_content_hash over body/layout/legal
+            # refs); a bare canonical hash of the body no longer
+            # matches after the Stage-2 template-hash normalisation.
+            content_hash=domain.template_version_content_hash(body, "", {}),
             legal_source_refs="{}", planned_from=date(2000, 1, 1), status="ACTIVE",
+            # Fixture-fact alignment: an ACTIVE version that is meant to
+            # be applicable must carry its actual application period
+            # (Gate 1 / DC-14 requires actual_from); the previous
+            # fixture omitted it and FI-1/FI-2 failed at the gate on
+            # both the Stage-3 baseline and this candidate (pre-existing
+            # fixture drift, not a product regression).
+            actual_from=date(2000, 1, 1),
         )
         return add_fixture(
             db, cleanup, "document_instances", document_type="OPERATIONAL",
@@ -126,12 +138,26 @@ def closure_fixture(cleanup):
                         start_date=date(2025, 4, 1), end_date=end)
             year = dict(fiscal_year=2025, end_date=end)
         fiscal_year = year["fiscal_year"]
+        # Fixture-fact alignment (S3-R1-11 / D-S3-2a): the recorded
+        # entrustor name must be the actual entrustor fact of the
+        # fixture contract's owner party, so the M21 source-consistency
+        # revalidation at closure binds to a real fact.
+        owner_name = db.execute(
+            "SELECT display_name FROM parties WHERE tenant_id=? AND id=?",
+            (TENANT_ID, contract["owner_party_id"]),
+        ).fetchone()["display_name"]
+        import json as _json
+        fixture_items = _json.dumps(
+            {"委託者名": owner_name, "締結年月日": "2026-05-01",
+             "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理",
+             "報酬の額": 50000, "特約・参考事項": "NONE_CONFIRMED"},
+            ensure_ascii=False)
         entry_id = add_fixture(
             db, cleanup, "statutory_book_entries", recorded_branch_id=branch,
             origin_branch_id=branch, recorded_fiscal_year=fiscal_year,
             origin_fiscal_year=fiscal_year, entry_kind="ORIGINAL",
             management_contract_id=contract["id"], owner_party_id=contract["owner_party_id"],
-            statutory_items='{"委託者名": "帳簿検証委託者", "締結年月日": "2026-05-01", "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理", "報酬の額": 50000, "特約・参考事項": "NONE_CONFIRMED"}', source_event_ref=tag, recorded_by=PREPARER_ID,
+            statutory_items=fixture_items, source_event_ref=tag, recorded_by=PREPARER_ID,
         )
         closure_id = add_fixture(
             db, cleanup, "statutory_book_closures", branch_id=branch, fiscal_year=fiscal_year,

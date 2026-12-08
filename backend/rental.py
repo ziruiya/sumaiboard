@@ -7009,11 +7009,23 @@ def register_rental_routes(app, connect, require_actor, audit):
         audit(db, actor.user_id, f"rental.{table}.created", table, row_id, note)
         return get(db, table, row_id)
 
-    def _complaint_report_impacts_rental(db, actor, complaint_row, resolved_at):
-        """FIX-E (COV04-M06, old path): an old-path resolution is a
-        fact change consumed by issued reports; record the same
-        persistent CORRECTION_CANDIDATE disposition the new path
-        records (audit-chain carrier, read by the g104 endpoint)."""
+    def _record_rental_impacts(db, actor, complaint_row, *,
+                               impact_key, operation, spans):
+        """S3-R1-08: old-path fact changes are detected by the SAME
+        single impact core as the new path
+        (backend.domain_g104.record_complaint_report_impacts_core);
+        the former second detector in this module is deleted. The
+        audit writer binds the core to this transaction with the
+        same audit-event shape the g104 endpoint reads back."""
+        from backend import domain_g104 as _g104
+
+        def write_audit(note, ref):
+            audit(db, actor.user_id, "g104.complaints.report_impact",
+                  "complaints", complaint_row["id"],
+                  json.dumps({"result": "SUCCEEDED", "ref": ref,
+                              "note": json.dumps(note, ensure_ascii=False)},
+                             ensure_ascii=False))
+
         contract_ids = set()
         if complaint_row["management_contract_id"] is not None:
             contract_ids.add(int(complaint_row["management_contract_id"]))
@@ -7023,60 +7035,29 @@ def register_rental_routes(app, connect, require_actor, audit):
             (TENANT_ID, complaint_row["id"]),
         ).fetchall():
             contract_ids.add(int(link["management_contract_id"]))
-        if not contract_ids:
-            return
-        fact_date = resolved_at.replace(tzinfo=timezone.utc).astimezone(JST).date()
-        seen = set()
-        for row in db.execute(
-            """SELECT reason FROM audit_events
-               WHERE action='g104.complaints.report_impact'
-                 AND object_type='complaints' AND object_id=?""",
-            (complaint_row["id"],),
-        ).fetchall():
-            try:
-                detail = json.loads(row["reason"] or "{}")
-                note = json.loads(detail.get("note") or "{}")
-            except (ValueError, AttributeError):
-                continue
-            if isinstance(note, dict) and note.get("instance_id") is not None:
-                seen.add((int(note["instance_id"]), note.get("operation")))
-        for cid in sorted(contract_ids):
-            for rep in db.execute(
-                """SELECT id, subject_refs FROM document_instances
-                   WHERE tenant_id=? AND management_contract_id=?
-                     AND document_type IN ('PERIODIC_REPORT', 'FINAL_REPORT')
-                     AND status='ISSUED'""",
-                (TENANT_ID, cid),
-            ).fetchall():
-                try:
-                    srefs = json.loads(rep["subject_refs"] or "{}")
-                except ValueError:
-                    srefs = {}
-                if not isinstance(srefs, dict):
-                    continue
-                try:
-                    rs = date.fromisoformat(str(srefs.get("period_start")))
-                    re_ = date.fromisoformat(str(srefs.get("period_end")))
-                except (TypeError, ValueError):
-                    continue
-                if not (rs <= fact_date <= re_):
-                    continue
-                if (int(rep["id"]), "ACTION_RESOLVED") in seen:
-                    continue
-                note = {
-                    "disposition": "CORRECTION_CANDIDATE",
-                    "instance_id": int(rep["id"]),
-                    "contract_id": cid,
-                    "period_start": rs.isoformat(),
-                    "period_end": re_.isoformat(),
-                    "operation": "ACTION_RESOLVED",
-                }
-                audit(db, actor.user_id, "g104.complaints.report_impact",
-                      "complaints", complaint_row["id"],
-                      json.dumps({"result": "SUCCEEDED",
-                                  "ref": f"instance:{rep['id']}",
-                                  "note": json.dumps(note, ensure_ascii=False)},
-                                 ensure_ascii=False))
+        return _g104.record_complaint_report_impacts_core(
+            db, TENANT_ID, int(complaint_row["id"]),
+            impact_key=impact_key, operation=operation,
+            contract_ids=contract_ids, spans=spans,
+            write_audit=write_audit,
+        )
+
+    def _rental_derive(db, complaint_id):
+        """S3-R1-06: the old path derives complaint state through
+        the same single core as the new path."""
+        from backend import domain_g104 as _g104
+        actions = db.execute(
+            """SELECT * FROM complaint_actions
+               WHERE tenant_id=? AND complaint_id=? ORDER BY id""",
+            (TENANT_ID, complaint_id),
+        ).fetchall()
+        return _g104.derive_complaint_status(actions)
+
+    def _rental_occ_date(row):
+        if row["occurred_unknown"] == 1 or row["occurred_at"] is None:
+            return None
+        return row["occurred_at"].replace(
+            tzinfo=timezone.utc).astimezone(JST).date()
 
     def create_work_order_record(db, actor, values, complaint):
         if complaint is not None:
@@ -7271,15 +7252,24 @@ def register_rental_routes(app, connect, require_actor, audit):
             ), row)
             change_case(db, actor, "complaints", row, "create-work-order",
                         {"status": "IN_PROGRESS"}, f" / 修繕 {order['id']}")
-            # FIX-E (COV04-M01): handling start is an action fact too.
-            insert(db, actor, "complaint_actions", dict(
+            # FIX-E (COV04-M01) + S3-R1-08: handling start is an
+            # action fact too, and it goes through the single
+            # impact core like every other fact change.
+            act_at = datetime.now(timezone.utc)
+            act_id = insert(db, actor, "complaint_actions", dict(
                 complaint_id=row_id,
                 action_type="INVESTIGATION",
-                occurred_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                occurred_at=act_at.replace(tzinfo=None),
                 occurred_unknown=0,
                 actor=actor.user_id,
                 summary="対応開始（修繕化）",
             ))
+            act_d = act_at.astimezone(JST).date()
+            _record_rental_impacts(
+                db, actor, row, impact_key=f"action:{act_id}",
+                operation="ACTION_INVESTIGATION",
+                spans=[(_rental_occ_date(row), None), (act_d, act_d)],
+            )
             return order
 
         return write(operation)
@@ -7321,34 +7311,60 @@ def register_rental_routes(app, connect, require_actor, audit):
                     data.get("resolution_summary"), str) else ""
                 values = case_data("complaints", dict(data, resolution_summary=summary),
                                    "resolution_summary", "resolution_summary")
-                values["resolved_at"] = datetime.now(timezone.utc).replace(tzinfo=None)
-                if values["resolved_at"] < row["received_at"]:
+                resolved_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+                if resolved_dt < row["received_at"]:
                     invalid("解決日時は受付日時以後にしてください")
             else:
                 values = fields("complaints", data, ())
-            result = change_case(db, actor, "complaints", row, action, dict(values, status=target))
-            # FIX-E (COV04-M01): old-path status changes append the
-            # same authoritative action facts the new path consumes.
+                resolved_dt = None
+            # S3-R1-06: ONE write discipline for both paths -- the
+            # authoritative action fact is appended FIRST, the
+            # derived state is recomputed by the single core, and
+            # only the resulting projection (operational status per
+            # the explicit mapping + resolved_at from the same valid
+            # fact set) is written to the complaints row. The old
+            # order (direct status write, then an action append that
+            # nothing re-derived from) is gone.
+            act_id = None
+            act_d = None
             if action == "start":
-                insert(db, actor, "complaint_actions", dict(
+                act_at = datetime.now(timezone.utc)
+                act_id = insert(db, actor, "complaint_actions", dict(
                     complaint_id=row_id,
                     action_type="INVESTIGATION",
-                    occurred_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                    occurred_at=act_at.replace(tzinfo=None),
                     occurred_unknown=0,
                     actor=actor.user_id,
                     summary="対応開始（旧画面）",
                 ))
+                act_d = act_at.astimezone(JST).date()
             elif action == "resolve":
-                insert(db, actor, "complaint_actions", dict(
+                act_id = insert(db, actor, "complaint_actions", dict(
                     complaint_id=row_id,
                     action_type="RESOLVED",
-                    occurred_at=values["resolved_at"],
+                    occurred_at=resolved_dt,
                     occurred_unknown=0,
                     actor=actor.user_id,
                     summary=values.get("resolution_summary") or "解決（旧画面）",
                 ))
-                _complaint_report_impacts_rental(
-                    db, actor, row, values["resolved_at"])
+                act_d = resolved_dt.replace(
+                    tzinfo=timezone.utc).astimezone(JST).date()
+            (derived_status, _latest, derived_resolved_at,
+             _state_change) = _rental_derive(db, row_id)
+            if action == "resolve":
+                values["resolved_at"] = derived_resolved_at
+            result = change_case(db, actor, "complaints", row, action,
+                                 dict(values, status=target))
+            if act_id is not None:
+                res_d = (derived_resolved_at.replace(
+                    tzinfo=timezone.utc).astimezone(JST).date()
+                    if derived_resolved_at is not None else None)
+                _record_rental_impacts(
+                    db, actor, row, impact_key=f"action:{act_id}",
+                    operation=("ACTION_RESOLVED" if action == "resolve"
+                               else "ACTION_INVESTIGATION"),
+                    spans=[(_rental_occ_date(row), res_d), (act_d, act_d)],
+                )
             return result
 
         return write(operation)

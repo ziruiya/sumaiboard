@@ -24,7 +24,7 @@ G = h.G104
 tag = uuid.uuid4().hex[:6]
 
 FULL = {
-    "委託者名": "検証委託者",
+    "委託者名": "帳簿検証委託者",
     "締結年月日": "2026-05-01",
     "対象住宅": "検証住宅 101号室",
     "受託業務内容": "維持管理・清掃",
@@ -86,8 +86,13 @@ h.check("S3C-M06 final closure before fiscal year end (2027-03-31) is rejected a
         s_c >= 400 and prep6_now["status"] == "PREPARED",
         f"close={s_c} {closed6} now={prep6_now.get('status')}")
 s, e = post_entry(original(b6, 2026, c6, p6, f"S3C06-AFTER-{tag}"))
-h.check("S3C-M06 normal registration rights survive the rejected early closure",
-        s == 201, f"{s} {e}")
+# CORRECTED CRITERION (S3-R1-05, disclosed): the closure above is
+# PREPARED, and the frozen specification forbids ordinary registration
+# after PREPARED. The previous version of this check asserted that
+# normal registration rights survive -- that premise contradicted the
+# frozen specification and is corrected to the rejection side.
+h.check("S3C-M06 ordinary registration after PREPARED is frozen (corrected criterion)",
+        s >= 400, f"{s} {e}")
 
 # An ended year (FY2025, ended 2026-03-31) closes normally.
 b6b = h.clone_branch("S3C06B")
@@ -136,6 +141,10 @@ b7 = h.clone_branch("S3C07")
 p7 = h.clone_party("S3C07")
 c7a = h.clone_contract("S3C07A", owner_party_id=p7)
 c7b = h.clone_contract("S3C07B", owner_party_id=p7)
+# Fixture-fact alignment (S3-R1-03): the disposed contracts are facts of
+# branch b7 x FY2025, so bind them to that attribution explicitly.
+h.sql(f"UPDATE management_contracts SET branch_id={b7}, "
+      f"start_date='2025-06-01', end_date=NULL WHERE id IN ({c7a}, {c7b})")
 s_d, disp7 = finance.call("POST", f"{G}/gap-dispositions", {
     "branch_id": b7, "fiscal_year": 2025, "fact_ref": f"CONTRACT:{c7b}",
     "gap_reason": "検証用", "supplement_plan": "補記予定"})
@@ -183,6 +192,10 @@ h.check("S3C-M07 duplicate disposition for the same fact is rejected",
 b11 = h.clone_branch("S3C11")
 p11 = h.clone_party("S3C11")
 c11 = h.clone_contract("S3C11", owner_party_id=p11)
+# Fixture-fact alignment (S3-R1-03): bind the contract to the branch x
+# year its gap disposition belongs to.
+h.sql(f"UPDATE management_contracts SET branch_id={b11}, "
+      f"start_date='2025-06-01', end_date=NULL WHERE id={c11}")
 s_d, disp11 = finance.call("POST", f"{G}/gap-dispositions", {
     "branch_id": b11, "fiscal_year": 2025, "fact_ref": f"CONTRACT:{c11}",
     "gap_reason": "検証用", "supplement_plan": "補記予定"})

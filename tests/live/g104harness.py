@@ -239,7 +239,11 @@ def clone_party(tag, template_party_id=2):
     code = f"G104-P-{tag}-{uuid.uuid4().hex[:6]}"
     return clone_row("parties", template_party_id, {
         "party_code": f"'{sql_escape(code)}'",
-        "display_name": f"'{sql_escape(code)}'",
+        # R2 (S3-R1-11) fixture alignment: cloned parties are the
+        # verification entrustor; their display_name is the entrustor
+        # name the statutory-book fixtures record, so the M21
+        # source-consistency predicate binds to a real fact.
+        "display_name": "'帳簿検証委託者'",
     }, f"party_code='{sql_escape(code)}'")
 
 
