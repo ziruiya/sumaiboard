@@ -2396,6 +2396,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         "template_title", "rendered_scope",
                     )
                     _gen_snapshot = generation.get("content_snapshot")
+                    # R5-06-A: fact-date IDENTITY against the value
+                    # bound into subject_refs at registration (and
+                    # covered by the second-confirmation approval
+                    # hash), not only interval legality (the interval
+                    # re-check below is kept as the legality layer).
+                    _bound_fact_date = (
+                        source_refs.get("fact_date")
+                        if isinstance(source_refs, dict) else None)
+                    try:
+                        _fact_date_same = (
+                            _bound_fact_date is not None
+                            and _as_date(generation.get("fact_date")) is not None
+                            and _as_date(generation.get("fact_date"))
+                                == _as_date(_bound_fact_date))
+                    except Exception:
+                        _fact_date_same = False
                     _gen_ok = (
                         all(f in generation for f in _v2_fields)
                         and isinstance(_gen_snapshot, dict)
@@ -2411,6 +2427,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             == generation.get("statistics_as_of")
                         and bool(generation.get("statistics_as_of"))
                         and bool(generation.get("fact_date"))
+                        and _fact_date_same
                     )
                     if _gen_ok:
                         _phys_path = (
@@ -2841,8 +2858,30 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 # the fixed scope and must not claim template title
                 # participation it did not perform.
                 mismatch("固定レンダラー様式の rendered_scope／テンプレート申告が一致しません")
+            # R5-06-A (STAGE0-M07, GPT ruling
+            # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): the
+            # generation fact_date is a provenance-identity field of
+            # the v2 binding. It must be persisted into subject_refs
+            # here, at registration, so the second-confirmation
+            # approval hash (which covers subject_refs) binds it and
+            # ISSUE Gate 6 can verify IDENTITY against it -- before
+            # R5-06 registration persisted only source_refs /
+            # statistics_as_of and Gate 6 checked the fact date for
+            # legality (template interval) only, so a fact date moved
+            # inside the interval still issued. The field audit of the
+            # v2 binding found fact_date to be the sole
+            # provenance-identity field in that state; every other v2
+            # field was already identity-bound (see Gate 6).
+            gen_fact_date = event.get("fact_date")
+            if not gen_fact_date:
+                mismatch("生成事実日がバインドされていません")
+            try:
+                _as_date(gen_fact_date)
+            except Exception:
+                mismatch("生成事実日がバインドされていません")
             subject_refs["source_refs"] = gen_source_refs
             subject_refs["statistics_as_of"] = gen_statistics_as_of
+            subject_refs["fact_date"] = gen_fact_date
             bound_snapshot = gen_snapshot
             if existing is not None:
                 saved = _instance_view(existing)

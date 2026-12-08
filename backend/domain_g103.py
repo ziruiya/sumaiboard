@@ -11307,11 +11307,36 @@ def register_g103_routes(app, connect, require_actor, audit,
         # gets NO entry, so Gate 2 still blocks the issue -- coverage is
         # never fabricated here and never supplied by the registration
         # caller (registration stores this bound snapshot verbatim).
+        # R5-06-B (STAGE0-M07, GPT ruling
+        # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): the row ->
+        # item mapping is explicit about row structure, and a value
+        # counts as SET only when it carries a fact:
+        #   * label -> value pairs come ONLY from pair rows of
+        #     exactly two columns (the fixed renderer's label/value
+        #     form). A multi-column detail row (e.g. one month row of
+        #     the annual summary) is never read as label -> value
+        #     from its first two cells -- its first cell is a period,
+        #     not an item label, and which column would be "the
+        #     value" is ambiguous, so the row is refused, not guessed.
+        #   * wide totals rows keep their explicit structure (row
+        #     length == header length, totals label in the first
+        #     cell, columns keyed by the header labels).
+        #   * a value is SET only when it is not None and, for
+        #     strings, strip() is non-empty; empty / whitespace-only
+        #     rendered values never enter the item set.
+        def _value_is_set(v):
+            if v is None:
+                return False
+            if isinstance(v, str):
+                return v.strip() != ""
+            return True
+
         _label_values = {}
         for _row in rows or []:
-            if (isinstance(_row, (list, tuple)) and len(_row) >= 2
+            if (isinstance(_row, (list, tuple)) and len(_row) == 2
                     and isinstance(_row[0], str)
-                    and _row[0] not in _label_values):
+                    and _row[0] not in _label_values
+                    and _value_is_set(_row[1])):
                 _label_values[_row[0]] = _row[1]
         if headers and rows:
             for _row in rows:
@@ -11320,7 +11345,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                         and _row[0] in ("年合計", "合計")):
                     for _j, _hdr in enumerate(headers):
                         if (isinstance(_hdr, str) and _j >= 1
-                                and _hdr not in _label_values):
+                                and _hdr not in _label_values
+                                and _value_is_set(_row[_j])):
                             _label_values[_hdr] = _row[_j]
         _derived_items = {}
         try:
@@ -11339,7 +11365,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                     continue
                 for _cand in (_it.get("label"), _it.get("item_key")):
                     if (_cand in _label_values
-                            and _label_values[_cand] is not None):
+                            and _value_is_set(_label_values[_cand])):
                         _derived_items[_it["item_key"]] = {
                             "value_state": "SET",
                             "value": _label_values[_cand],
