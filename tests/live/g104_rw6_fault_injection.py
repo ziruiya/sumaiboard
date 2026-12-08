@@ -112,21 +112,26 @@ def closure_fixture(cleanup):
         contract = contract_fixture(db)
         branch = add_fixture(db, cleanup, "branches", branch_code=tag, branch_name=tag)
         year = db.execute(
-            "SELECT fiscal_year, end_date FROM fiscal_years WHERE tenant_id=? ORDER BY id LIMIT 1",
+            "SELECT fiscal_year, end_date FROM fiscal_years WHERE tenant_id=? AND end_date < '2026-11-30' ORDER BY id LIMIT 1",
             (TENANT_ID,),
         ).fetchone()
         if year is None:
-            end = date(2027, 3, 31)
-            add_fixture(db, cleanup, "fiscal_years", fiscal_year=2026,
-                        start_date=date(2026, 4, 1), end_date=end)
-            year = dict(fiscal_year=2026, end_date=end)
+            year = db.execute(
+                "SELECT fiscal_year, end_date FROM fiscal_years WHERE tenant_id=? ORDER BY id LIMIT 1",
+                (TENANT_ID,),
+            ).fetchone()
+        if year is None:
+            end = date(2026, 3, 31)
+            add_fixture(db, cleanup, "fiscal_years", fiscal_year=2025,
+                        start_date=date(2025, 4, 1), end_date=end)
+            year = dict(fiscal_year=2025, end_date=end)
         fiscal_year = year["fiscal_year"]
         entry_id = add_fixture(
             db, cleanup, "statutory_book_entries", recorded_branch_id=branch,
             origin_branch_id=branch, recorded_fiscal_year=fiscal_year,
             origin_fiscal_year=fiscal_year, entry_kind="ORIGINAL",
             management_contract_id=contract["id"], owner_party_id=contract["owner_party_id"],
-            statutory_items='{"fee": "5%"}', source_event_ref=tag, recorded_by=PREPARER_ID,
+            statutory_items='{"委託者名": "帳簿検証委託者", "締結年月日": "2026-05-01", "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理", "報酬の額": 50000, "特約・参考事項": "NONE_CONFIRMED"}', source_event_ref=tag, recorded_by=PREPARER_ID,
         )
         closure_id = add_fixture(
             db, cleanup, "statutory_book_closures", branch_id=branch, fiscal_year=fiscal_year,

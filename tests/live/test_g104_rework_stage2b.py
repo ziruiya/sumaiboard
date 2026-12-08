@@ -271,7 +271,11 @@ def book_and_complaints():
                                    end_date="2027-03-31"))
     orig = dict(entry_kind="ORIGINAL", management_contract_id=contract, owner_party_id=party,
                 recorded_branch_id=branch, recorded_fiscal_year=2026,
-                statutory_items={"fee": "5%"}, source_event_ref=tag())
+                statutory_items={
+                    "委託者名": "帳簿検証委託者", "締結年月日": "2026-05-01",
+                    "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理",
+                    "報酬の額": 50000, "特約・参考事項": "NONE_CONFIRMED",
+                }, source_event_ref=tag())
     path = "/book-entries"
     foreign_tv, _, _ = terms(foreign, former_owner)
     post(path, dict(orig, owner_party_id=former_owner), 422, "owner_party_id", client=finance)
@@ -314,7 +318,8 @@ def book_and_complaints():
         post(path, item, 422, "役員確認", client=finance)
         post(path + "/confirm", item, 200, client=executive)
         post(path, item, 422, "別の役員確認", client=executive)
-        post(path, dict(item, statutory_items={"fee": "99%"}), 422, "役員確認", client=finance)
+        post(path, dict(item, statutory_items=dict(
+            item["statutory_items"], 報酬の額=99999)), 422, "役員確認", client=finance)
         post(path, item, client=finance)
 
     status, complaint = manager.call("POST", "/api/rental/complaints", {

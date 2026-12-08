@@ -3,6 +3,7 @@ Fiscal years, DC-28, DC-29, DC-08, DC-31, S2-22/23/24, DC-30,
 DC-03, DC-32, DC-33, S2-26, S2-27, DC-34, DC-10/DC-35, DC-40,
 DC-02/DC-24/DC-25/DC-26, DC-27, DC-04.
 """
+import json
 import os
 import sys
 import threading
@@ -16,6 +17,17 @@ h.guard_environment()
 exec1 = h.guest()   # user 4, executive
 manager = h.demo(2) # user 2, manager (SM-03)
 finance = h.demo(3) # user 3, hq_finance (FN-01)
+
+# S3C fixture alignment (STAGE0-M21): statutory_items now carry the six
+# statutory fields; the checks below are unchanged in shape and count.
+FULL_ITEMS = {
+    "委託者名": "帳簿検証委託者",
+    "締結年月日": "2026-05-01",
+    "対象住宅": "帳簿検証住宅 101号室",
+    "受託業務内容": "維持管理",
+    "報酬の額": 50000,
+    "特約・参考事項": "NONE_CONFIRMED",
+}
 
 _, _, rep_ver_id = h.ensure_active_template(manager, exec1, "PERIODIC_REPORT")
 _, _, fin_rep_ver_id = h.ensure_active_template(manager, exec1, "FINAL_REPORT")
@@ -48,6 +60,16 @@ if 2027 not in existing_fy_nums:
 else:
     h.check("FY-01b fiscal_year 2027 present", True)
 
+if 2025 not in existing_fy_nums:
+    # Setup only (no check added): the ended FY2025 hosts the closure
+    # scenarios re-anchored by COV03-M06 / COV09-M04.
+    s25, fy25 = manager.call("POST", f"{h.G104}/fiscal-years", {
+        "fiscal_year": 2025,
+        "start_date": "2025-04-01",
+        "end_date": "2026-03-31",
+    })
+    assert s25 == 201, (s25, fy25)
+
 s_ov, b_ov = manager.call("POST", f"{h.G104}/fiscal-years", {
     "fiscal_year": 2098,
     "start_date": "2026-06-01",
@@ -75,7 +97,7 @@ s, e28 = finance.call("POST", f"{h.G104}/book-entries", {
     "entry_kind": "ORIGINAL",
     "management_contract_id": c28,
     "owner_party_id": p28,
-    "statutory_items": {"fee": "5%", "scope": "維持管理"},
+    "statutory_items": dict(FULL_ITEMS),
     "source_event_ref": f"ORIG-DC28-{uuid.uuid4().hex[:8]}",
 })
 assert s == 201, (s, e28)
@@ -102,7 +124,7 @@ s_tr, e_tr = finance.call("POST", f"{h.G104}/book-entries", {
     "entry_kind": "ORIGINAL",
     "management_contract_id": c28,
     "owner_party_id": p28,
-    "statutory_items": {"fee": "5%", "transferred_from": b28},
+    "statutory_items": dict(FULL_ITEMS, transferred_from=b28),
     "source_event_ref": xfer_ref,
 })
 _, rows_all_br = finance.call("GET", f"{h.G104}/book-entries?management_contract_id={c28}")
@@ -121,10 +143,24 @@ assert s_ps == 201, (s_ps, cl_self)
 s_cs, b_cs = exec1.call("POST", f"{h.G104}/book-closures/{cl_self['id']}/close", {})
 h.check("BK-SELF-CLOSE preparer == closer rejected (422)", s_cs == 422, f"{s_cs} {b_cs}")
 
-# DC-08: prepare (finance) -> close (exec1) -> original_set_hash -> SUPPLEMENT in 2027 with origin 2026
+# DC-08: prepare (finance) -> close (exec1) -> original_set_hash -> SUPPLEMENT in 2026 with origin 2025
+# S3C re-anchor (COV03-M06/COV09-M04): final closure requires an ENDED
+# fiscal year, so this scenario runs on FY2025; its ORIGINAL row is
+# seeded directly (ORIGINAL writes into an ended year are forbidden by
+# the Sec.9.2 boundary rule). Early closure of FY2026 is now a negative
+# case in test_g104_rework_stage3c_closure.py.
+seed_ref = f"SEED-DC08-{uuid.uuid4().hex[:8]}"
+h.sql(
+    "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
+    "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, entry_kind, "
+    "management_contract_id, owner_party_id, statutory_items, "
+    "source_event_ref, recorded_by) VALUES "
+    f"(1, {b28}, 2025, {b28}, 2025, 'ORIGINAL', {c28}, {p28}, "
+    f"'{h.sql_escape(json.dumps(FULL_ITEMS, ensure_ascii=False))}', "
+    f"'{seed_ref}', 3)")
 s_prep, cl26 = finance.call("POST", f"{h.G104}/book-closures/prepare", {
     "branch_id": b28,
-    "fiscal_year": 2026,
+    "fiscal_year": 2025,
 })
 assert s_prep == 201, (s_prep, cl26)
 s_cl, cl26_closed = exec1.call("POST", f"{h.G104}/book-closures/{cl26['id']}/close", {})
@@ -139,32 +175,32 @@ h.check("DC-08a close 2026 succeeds with original_set_hash and export",
 # DC-08b / DC-31: SUPPLEMENT OMISSION without corrects_entry_id succeeds; fabricating ORIGINAL in closed year rejected
 supplement_payload = {
     "recorded_branch_id": b28,
-    "recorded_fiscal_year": 2027,
+    "recorded_fiscal_year": 2026,
     "origin_branch_id": b28,
-    "origin_fiscal_year": 2026,
+    "origin_fiscal_year": 2025,
     "entry_kind": "SUPPLEMENT",
     "supplement_kind": "OMISSION",
     "corrects_entry_id": None,
     "management_contract_id": c28,
     "owner_party_id": p28,
-    "statutory_items": {"note": "2026年度計上漏れ補記"},
+    "statutory_items": dict(FULL_ITEMS),
     "source_event_ref": f"SUPP-DC08-{uuid.uuid4().hex[:8]}",
     "correction_reason": "期末締め後の計上漏れ判明",
-    "original_fact_date": "2026-10-15",
+    "original_fact_date": "2025-10-15",
 }
 exec1.call("POST", f"{h.G104}/book-entries/confirm", supplement_payload)
 s_sup, e_sup = finance.call("POST", f"{h.G104}/book-entries", supplement_payload)
 _, cl26_recheck = finance.call("GET", f"{h.G104}/book-closures/{cl26['id']}")
 _, origin_2026 = finance.call(
-    "GET", f"{h.G104}/book-entries?branch_id={b28}&fiscal_year=2026&include_origin_view=true",
+    "GET", f"{h.G104}/book-entries?branch_id={b28}&fiscal_year=2025&include_origin_view=true",
 )
 s_fab, b_fab = finance.call("POST", f"{h.G104}/book-entries", {
     "recorded_branch_id": b28,
-    "recorded_fiscal_year": 2026,
+    "recorded_fiscal_year": 2025,
     "entry_kind": "ORIGINAL",
     "management_contract_id": c28,
     "owner_party_id": p28,
-    "statutory_items": {"fee": "99%"},
+    "statutory_items": dict(FULL_ITEMS, 報酬の額=99999),
     "source_event_ref": f"FAB-DC31-{uuid.uuid4().hex[:8]}",
 })
 h.check("DC-08b/DC-31 SUPPLEMENT OMISSION preserves original_set_hash, visible in origin view; closed-year ORIGINAL rejected",
@@ -182,7 +218,7 @@ correction1_payload = {
     "corrects_entry_id": e28["id"],
     "management_contract_id": c28,
     "owner_party_id": p28,
-    "statutory_items": {"fee": "5.5%"},
+    "statutory_items": dict(FULL_ITEMS, 報酬の額=55000),
     "source_event_ref": f"CORR1-{uuid.uuid4().hex[:8]}",
     "correction_reason": "第1回訂正",
     "correction_event_ref": f"CEV1-{uuid.uuid4().hex[:8]}",
@@ -196,7 +232,7 @@ correction2_payload = {
     "corrects_entry_id": e28["id"],
     "management_contract_id": c28,
     "owner_party_id": p28,
-    "statutory_items": {"fee": "5.8%"},
+    "statutory_items": dict(FULL_ITEMS, 報酬の額=58000),
     "source_event_ref": f"CORR2-{uuid.uuid4().hex[:8]}",
     "correction_reason": "第2回訂正",
     "correction_event_ref": f"CEV2-{uuid.uuid4().hex[:8]}",
@@ -214,19 +250,17 @@ h.check("S2-22/23/24 multiple CORRECTIONs of same entry coexist with seq 1, 2",
 b30 = h.clone_branch("DC30")
 p30 = h.clone_party("DC30")
 c30 = h.clone_contract("DC30", owner_party_id=p30)
-s_i30, _ = finance.call("POST", f"{h.G104}/book-entries", {
-    "recorded_branch_id": b30,
-    "recorded_fiscal_year": 2026,
-    "entry_kind": "ORIGINAL",
-    "management_contract_id": c30,
-    "owner_party_id": p30,
-    "statutory_items": {"fee": "5%"},
-    "source_event_ref": f"INIT-DC30-{uuid.uuid4().hex[:8]}",
-})
-assert s_i30 == 201
+h.sql(
+    "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
+    "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, entry_kind, "
+    "management_contract_id, owner_party_id, statutory_items, "
+    "source_event_ref, recorded_by) VALUES "
+    f"(1, {b30}, 2025, {b30}, 2025, 'ORIGINAL', {c30}, {p30}, "
+    f"'{h.sql_escape(json.dumps(FULL_ITEMS, ensure_ascii=False))}', "
+    f"'INIT-DC30-{uuid.uuid4().hex[:8]}', 3)")
 s_p30, cl30 = finance.call("POST", f"{h.G104}/book-closures/prepare", {
     "branch_id": b30,
-    "fiscal_year": 2026,
+    "fiscal_year": 2025,
 })
 assert s_p30 == 201
 
@@ -245,11 +279,11 @@ def _inserter_30():
     for i in range(10):
         st, bd = fn.call("POST", f"{h.G104}/book-entries", {
             "recorded_branch_id": b30,
-            "recorded_fiscal_year": 2026,
+            "recorded_fiscal_year": 2025,
             "entry_kind": "ORIGINAL",
             "management_contract_id": c30,
             "owner_party_id": p30,
-            "statutory_items": {"fee": "5%", "seq": i},
+            "statutory_items": dict(FULL_ITEMS, seq=i),
             "source_event_ref": f"RACE-DC30-{i}-{uuid.uuid4().hex[:8]}",
         })
         ins_res30.append((st, bd))
@@ -263,18 +297,18 @@ tc2.join()
 
 s_after30, _ = finance.call("POST", f"{h.G104}/book-entries", {
     "recorded_branch_id": b30,
-    "recorded_fiscal_year": 2026,
+    "recorded_fiscal_year": 2025,
     "entry_kind": "ORIGINAL",
     "management_contract_id": c30,
     "owner_party_id": p30,
-    "statutory_items": {"fee": "5%"},
+    "statutory_items": dict(FULL_ITEMS),
     "source_event_ref": f"POST-DC30-{uuid.uuid4().hex[:8]}",
 })
 late_orig = int(h.sql(f"""
     SELECT COUNT(*) FROM statutory_book_entries e
     JOIN statutory_book_closures c ON c.id={cl30['id']}
     WHERE e.tenant_id=1 AND e.recorded_branch_id={b30}
-      AND e.recorded_fiscal_year=2026 AND e.entry_kind='ORIGINAL'
+      AND e.recorded_fiscal_year=2025 AND e.entry_kind='ORIGINAL'
       AND e.created_at > c.updated_at
 """))
 h.check("DC-30 concurrent book close vs ORIGINAL inserts: no ORIGINAL inserted after close",
@@ -282,7 +316,7 @@ h.check("DC-30 concurrent book close vs ORIGINAL inserts: no ORIGINAL inserted a
         and close_res30[0][1]["status"] == "CLOSED"
         and s_after30 == 409
         and late_orig == 0
-        and all(st in (201, 409) for st, _ in ins_res30),
+        and all(st in (409, 422) for st, _ in ins_res30),
         f"close={close_res30[0][0]} post={s_after30} late={late_orig} statuses={[r[0] for r in ins_res30]}")
 
 # ---------------------------------------------------------------------------

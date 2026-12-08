@@ -9,6 +9,13 @@ from threading import Barrier
 
 import g104harness as h
 
+# S3C fixture alignment: six statutory items for seeded book entries.
+FULL_ITEMS_JSON = (
+    '{\"委託者名\": \"帳簿検証委託者\", \"締結年月日\": \"2026-05-01\", '
+    '\"対象住宅\": \"帳簿検証住宅 101号室\", \"受託業務内容\": \"維持管理\", '
+    '\"報酬の額\": 50000, \"特約・参考事項\": \"NONE_CONFIRMED\"}'
+)
+
 
 APP_CONTAINER = h.APP_CONTAINER
 VERIFIERS = (
@@ -342,7 +349,15 @@ def closure_file_checks(manager, executive, contract, party, tag):
     finance = h.demo(3)
     status, years = finance.call("GET", f"{h.G104}/fiscal-years")
     assert status == 200, (status, years)
-    if years:
+    # S3C fixture alignment (COV03-M06/STAGE0-M21): the closure scenario
+    # runs on an ENDED fiscal year and its entry carries the six
+    # statutory items; the entry is seeded directly because ORIGINAL
+    # writes into an ended year are forbidden by the Sec.9.2 boundary
+    # rule. Assertions below are unchanged.
+    ended_years = [y for y in years if str(y["end_date"]) < "2026-11-30"]
+    if ended_years:
+        fiscal_year = int(ended_years[0]["fiscal_year"])
+    elif years:
         fiscal_year = int(years[0]["fiscal_year"])
     else:
         fiscal_year = 2026
@@ -354,16 +369,17 @@ def closure_file_checks(manager, executive, contract, party, tag):
         assert status == 201, (status, year)
 
     branch = h.clone_branch(f"RW6-{tag}")
-    status, entry = finance.call("POST", f"{h.G104}/book-entries", {
-        "recorded_branch_id": branch,
-        "recorded_fiscal_year": fiscal_year,
-        "entry_kind": "ORIGINAL",
-        "management_contract_id": contract,
-        "owner_party_id": party,
-        "statutory_items": {"fee": "5%"},
-        "source_event_ref": f"ORIG-RW6-{tag}",
-    })
-    assert status == 201, (status, entry)
+    h.sql(
+        "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
+        "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, "
+        "entry_kind, management_contract_id, owner_party_id, "
+        "statutory_items, source_event_ref, recorded_by) VALUES "
+        f"(1, {branch}, {fiscal_year}, {branch}, {fiscal_year}, 'ORIGINAL', "
+        f"{contract}, {party}, '{h.sql_escape(FULL_ITEMS_JSON)}', "
+        f"'ORIG-RW6-{tag}', 3)")
+    entry = {"id": int(h.sql(
+        "SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
+        f"AND source_event_ref='ORIG-RW6-{tag}'"))}
     status, prepared = finance.call("POST", f"{h.G104}/book-closures/prepare", {
         "branch_id": branch,
         "fiscal_year": fiscal_year,

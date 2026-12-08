@@ -178,7 +178,11 @@ h.check("M27-09 book fixture conclusion event accepted (JST fact date)",
 if s_ev == 201:
     supp = dict(entry_kind="SUPPLEMENT", supplement_kind="OMISSION",
                 management_contract_id=c_i, owner_party_id=p_i,
-                terms_version_id=tv_i, statutory_items={"fee": "5%"},
+                terms_version_id=tv_i, statutory_items={
+                    "委託者名": "帳簿検証委託者", "締結年月日": "2026-05-01",
+                    "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理",
+                    "報酬の額": 50000, "特約・参考事項": "NONE_CONFIRMED",
+                },
                 source_event_ref=f"CONCL:{ev['id']}",
                 correction_reason="Omitted record",
                 recorded_branch_id=branch, recorded_fiscal_year=2026)

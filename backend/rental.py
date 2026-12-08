@@ -7009,6 +7009,75 @@ def register_rental_routes(app, connect, require_actor, audit):
         audit(db, actor.user_id, f"rental.{table}.created", table, row_id, note)
         return get(db, table, row_id)
 
+    def _complaint_report_impacts_rental(db, actor, complaint_row, resolved_at):
+        """FIX-E (COV04-M06, old path): an old-path resolution is a
+        fact change consumed by issued reports; record the same
+        persistent CORRECTION_CANDIDATE disposition the new path
+        records (audit-chain carrier, read by the g104 endpoint)."""
+        contract_ids = set()
+        if complaint_row["management_contract_id"] is not None:
+            contract_ids.add(int(complaint_row["management_contract_id"]))
+        for link in db.execute(
+            """SELECT management_contract_id FROM complaint_case_links
+               WHERE tenant_id=? AND complaint_id=?""",
+            (TENANT_ID, complaint_row["id"]),
+        ).fetchall():
+            contract_ids.add(int(link["management_contract_id"]))
+        if not contract_ids:
+            return
+        fact_date = resolved_at.replace(tzinfo=timezone.utc).astimezone(JST).date()
+        seen = set()
+        for row in db.execute(
+            """SELECT reason FROM audit_events
+               WHERE action='g104.complaints.report_impact'
+                 AND object_type='complaints' AND object_id=?""",
+            (complaint_row["id"],),
+        ).fetchall():
+            try:
+                detail = json.loads(row["reason"] or "{}")
+                note = json.loads(detail.get("note") or "{}")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(note, dict) and note.get("instance_id") is not None:
+                seen.add((int(note["instance_id"]), note.get("operation")))
+        for cid in sorted(contract_ids):
+            for rep in db.execute(
+                """SELECT id, subject_refs FROM document_instances
+                   WHERE tenant_id=? AND management_contract_id=?
+                     AND document_type IN ('PERIODIC_REPORT', 'FINAL_REPORT')
+                     AND status='ISSUED'""",
+                (TENANT_ID, cid),
+            ).fetchall():
+                try:
+                    srefs = json.loads(rep["subject_refs"] or "{}")
+                except ValueError:
+                    srefs = {}
+                if not isinstance(srefs, dict):
+                    continue
+                try:
+                    rs = date.fromisoformat(str(srefs.get("period_start")))
+                    re_ = date.fromisoformat(str(srefs.get("period_end")))
+                except (TypeError, ValueError):
+                    continue
+                if not (rs <= fact_date <= re_):
+                    continue
+                if (int(rep["id"]), "ACTION_RESOLVED") in seen:
+                    continue
+                note = {
+                    "disposition": "CORRECTION_CANDIDATE",
+                    "instance_id": int(rep["id"]),
+                    "contract_id": cid,
+                    "period_start": rs.isoformat(),
+                    "period_end": re_.isoformat(),
+                    "operation": "ACTION_RESOLVED",
+                }
+                audit(db, actor.user_id, "g104.complaints.report_impact",
+                      "complaints", complaint_row["id"],
+                      json.dumps({"result": "SUCCEEDED",
+                                  "ref": f"instance:{rep['id']}",
+                                  "note": json.dumps(note, ensure_ascii=False)},
+                                 ensure_ascii=False))
+
     def create_work_order_record(db, actor, values, complaint):
         if complaint is not None:
             if linked_work_order(db, complaint["id"]):
@@ -7060,9 +7129,23 @@ def register_rental_routes(app, connect, require_actor, audit):
         def operation(db):
             validate_refs(db, "complaints", values)
             check_location(db, values)
-            return insert_case(db, actor, "complaints", dict(
+            row = insert_case(db, actor, "complaints", dict(
                 values, complaint_code=f"CMP-{uuid.uuid4().hex}", status="OPEN",
             ))
+            # FIX-E (COV04-M01): the old creation path writes the same
+            # authoritative action fact as every other path -- a
+            # RECEIVED entry in complaint_actions, in the same
+            # transaction. complaints.status/received_at alone are no
+            # longer a second truth.
+            insert(db, actor, "complaint_actions", dict(
+                complaint_id=row["id"],
+                action_type="RECEIVED",
+                occurred_at=values.get("received_at"),
+                occurred_unknown=0,
+                actor=values.get("assigned_user_id") or actor.user_id,
+                summary=values.get("description") or "苦情受付",
+            ))
+            return row
 
         return write(operation)
 
@@ -7188,6 +7271,15 @@ def register_rental_routes(app, connect, require_actor, audit):
             ), row)
             change_case(db, actor, "complaints", row, "create-work-order",
                         {"status": "IN_PROGRESS"}, f" / 修繕 {order['id']}")
+            # FIX-E (COV04-M01): handling start is an action fact too.
+            insert(db, actor, "complaint_actions", dict(
+                complaint_id=row_id,
+                action_type="INVESTIGATION",
+                occurred_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                occurred_unknown=0,
+                actor=actor.user_id,
+                summary="対応開始（修繕化）",
+            ))
             return order
 
         return write(operation)
@@ -7197,6 +7289,26 @@ def register_rental_routes(app, connect, require_actor, audit):
         if action not in complaint_actions:
             raise HTTPException(404, "指定された苦情操作が見つかりません")
         source, target = complaint_actions[action]
+        # FIX-E (COV04-M15): resolving/closing a complaint changes the
+        # statutory derived status; the old path enforces the same
+        # manager discipline as the new path. Other staff roles keep
+        # reception/start, but cannot effect this fact change here.
+        if action in ("resolve", "close"):
+            normalized = {
+                "store_manager": "manager", "administrator": "executive",
+                "hq_staff": "hq_finance", "finance": "hq_finance",
+            }.get(actor.account_role, actor.account_role)
+            if normalized not in ("manager", "executive"):
+                with connect() as audit_db:
+                    audit(audit_db, actor.user_id,
+                          "rental.complaints.transition.rejected",
+                          "complaints", row_id,
+                          json.dumps({"result": "REJECTED",
+                                      "reason": "role gate: manager/executive required",
+                                      "action": action}, ensure_ascii=False),
+                          result="REJECTED",
+                          error_code="RENTAL_COMPLAINTS_TRANSITION_REJECTED")
+                raise HTTPException(403, "苦情の解決・終了は管理者権限が必要です")
 
         def operation(db):
             row = get(db, "complaints", row_id, lock=True)
@@ -7214,7 +7326,30 @@ def register_rental_routes(app, connect, require_actor, audit):
                     invalid("解決日時は受付日時以後にしてください")
             else:
                 values = fields("complaints", data, ())
-            return change_case(db, actor, "complaints", row, action, dict(values, status=target))
+            result = change_case(db, actor, "complaints", row, action, dict(values, status=target))
+            # FIX-E (COV04-M01): old-path status changes append the
+            # same authoritative action facts the new path consumes.
+            if action == "start":
+                insert(db, actor, "complaint_actions", dict(
+                    complaint_id=row_id,
+                    action_type="INVESTIGATION",
+                    occurred_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                    occurred_unknown=0,
+                    actor=actor.user_id,
+                    summary="対応開始（旧画面）",
+                ))
+            elif action == "resolve":
+                insert(db, actor, "complaint_actions", dict(
+                    complaint_id=row_id,
+                    action_type="RESOLVED",
+                    occurred_at=values["resolved_at"],
+                    occurred_unknown=0,
+                    actor=actor.user_id,
+                    summary=values.get("resolution_summary") or "解決（旧画面）",
+                ))
+                _complaint_report_impacts_rental(
+                    db, actor, row, values["resolved_at"])
+            return result
 
         return write(operation)
 
