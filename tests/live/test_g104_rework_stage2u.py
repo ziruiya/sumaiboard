@@ -253,5 +253,81 @@ h.check("R5-03-B LEGITIMATE does NOT substitute for outcome=COMPLETED "
         ready(contract_b, "2026-12-20T00:00:00Z") is False,
         repr(ready(contract_b, "2026-12-20T00:00:00Z")))
 
+# ---------------------------------------------------------------------------
+# R5-04-A: the unified predicate verifies the governed version
+# qualification DIRECTLY at the fact time. A legacy COMPLETED record
+# whose fact time (2026-10-20) has no covering CONFIRMED version --
+# and for which NO correction task was ever generated and NO review
+# exists -- must not qualify.
+# ---------------------------------------------------------------------------
+inst_c, contract_c, party_c = make_instance("R504-A", CHANGE, chg_ver)
+d_c = manual_delivery(inst_c, party_c, "2026-10-20T09:00:00Z")
+legacy_c = legacy_completed(inst_c, party_c, d_c["id"],
+                            "2026-10-20 10:00:00")
+h.check("R5-04-A legacy COMPLETED record with no covering CONFIRMED "
+        "version at its fact time and no correction task / review "
+        "does NOT qualify (predicate checks lq_status_at directly)",
+        ready(contract_c, "2026-11-25T00:00:00Z") is False,
+        repr(ready(contract_c, "2026-11-25T00:00:00Z")))
+
+# Guard + priority: for a genuinely COMPLETED, understanding-confirmed
+# record, a LEGITIMATE review cures ONLY the qualification dimension,
+# so the same shape of legacy record WITH a LEGITIMATE review does
+# qualify (the review resolves its interval's qualification dispute).
+inst_e, contract_e, party_e = make_instance("R504-A-guard", CHANGE,
+                                            chg_ver)
+d_e = manual_delivery(inst_e, party_e, "2026-10-22T09:00:00Z")
+legacy_e = legacy_completed(inst_e, party_e, d_e["id"],
+                            "2026-10-22 10:00:00")
+h.check("R5-04-A guard: the same legacy COMPLETED record does not "
+        "qualify before any review",
+        ready(contract_e, "2026-11-25T00:00:00Z") is False,
+        repr(ready(contract_e, "2026-11-25T00:00:00Z")))
+s, b = review("LQ-02", legacy_e, "LEGITIMATE")
+h.check("R5-04-A guard: LEGITIMATE review of the legacy COMPLETED "
+        "record is registered", s == 201, repr((s, b)))
+h.check("R5-04-A guard: LEGITIMATE cures the qualification dimension "
+        "for a COMPLETED + understanding-confirmed record (READY)",
+        ready(contract_e, "2026-11-25T00:00:00Z") is True,
+        repr(ready(contract_e, "2026-11-25T00:00:00Z")))
+
+# ---------------------------------------------------------------------------
+# R5-04-B: historical-review registration must physically verify the
+# evidence file (ACTIVE + physical bytes SHA256 == registered hash),
+# the same standard as the correction entry (R4-02).
+# ---------------------------------------------------------------------------
+inst_d, _cd, party_d = make_instance("R504-B", CHANGE, chg_ver)
+s, inc_d1 = explain(inst_d, party_d, "2026-12-12T10:00:00Z",
+                    outcome="INCOMPLETE")
+assert s == 201, (s, inc_d1)
+bad_status_file, _ = h.make_stored_file("stage2u-evidence-inactive")
+h.sql("UPDATE stored_files SET status='DELETED' "
+      f"WHERE id={int(bad_status_file)}")
+s, b = review("LQ-02", inc_d1["id"], "LEGITIMATE",
+              evidence_file_id=bad_status_file)
+h.check("R5-04-B1 historical review with a non-ACTIVE evidence file "
+        "is rejected (physical verification, as for corrections)",
+        is_client_error(s), repr((s, b)))
+
+s, inc_d2 = explain(inst_d, party_d, "2026-12-13T10:00:00Z",
+                    outcome="INCOMPLETE")
+assert s == 201, (s, inc_d2)
+bad_hash_file, _ = h.make_stored_file("stage2u-evidence-badhash")
+h.sql("UPDATE stored_files SET sha256='" + "0" * 64 + "' "
+      f"WHERE id={int(bad_hash_file)}")
+s, b = review("LQ-02", inc_d2["id"], "LEGITIMATE",
+              evidence_file_id=bad_hash_file)
+h.check("R5-04-B2 historical review whose evidence file's physical "
+        "bytes do not hash to the registered sha256 is rejected",
+        is_client_error(s), repr((s, b)))
+
+s, inc_d3 = explain(inst_d, party_d, "2026-12-14T10:00:00Z",
+                    outcome="INCOMPLETE")
+assert s == 201, (s, inc_d3)
+s, b = review("LQ-02", inc_d3["id"], "LEGITIMATE")
+h.check("R5-04-B guard: historical review with a genuine ACTIVE, "
+        "hash-matching evidence file still registers",
+        s == 201, repr((s, b)))
+
 
 h.finish()

@@ -1321,7 +1321,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchone()
             if existing is not None:
                 conflict("この説明記録の履歴審査は既に登録されています")
-            evidence = lq_evidence_file(db, values["evidence_file_id"])
+            # R5-04-B (STAGE0-M20, GPT ruling
+            # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): the
+            # historical-review entry applies the SAME physical
+            # evidence verification as the correction entry (R4-02):
+            # the stored file must be ACTIVE and its physical bytes
+            # must hash to the registered sha256. Reading registered
+            # metadata alone is not verification.
+            evidence = _require_physical_evidence(
+                lq_evidence_file(db, values["evidence_file_id"]))
             review_id = insert(db, actor, "legal_confirmation_historical_reviews", dict(
                 lq_id=lq_id,
                 explanation_record_id=explanation["id"],
@@ -5703,6 +5711,54 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         parties = {contract[column] for column in RECIPIENT_ROLE_MAP["STATUTORY_EXPLANATION"]}
         return None not in parties and all(exemption_valid_at(db, party_id, when) for party_id in parties)
 
+    def _lq_correction_covers_fact(db, lq_id, record):
+        # R5-04-A: does an original-determination-error correction
+        # interval cover this record's fact? A DATE fact denotes the
+        # whole JST natural day, so any overlap with the day voids it;
+        # a DATETIME fact is voided when the correction covers its
+        # instant.
+        fact_dt = _expl_fact_dt(record)
+        if fact_dt is None:
+            return False
+        if record["ended_on"] is not None:
+            day_start = fact_dt
+            day_end = day_start + timedelta(days=1)
+            row = db.execute(
+                """SELECT id FROM legal_confirmation_corrections
+                   WHERE tenant_id=? AND lq_id=?
+                     AND (affected_from IS NULL OR affected_from < ?)
+                     AND (affected_to IS NULL OR affected_to > ?)
+                   LIMIT 1""",
+                (TENANT_ID, lq_id, day_end, day_start),
+            ).fetchone()
+            return row is not None
+        return _lq_correction_covering(db, lq_id, fact_dt) is not None
+
+    def _lq_confirmed_for_fact(db, lq_id, record):
+        # R5-04-A (STAGE0-M20, GPT ruling
+        # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): direct
+        # fact-time qualification -- the version effective at the
+        # fact's own time must be CONFIRMED and cover the fact (for a
+        # DATE fact, the whole JST natural day, mirroring the
+        # completion gate in create_explanation). lq_status_at is
+        # already correction-aware for instant facts.
+        fact_dt = _expl_fact_dt(record)
+        if fact_dt is None:
+            return False
+        if record["ended_on"] is not None:
+            day_start = fact_dt
+            day_end = day_start + timedelta(days=1)
+            version = lq_version_at(db, lq_id, day_start)
+            if version is None or version["status"] != "CONFIRMED":
+                return False
+            eff_to = version["effective_to"]
+            if isinstance(eff_to, str):
+                eff_to = _check_datetime(eff_to, "effective_to")
+            if eff_to is not None and eff_to < day_end:
+                return False
+            return not _lq_correction_covers_fact(db, lq_id, record)
+        return lq_status_at(db, lq_id, fact_dt)[0] == "CONFIRMED"
+
     def _explanation_and_delivery_at(db, inst, fact_filter):
         records = db.execute(
             """SELECT * FROM explanation_records
@@ -5754,6 +5810,28 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 and record["understanding_confirmed"]
             ):
                 continue
+            # R5-04-A: governed explanations must ALSO pass the direct
+            # fact-time qualification check (lq_status_at semantics).
+            # Neither a missing correction task (the correction scan
+            # never generated one) nor the absence of a historical
+            # version covering the fact may bypass it. A LEGITIMATE
+            # historical review cures ONLY this qualification
+            # dimension -- and only when the fact does not fall inside
+            # a correction interval (a corrected interval stays void
+            # even with a review). This is the single consumption
+            # point: expl-ready, expl-compliant and report-valid all
+            # reach qualification through this predicate.
+            governed_lq = None
+            for cand_lq, cand_gov in LQ_GOVERNED.items():
+                if (record["method"] == cand_gov[0]
+                        and inst["document_type"] == cand_gov[1]):
+                    governed_lq = cand_lq
+                    break
+            if governed_lq is not None and not _lq_confirmed_for_fact(
+                    db, governed_lq, record):
+                if not (legitimised and not _lq_correction_covers_fact(
+                        db, governed_lq, record)):
+                    continue
             if not fact_filter(record["ended_at"] or record["ended_on"]):
                 continue
             if not _explanation_confirmations_valid(record):
