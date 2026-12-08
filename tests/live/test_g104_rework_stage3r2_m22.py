@@ -66,6 +66,13 @@ def seed_entry(branch, fy, contract, party, ref):
         f"'{h.sql_escape(json.dumps(FULL, ensure_ascii=False))}', '{ref}', 3)")
 
 
+# CORRECTED CRITERION (S3-R2-01, disclosed): these SUPPLEMENTs record
+# into the ended FY2025 ONLY inside that branch x year PREPARED
+# gap-discharge window (prepare() runs before every race below) --
+# the lawful special supplement path.  Directly specifying an ended
+# recorded year WITHOUT a PREPARED closure is rejected by the product
+# (proven in test_g104_rework_stage3r3_book.py); this suite no longer
+# relies on the unrestricted form.
 def supplement(branch, contract, party, ref, fact_date="2025-08-01"):
     payload = {"recorded_branch_id": branch, "recorded_fiscal_year": 2025,
                "origin_branch_id": branch, "origin_fiscal_year": 2025,

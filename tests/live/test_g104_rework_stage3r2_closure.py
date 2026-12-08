@@ -98,7 +98,12 @@ h.sql(f"UPDATE management_contracts SET branch_id={b2}, "
       f"start_date='2025-04-01', end_date=NULL WHERE id={c2}")
 ev1 = make_event(c2, "2025-05-01T00:00:00Z")
 ev2 = make_event(c2, "2025-09-01T00:00:00Z")
-seed_entry(b2, 2025, c2, p2, f"CONCL:{ev1}")
+# FIXTURE ALIGNMENT (S3-R2-03 item 6, disclosed): the seeded row is
+# bound to ev1 (fact date 2025-05-01); its recorded conclusion date
+# must not postdate the fact it records -- closure revalidation now
+# applies the same trusted fact date as registration.
+seed_entry(b2, 2025, c2, p2, f"CONCL:{ev1}",
+           items=dict(FULL, 締結年月日="2025-05-01"))
 s_p, prep2 = prepare(b2, 2025)
 s_c, closed2 = close(prep2["id"])
 h.check("S3-R1-02 closure is blocked when one of several recordable events "
@@ -171,10 +176,12 @@ p4a = h.clone_party("R2C04A")
 p4b = h.clone_party("R2C04B")
 c4 = h.clone_contract("R2C04", owner_party_id=p4a)
 tv1 = make_terms(c4, {"owner_party_id": p4a, "fee_amount": 50000,
-                      "business": "維持管理", "special": "NONE_CONFIRMED"},
+                      "business": "維持管理", "special": "NONE_CONFIRMED",
+                      "conclusion_date": "2026-05-01"},
                  "2026-04-01", "2026-12-31", 1)
 tv2 = make_terms(c4, {"owner_party_id": p4b, "fee_amount": 60000,
-                      "business": "維持管理・清掃", "special": "特約X"},
+                      "business": "維持管理・清掃", "special": "特約X",
+                      "conclusion_date": "2026-05-01"},
                  "2027-01-01", None, 2)
 prev_items = {"委託者名": "帳簿検証委託者", "締結年月日": "2026-05-01",
               "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理",
@@ -242,22 +249,55 @@ assert s_d == 201, (s_d, disp5)
 s_f, fin = finance.call("POST", f"{G}/gap-dispositions/{disp5['id']}/final",
                         {"final_disposition_basis": "R2検証用最終処置"})
 assert s_f == 200 and fin["disposition_status"] == "FINAL_DISPOSITION", (s_f, fin)
+# S3-R2-04 TEST-CRITERION CORRECTION (disclosed): the R2 version of
+# this check accepted a basis-only reopen.  The Stage-3 R2 signoff
+# rejected basis-only as insufficient proof of a LAWFUL reopen
+# (S3-R1-05 residual), so the check now exercises the strict lawful
+# flow: basis-only is refused, an executive reopen-confirm over the
+# same content plus a physically verified evidence file is required,
+# and only then does the reopen succeed.
+ev_id, _ev_hash = h.make_stored_file("reopen-evidence")
 s_r, reopened = finance.call(
     "POST", f"{G}/gap-dispositions/{disp5['id']}/reopen",
-    {"reopen_basis": "新たな補記事実が判明したため再開"})
+    {"reopen_basis": "新たな補記事実が判明したため再開",
+     "reopen_evidence_file_id": ev_id})
+h.check("S3-R2-04 a basis-only reopen (no executive confirmation) is "
+        "refused",
+        s_r >= 400 and reopened is not None, f"{s_r} {reopened}")
+s_rc, conf = exec1.call(
+    "POST", f"{G}/gap-dispositions/{disp5['id']}/reopen-confirm",
+    {"reopen_basis": "新たな補記事実が判明したため再開",
+     "reopen_evidence_file_id": ev_id})
+assert s_rc == 200, (s_rc, conf)
+s_r, reopened = finance.call(
+    "POST", f"{G}/gap-dispositions/{disp5['id']}/reopen",
+    {"reopen_basis": "新たな補記事実が判明したため再開",
+     "reopen_evidence_file_id": ev_id})
 h.check("S3-R1-05 a FINAL_DISPOSITION gap may be lawfully reopened before "
         "the closure is CLOSED",
         s_r == 200 and reopened.get("disposition_status") == "PENDING_SUPPLEMENT",
         f"{s_r} {reopened}")
+prev_ok = False
+rows = h.sql(
+    "SELECT reason FROM audit_events WHERE action="
+    "'g104.gap_dispositions.reopen' AND object_id=" + str(disp5["id"])
+    + " ORDER BY id DESC LIMIT 1")
+prev_ok = "R2検証用最終処置" in rows and "previous_final_disposition" in rows
+h.check("S3-R2-04 the reopen audit preserves the previous final "
+        "disposition basis snapshot (historical traceability)",
+        prev_ok, rows[:200])
 s_f, fin = finance.call("POST", f"{G}/gap-dispositions/{disp5['id']}/final",
                         {"final_disposition_basis": "再処置"})
 assert s_f == 200, (s_f, fin)
 s_p, prep5b = prepare(b5b, 2025)
 s_c, closed5b = close(prep5b["id"])
 assert s_c == 200 and closed5b["status"] == "CLOSED", (s_c, closed5b)
+s_rc, conf = exec1.call(
+    "POST", f"{G}/gap-dispositions/{disp5['id']}/reopen-confirm",
+    {"reopen_basis": "閉鎖後の再開試行", "reopen_evidence_file_id": ev_id})
 s_r, reopened = finance.call(
     "POST", f"{G}/gap-dispositions/{disp5['id']}/reopen",
-    {"reopen_basis": "閉鎖後の再開試行"})
+    {"reopen_basis": "閉鎖後の再開試行", "reopen_evidence_file_id": ev_id})
 h.check("S3-R1-05 a gap of a CLOSED closure may not be reopened "
         "(original closed set stays frozen)",
         s_r >= 400, f"{s_r} {reopened}")

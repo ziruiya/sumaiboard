@@ -7044,13 +7044,24 @@ def register_rental_routes(app, connect, require_actor, audit):
 
     def _rental_derive(db, complaint_id):
         """S3-R1-06: the old path derives complaint state through
-        the same single core as the new path."""
+        the same single core as the new path. S3-R2-05(2): a legacy
+        row with no action facts yet is derived from the facts its
+        own columns still carry (legacy_virtual_actions), never
+        silently read as OPEN."""
         from backend import domain_g104 as _g104
         actions = db.execute(
             """SELECT * FROM complaint_actions
                WHERE tenant_id=? AND complaint_id=? ORDER BY id""",
             (TENANT_ID, complaint_id),
         ).fetchall()
+        if not actions:
+            crow = db.execute(
+                """SELECT * FROM complaints
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, complaint_id),
+            ).fetchone()
+            if crow is not None:
+                actions = _g104.legacy_virtual_actions(crow)
         return _g104.derive_complaint_status(actions)
 
     def _rental_occ_date(row):
@@ -7250,11 +7261,10 @@ def register_rental_routes(app, connect, require_actor, audit):
             order = create_work_order_record(db, actor, dict(
                 values, building_id=row["building_id"], unit_id=row["unit_id"], complaint_id=row_id,
             ), row)
-            change_case(db, actor, "complaints", row, "create-work-order",
-                        {"status": "IN_PROGRESS"}, f" / 修繕 {order['id']}")
-            # FIX-E (COV04-M01) + S3-R1-08: handling start is an
-            # action fact too, and it goes through the single
-            # impact core like every other fact change.
+            # S3-R2-05(1): the INVESTIGATION fact is appended FIRST,
+            # the single core re-derives the state, and only the
+            # resulting projection is written to the complaints row
+            # (the former change_case-before-fact order is gone).
             act_at = datetime.now(timezone.utc)
             act_id = insert(db, actor, "complaint_actions", dict(
                 complaint_id=row_id,
@@ -7264,6 +7274,11 @@ def register_rental_routes(app, connect, require_actor, audit):
                 actor=actor.user_id,
                 summary="対応開始（修繕化）",
             ))
+            (conv_derived, _l, _r, _s) = _rental_derive(db, row_id)
+            change_case(db, actor, "complaints", row, "create-work-order",
+                        {"status": "RESOLVED" if conv_derived == "RESOLVED"
+                         else "IN_PROGRESS"},
+                        f" / 修繕 {order['id']}")
             act_d = act_at.astimezone(JST).date()
             _record_rental_impacts(
                 db, actor, row, impact_key=f"action:{act_id}",
@@ -7351,10 +7366,24 @@ def register_rental_routes(app, connect, require_actor, audit):
                     tzinfo=timezone.utc).astimezone(JST).date()
             (derived_status, _latest, derived_resolved_at,
              _state_change) = _rental_derive(db, row_id)
-            if action == "resolve":
-                values["resolved_at"] = derived_resolved_at
+            # S3-R2-05(1): the final projection is decided ONLY by
+            # the single derivation core over the appended facts.
+            # The operation target is no longer written directly:
+            # e.g. a RESOLVED appended while a later-dated REOPENED
+            # fact exists derives OPEN, and the projection must say
+            # so (status stays in-progress, resolved_at=None).
+            values["resolved_at"] = derived_resolved_at
+            if action == "start":
+                projected = ("RESOLVED" if derived_status == "RESOLVED"
+                             else "IN_PROGRESS")
+            elif action == "resolve":
+                projected = ("RESOLVED" if derived_status == "RESOLVED"
+                             else row["status"])
+            else:  # close
+                projected = ("CLOSED" if derived_status == "RESOLVED"
+                             else row["status"])
             result = change_case(db, actor, "complaints", row, action,
-                                 dict(values, status=target))
+                                 dict(values, status=projected))
             if act_id is not None:
                 res_d = (derived_resolved_at.replace(
                     tzinfo=timezone.utc).astimezone(JST).date()

@@ -473,6 +473,44 @@ def derive_complaint_status(actions):
     return status, ordered[-1]["action_type"], resolved_at, latest_state_change
 
 
+def legacy_virtual_actions(row):
+    """S3-R2-05(2): the fact set a pre-actions legacy complaints row
+    still carries in its own columns (received_at / status /
+    resolved_at / resolution_summary), synthesised WITHOUT writing
+    anything. Consumption of a legacy row must never silently read
+    'no actions' as OPEN/unresolved when the row itself records a
+    resolution; the migrate-actions endpoint remains available to
+    materialise these facts, but no consumer depends on it having
+    been run."""
+    acts = []
+    received = row["received_at"]
+    acts.append({
+        "id": -1, "action_type": "RECEIVED",
+        "occurred_at": received, "occurred_unknown": 0,
+        "created_at": received if received is not None
+        else row["created_at"],
+        "corrects_action_id": None,
+    })
+    resolved_at = row["resolved_at"]
+    summary = row["resolution_summary"]
+    has_summary = isinstance(summary, str) and bool(summary.strip())
+    if resolved_at is not None and (has_summary
+                                     or row["status"] in ("RESOLVED",
+                                                          "CLOSED")):
+        acts.append({
+            "id": -2, "action_type": "RESOLVED",
+            "occurred_at": resolved_at, "occurred_unknown": 0,
+            "created_at": resolved_at, "corrects_action_id": None,
+        })
+    elif row["status"] in ("RESOLVED", "CLOSED"):
+        acts.append({
+            "id": -2, "action_type": "RESOLVED",
+            "occurred_at": None, "occurred_unknown": 1,
+            "created_at": row["created_at"], "corrects_action_id": None,
+        })
+    return acts
+
+
 def _impact_span_intersects(span, period_start, period_end):
     start, end = span
     if period_start is None or period_end is None:
@@ -701,6 +739,108 @@ def _book_historical_ref(ref):
         ("HISTORICAL:", "CARRYOVER:", "MIGRATION:"))
 
 
+def _book_historical_trusted(db, row):
+    """S3-R2-03: trusted historical-inheritance qualification for a
+    stored book row.  A caller-chosen source_event_ref PREFIX is never
+    proof (the R2 closure-side forgery path): qualification requires a
+    traceable承接 fact --
+
+    * HISTORICAL:/MIGRATION: rows: a migration registry record
+      (migration_batches / migration_batch_items) whose batch is
+      POSTED or RECONCILED and whose POSTED item targets THIS entry;
+    * CARRYOVER:<contract>:<fiscal_year> rows: the ref must be the
+      exact system ref for this row (contract + recorded fiscal year,
+      ORIGINAL kind) AND the carryover operation's own audit event for
+      that branch x year must exist in audit_events.
+
+    Anything else is an ordinary row and gets no UNKNOWN exception.
+    """
+    ref = row["source_event_ref"]
+    if not _book_historical_ref(ref):
+        return False
+    if ref.startswith(("HISTORICAL:", "MIGRATION:")):
+        hit = db.execute(
+            """SELECT 1 FROM migration_batch_items mbi
+               JOIN migration_batches mb
+                 ON mb.tenant_id=mbi.tenant_id AND mb.id=mbi.batch_id
+               WHERE mbi.tenant_id=? AND mbi.result='POSTED'
+                 AND mb.status IN ('POSTED', 'RECONCILED')
+                 AND mbi.target_entity_type='statutory_book_entries'
+                 AND mbi.target_entity_id=? LIMIT 1""",
+            (TENANT_ID, int(row["id"])),
+        ).fetchone()
+        return hit is not None
+    expected_ref = (
+        f"CARRYOVER:{int(row['management_contract_id'])}"
+        f":{int(row['recorded_fiscal_year'])}")
+    if ref != expected_ref or row["entry_kind"] != "ORIGINAL":
+        return False
+    audit_ref_prefix = (
+        f"branch:{int(row['recorded_branch_id'])}"
+        f":fy:{int(row['recorded_fiscal_year'])}:created=")
+    hit = db.execute(
+        """SELECT 1 FROM audit_events
+           WHERE action='g104.book.carryover'
+             AND reason LIKE ? LIMIT 1""",
+        ('%"ref": "' + audit_ref_prefix + "%",),
+    ).fetchone()
+    return hit is not None
+
+
+def _book_row_trusted_fact_date(db, row):
+    """The trusted fact date of a stored book row, for closure-side
+    revalidation equivalence (S3-R2-03 item 6): the bound conclusion
+    event's trusted date when the row's ref is a CONCL fact, else the
+    row's own recorded original fact date, else None.  Registration
+    validates with fact_date=trusted_event_date; closure must judge
+    the same row by the same date and the same sources.
+    """
+    ref = row["source_event_ref"] or ""
+    concl = re.fullmatch(r"CONCL:([1-9][0-9]{0,18})", ref)
+    if concl is not None:
+        event = db.execute(
+            "SELECT * FROM conclusion_events WHERE tenant_id=? AND id=?",
+            (TENANT_ID, int(concl[1])),
+        ).fetchone()
+        if event is not None:
+            return _event_fact_date(
+                event["fact_at"], event["fact_precision"])
+    if row["original_fact_date"] is not None:
+        return _as_date(row["original_fact_date"])
+    return None
+
+
+def _book_row_trusted_event_date(db, row):
+    """The fact_date PARAMETER for the statutory predicate, exactly as
+    registration passes it: the trusted date of the conclusion event
+    the row is bound to (source_event_ref CONCL:<id>), else None.
+
+    R3 cross-cluster fix (T01): _book_row_trusted_fact_date above is
+    the row's point-in-time date for SOURCE derivation (as_of -- which
+    unit assignments were effective), but it must NOT be passed as the
+    predicate's fact_date.  Registration validates with
+    fact_date=trusted_event_date, which is None for every non-CONCL
+    row; the closure-side fallback to the row's declared
+    original_fact_date silently subjected such rows to the
+    conclusion-date-may-not-postdate-the-fact check that registration
+    never applied to them, so a lawfully registered SUPPLEMENT row
+    (declared fact date earlier than its recorded conclusion date)
+    blocked its own closure.  Same predicate, same parameters: the
+    event date, or None.
+    """
+    ref = row["source_event_ref"] or ""
+    concl = re.fullmatch(r"CONCL:([1-9][0-9]{0,18})", ref)
+    if concl is None:
+        return None
+    event = db.execute(
+        "SELECT * FROM conclusion_events WHERE tenant_id=? AND id=?",
+        (TENANT_ID, int(concl[1])),
+    ).fetchone()
+    if event is None:
+        return None
+    return _event_fact_date(event["fact_at"], event["fact_precision"])
+
+
 def _statutory_sources_from_snapshot(snapshot):
     """Determinate authoritative values carried by a terms snapshot.
 
@@ -710,10 +850,66 @@ def _statutory_sources_from_snapshot(snapshot):
     the special-terms text and an explicit conclusion date.  A bare
     "fee" key is a version marker in existing snapshots, not a fee fact,
     and is deliberately not treated as one.
+
+    S3-R2-03 source model: a bound terms snapshot is a formal contract
+    document (source identity = its terms_version_id).  When the
+    snapshot states ANY statutory fact (fee / business / special /
+    conclusion date / point-in-time entrustor name), it is a statutory
+    source document (``snapshot_statutory``) and every one of the six
+    items must then be PROVEN from the authoritative source set --
+    absence of a source is a failure (gap), never a pass by shape.
+    Absence-type facts (lawful zero fee, agreed no-special-terms) are
+    determinate only when the document states them explicitly
+    (fee_amount == 0, a fee_zero_confirmed statement, special text
+    "NONE_CONFIRMED", a special_none_confirmed statement); a missing
+    key is NOT such a statement.  A ``source_confirmation`` block
+    {kind, ref, confirmed_by} records a traceable confirmation
+    (manual confirmation / formal document / migration record) and is
+    carried in ``sources`` so predicates and audits can cite it.
     """
     sources = {}
     if not isinstance(snapshot, dict):
         return sources
+    statutory_keys = (
+        "fee_amount", "amount", "\u5831\u916c\u306e\u984d",
+        "fee_plan_snapshot", "fee_zero_confirmed",
+        "business", "\u53d7\u8a17\u696d\u52d9\u5185\u5bb9",
+        "business_content",
+        "special", "\u7279\u7d04\u30fb\u53c2\u8003\u4e8b\u9805",
+        "special_terms", "special_none_confirmed",
+        "conclusion_date", "\u7de0\u7d50\u5e74\u6708\u65e5",
+        "owner_name", "\u59d4\u8a17\u8005\u540d",
+    )
+    if any(key in snapshot for key in statutory_keys):
+        sources["snapshot_statutory"] = True
+    for key in ("owner_name", "\u59d4\u8a17\u8005\u540d"):
+        value = snapshot.get(key)
+        if isinstance(value, str) and value.strip():
+            # Point-in-time entrustor name frozen in the document; it
+            # outranks the party record's CURRENT display name.
+            sources["owner_name"] = value.strip()
+            break
+    confirmation = snapshot.get("source_confirmation")
+    if isinstance(confirmation, dict):
+        kind = confirmation.get("kind")
+        ref = confirmation.get("ref")
+        confirmer = confirmation.get("confirmed_by")
+        if (kind in ("MANUAL_CONFIRMATION", "CONTRACT_DOCUMENT",
+                     "MIGRATION_RECORD", "CONCLUSION_EVENT")
+                and isinstance(ref, str) and ref.strip()
+                and (isinstance(confirmer, str) and confirmer.strip()
+                     or isinstance(confirmer, int))):
+            sources["source_confirmation"] = {
+                "kind": kind, "ref": ref.strip(),
+                "confirmed_by": confirmer,
+            }
+    if snapshot.get("fee_zero_confirmed") is True:
+        # The document itself states the agreed fee is lawfully zero.
+        sources["fee_zero"] = True
+    if snapshot.get("special_none_confirmed") is True:
+        # The document itself states both parties agreed there are no
+        # special terms.
+        sources["special_none"] = True
     for key in ("fee_amount", "amount", "\u5831\u916c\u306e\u984d"):
         value = snapshot.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -750,6 +946,70 @@ def _statutory_sources_from_snapshot(snapshot):
             sources["concl_date"] = value
             break
     return sources
+
+
+def _housing_set_covers(value, units):
+    """S3-R2-03: the recorded housing must identify EVERY unit of the
+    contract's authoritative unit set (building identity + unit number
+    as a pair).  A single token substring hit is not coverage: a value
+    naming only unit 101 of a {101, 102} set fails, and a value naming
+    unit 101 of a DIFFERENT building fails.
+    """
+    refs = []
+
+    def _collect(v):
+        if isinstance(v, str):
+            refs.append(("text", v))
+        elif isinstance(v, dict):
+            refs.append(("dict", v))
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                _collect(item)
+
+    _collect(value)
+    if not refs:
+        return False
+
+    def _dict_matches(d, building, unit_number):
+        bval = None
+        uval = None
+        for k in ("building", "building_name", "\u5efa\u7269",
+                  "\u5efa\u7269\u540d"):
+            if isinstance(d.get(k), (str, int)) and str(d[k]).strip():
+                bval = str(d[k]).strip()
+                break
+        for k in ("unit", "unit_number", "\u4f4f\u5b85",
+                  "\u90e2\u5ba4", "room"):
+            if isinstance(d.get(k), (str, int)) and str(d[k]).strip():
+                uval = str(d[k]).strip()
+                break
+        if uval is None or uval != unit_number:
+            return False
+        return bval is None or bval == building
+
+    for unit in units:
+        building = str(unit["building_name"])
+        unit_number = str(unit["unit_number"])
+        covered = False
+        for kind, ref in refs:
+            if kind == "text":
+                # The building name and the unit number must identify
+                # the unit TOGETHER within one segment of the text:
+                # a blob that mentions building A once and units 101
+                # and 102 separately does not prove which unit of A
+                # is meant (and a 101 belonging to building B in the
+                # same text must not leak coverage onto A-101).
+                segments = re.split(r"[\u3001,\u30fb]+", ref)
+                if any(unit_number in seg and building in seg
+                       for seg in segments if seg):
+                    covered = True
+                    break
+            elif _dict_matches(ref, building, unit_number):
+                covered = True
+                break
+        if not covered:
+            return False
+    return True
 
 
 def _statutory_items_problems(items, historical, sources=None,
@@ -806,6 +1066,20 @@ def _statutory_items_problems(items, historical, sources=None,
                         ok = False
                 if ok and fact_date is not None and parsed > fact_date:
                     ok = False
+                if ok and sources.get("snapshot_statutory") \
+                        and expected is None:
+                    # C-4 (S3-R2-03): the two-layer binding above is
+                    # NECESSARY but not SUFFICIENT.  When a statutory
+                    # source document is bound, the claimed conclusion
+                    # date must additionally be traceable to an
+                    # authoritative source: the bound conclusion event
+                    # itself (fact_date given, date not postdating it)
+                    # or a recorded source confirmation in the
+                    # document.  "Earlier than some real event" alone
+                    # does not prove this specific date happened.
+                    if fact_date is None \
+                            and not sources.get("source_confirmation"):
+                        ok = False
         elif field == "\u59d4\u8a17\u8005\u540d":
             if isinstance(value, str):
                 name = value.strip()
@@ -823,8 +1097,14 @@ def _statutory_items_problems(items, historical, sources=None,
                     and name != sources["owner_name"]:
                 ok = False
         elif field == "\u5bfe\u8c61\u4f4f\u5b85":
+            units = sources.get("housing_units")
             tokens = sources.get("housing_tokens")
-            if tokens:
+            if units:
+                # S3-R2-03: full authoritative unit-set coverage by
+                # (building, unit) identity pairs -- never a single
+                # token substring hit.
+                ok = _housing_set_covers(value, units)
+            elif tokens:
                 def _references(text):
                     return isinstance(text, str) and any(
                         tok in text for tok in tokens)
@@ -852,7 +1132,13 @@ def _statutory_items_problems(items, historical, sources=None,
                 ok = False
         elif field == "\u53d7\u8a17\u696d\u52d9\u5185\u5bb9":
             source_business = sources.get("business")
-            if isinstance(value, str):
+            if sources.get("snapshot_statutory") \
+                    and source_business is None:
+                # S3-R2-03: a statutory source document that states no
+                # entrusted business proves no business content; any
+                # well-formed text is unproven (gap), not a pass.
+                ok = False
+            elif isinstance(value, str):
                 ok = bool(value.strip()) and (
                     source_business is None or value.strip() == source_business)
             elif isinstance(value, list):
@@ -882,12 +1168,22 @@ def _statutory_items_problems(items, historical, sources=None,
         elif field == "\u5831\u916c\u306e\u984d":
             fee_amount = sources.get("fee_amount")
             fee_rate = sources.get("fee_rate")
+            statutory_doc = bool(sources.get("snapshot_statutory"))
 
             def _fee_ok(amount):
                 if amount is None or amount < 0:
                     return False
                 if fee_amount is not None:
                     return amount == fee_amount
+                if statutory_doc:
+                    # S3-R2-03 (M21 fee gate): with a statutory source
+                    # document bound, an amount is proven ONLY by the
+                    # document's determinate fee fact (handled above)
+                    # or by its explicit lawful-zero statement.  No
+                    # fee_amount and no such statement: 0, 50,000 and
+                    # 999,999 are ALL unproven -- absence of a source
+                    # is a failure, not the absence of a contradiction.
+                    return amount == 0 and bool(sources.get("fee_zero"))
                 if amount == 0 and sources.get("fee_positive"):
                     return False
                 return True
@@ -912,23 +1208,42 @@ def _statutory_items_problems(items, historical, sources=None,
                         if isinstance(value.get(k), str) and value[k].strip():
                             formula = value[k]
                             break
-                    ok = (formula is not None and fee_amount is None
-                          and (fee_rate is None or fee_rate in formula))
+                    if statutory_doc:
+                        ok = (formula is not None and fee_amount is None
+                              and fee_rate is not None
+                              and fee_rate in formula)
+                    else:
+                        ok = (formula is not None and fee_amount is None
+                              and (fee_rate is None or fee_rate in formula))
             else:
                 ok = False
         elif field == "\u7279\u7d04\u30fb\u53c2\u8003\u4e8b\u9805":
             source_special = sources.get("special")
             special_none = bool(sources.get("special_none"))
-            if isinstance(value, str):
+            if sources.get("snapshot_statutory") \
+                    and source_special is None and not special_none:
+                # S3-R2-03: "no special-terms source found" is NOT
+                # proof that the parties agreed there are none.  With
+                # a statutory source document bound, a no-special
+                # claim requires the document's explicit agreed-none
+                # statement (special_none), and a special-terms text
+                # requires the document's special fact; a snapshot
+                # that simply lacks the special field proves neither.
+                ok = False
+            elif isinstance(value, str):
                 if value.strip() == "NONE_CONFIRMED":
-                    ok = source_special is None
+                    ok = source_special is None and (
+                        special_none
+                        or not sources.get("snapshot_statutory"))
                 else:
                     ok = bool(value.strip()) and (
                         (source_special is None and not special_none)
                         or value.strip() == source_special)
             elif isinstance(value, dict):
                 if value.get("confirmed_none") is True:
-                    ok = source_special is None
+                    ok = source_special is None and (
+                        special_none
+                        or not sources.get("snapshot_statutory"))
                 else:
                     text = None
                     for k in ("text", "\u5185\u5bb9", "note"):
@@ -936,10 +1251,14 @@ def _statutory_items_problems(items, historical, sources=None,
                             text = value[k].strip()
                             break
                     ok = text is not None and (
-                        source_special is None or text == source_special)
+                        (source_special is not None
+                         and text == source_special)
+                        or (source_special is None and not special_none))
             elif isinstance(value, list):
                 ok = any(isinstance(v, str) and v.strip() for v in value) and (
-                    source_special is None or source_special in value)
+                    (source_special is not None
+                     and source_special in value)
+                    or (source_special is None and not special_none))
             else:
                 ok = False
         if not ok:
@@ -7080,11 +7399,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def _book_sources(db, contract_id, terms, owner_party_id):
+    def _book_sources(db, contract_id, terms, owner_party_id, as_of=None):
         """Authoritative source facts for the M21 predicates: the actual
         entrustor (owner party), the housing identifiers of the
         contract's units, and the determinate values of the bound terms
-        snapshot."""
+        snapshot.
+
+        S3-R2-03: ``as_of`` filters unit assignments to those effective
+        on that date (valid_from <= as_of < =valid_to semantics:
+        valid_from <= as_of AND (valid_to IS NULL OR valid_to >=
+        as_of)); carryover passes the target-year boundary so the
+        housing set is the set actually managed in the target year.
+        The full unit set is exposed as ``housing_units`` (building +
+        unit identity pairs) for set-coverage validation; the entrustor
+        name prefers the point-in-time name frozen in the bound terms
+        document over the party record's current display name.
+        """
         sources = {}
         party = db.execute(
             "SELECT display_name FROM parties WHERE tenant_id=? AND id=?",
@@ -7092,22 +7422,37 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ).fetchone()
         if party is not None:
             sources["owner_name"] = party["display_name"]
-        unit_rows = db.execute(
+        unit_sql = (
             """SELECT u.unit_number, b.building_name, b.address
                FROM management_contract_units mcu
                JOIN units u ON u.tenant_id=mcu.tenant_id AND u.id=mcu.unit_id
                JOIN buildings b ON b.tenant_id=u.tenant_id
                  AND b.id=u.building_id
-               WHERE mcu.tenant_id=? AND mcu.management_contract_id=?""",
-            (TENANT_ID, contract_id),
-        ).fetchall()
+               WHERE mcu.tenant_id=? AND mcu.management_contract_id=?""")
+        unit_args = [TENANT_ID, contract_id]
+        if as_of is not None:
+            unit_sql += (
+                " AND mcu.valid_from<=?"
+                " AND (mcu.valid_to IS NULL OR mcu.valid_to>=?)")
+            unit_args.extend([as_of, as_of])
+        unit_rows = db.execute(unit_sql, tuple(unit_args)).fetchall()
         tokens = set()
+        units = []
         for u in unit_rows:
             for key in ("unit_number", "building_name", "address"):
                 if u[key] is not None and str(u[key]).strip():
                     tokens.add(str(u[key]))
+            if u["unit_number"] is not None and u["building_name"]:
+                units.append({
+                    "unit_number": str(u["unit_number"]),
+                    "building_name": str(u["building_name"]),
+                    "address": (str(u["address"])
+                                if u["address"] is not None else None),
+                })
         if tokens:
             sources["housing_tokens"] = tokens
+        if units:
+            sources["housing_units"] = units
         if terms is not None:
             sources.update(_statutory_sources_from_snapshot(
                 _parse_json(terms["terms_snapshot"], {})))
@@ -7148,13 +7493,59 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 by_id[int(row["id"])] = row
             return row
 
+        # S3-R2-02 (coverage identity): a book row discharges a fact
+        # only when the row's identity VERIFIES against the fact's
+        # authoritative record -- same contract, and for CONCL facts
+        # the same conclusion event with matching terms version and a
+        # compatible fact date; for CARRYOVER facts the exact system
+        # ref of an ORIGINAL row of that contract in that year.  A
+        # bare identical string is never sufficient.
+        def row_verified_ref(row):
+            ref = row["source_event_ref"]
+            if not ref:
+                return None
+            concl = re.fullmatch(r"CONCL:([1-9][0-9]{0,18})", ref)
+            if concl is not None:
+                event = db.execute(
+                    "SELECT * FROM conclusion_events "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, int(concl[1])),
+                ).fetchone()
+                if event is None:
+                    return None
+                if int(event["contract_id"]) != int(
+                        row["management_contract_id"]):
+                    return None
+                ev_terms = event["terms_version_id"]
+                row_terms = row["terms_version_id"]
+                if (ev_terms is None) != (row_terms is None) or (
+                        ev_terms is not None
+                        and int(ev_terms) != int(row_terms)):
+                    return None
+                trusted = _event_fact_date(
+                    event["fact_at"], event["fact_precision"])
+                if trusted is not None \
+                        and row["original_fact_date"] is not None \
+                        and _as_date(row["original_fact_date"]) != trusted:
+                    return None
+                return ref
+            carry = re.fullmatch(
+                r"CARRYOVER:([1-9][0-9]*):([1-9][0-9]*)", ref)
+            if carry is not None:
+                if (int(carry[1]) == int(row["management_contract_id"])
+                        and int(carry[2]) == int(row["recorded_fiscal_year"])
+                        and row["entry_kind"] == "ORIGINAL"):
+                    return ref
+                return None
+            return None
+
         covered_refs = set()
         covered_contracts = set()
         for row in entries:
             covered_contracts.add(int(row["management_contract_id"]))
-            ref = row["source_event_ref"]
-            if ref:
-                covered_refs.add(ref)
+            verified = row_verified_ref(row)
+            if verified:
+                covered_refs.add(verified)
             seen = set()
             target_id = row["corrects_entry_id"]
             while target_id is not None and int(target_id) not in seen:
@@ -7162,8 +7553,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 target = entry_by_id(int(target_id))
                 if target is None:
                     break
-                if target["source_event_ref"]:
-                    covered_refs.add(target["source_event_ref"])
+                verified = row_verified_ref(target)
+                if verified:
+                    covered_refs.add(verified)
                 target_id = target["corrects_entry_id"]
 
         bound = db.execute(
@@ -7182,8 +7574,39 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 ).fetchone()
                 if row is not None:
                     contracts[cid] = row
+        # S3-R2-02 (historical attribution independence): candidate
+        # contracts are ALSO discovered from the authoritative unit
+        # assignment record -- contracts whose units sit in buildings
+        # of THIS branch with an assignment period overlapping the
+        # year -- regardless of the contract's CURRENT branch_id and
+        # regardless of whether any book row exists.  A contract whose
+        # branch attribution changed, leaving its original branch with
+        # no book rows, is still found here.
+        via_units = db.execute(
+            """SELECT DISTINCT mcu.management_contract_id AS cid
+               FROM management_contract_units mcu
+               JOIN units u ON u.tenant_id=mcu.tenant_id
+                 AND u.id=mcu.unit_id
+               JOIN buildings b ON b.tenant_id=u.tenant_id
+                 AND b.id=u.building_id
+               WHERE mcu.tenant_id=? AND b.branch_id=?
+                 AND mcu.valid_from<=?
+                 AND (mcu.valid_to IS NULL OR mcu.valid_to>=?)""",
+            (TENANT_ID, branch_id, fy_end, fy_start),
+        ).fetchall()
+        for hit in via_units:
+            cid = int(hit["cid"])
+            if cid not in contracts:
+                row = db.execute(
+                    "SELECT * FROM management_contracts "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, cid),
+                ).fetchone()
+                if row is not None:
+                    contracts[cid] = row
 
         expected = {}
+        unknown_event_ids = {}
         for cid, contract in contracts.items():
             events = db.execute(
                 """SELECT * FROM conclusion_events
@@ -7194,7 +7617,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             for event in events:
                 fact_date = _event_fact_date(
                     event["fact_at"], event["fact_precision"])
-                if fact_date is not None and fy_start <= fact_date <= fy_end:
+                if fact_date is None:
+                    # S3-R2-02: an unknown-date conclusion event must
+                    # not silently vanish from the expected set; it is
+                    # surfaced below as an explicit pending fact.
+                    unknown_event_ids.setdefault(cid, []).append(
+                        int(event["id"]))
+                    continue
+                if fy_start <= fact_date <= fy_end:
                     event_facts.append(event)
             for event in event_facts:
                 expected[f"CONCL:{int(event['id'])}"] = cid
@@ -7208,11 +7638,32 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     expected[f"CARRYOVER:{cid}:{fy_num}"] = cid
             elif c_start <= fy_end and not events:
                 expected[f"CONTRACT:{cid}"] = cid
+            if cid in unknown_event_ids:
+                # Explicit pending-confirmation fact: it blocks closure
+                # until the event's date is established or the fact is
+                # discharged through a gap disposition for this
+                # branch x year (CONCL-UNKNOWN:<contract_id>).
+                expected[f"CONCL-UNKNOWN:{cid}"] = cid
 
         covered = set()
         for ref in expected:
             if ref.startswith("CONTRACT:"):
-                if int(ref.split(":")[1]) in covered_contracts:
+                cid = int(ref.split(":")[1])
+                # Coverage identity for the initial contract fact: an
+                # ORIGINAL/CHANGE row of THIS contract attributed to
+                # this branch x year (the entries set is already pair
+                # filtered); a lone CORRECTION of another fact does not
+                # discharge it.
+                if any(
+                        int(r["management_contract_id"]) == cid
+                        and r["entry_kind"] in ("ORIGINAL", "CHANGE")
+                        for r in entries):
+                    covered.add(ref)
+            elif ref.startswith("CONCL-UNKNOWN:"):
+                cid = int(ref.split(":")[1])
+                if all(
+                        f"CONCL:{eid}" in covered_refs
+                        for eid in unknown_event_ids.get(cid, [])):
                     covered.add(ref)
             elif ref in covered_refs:
                 covered.add(ref)
@@ -7299,10 +7750,55 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         def operation(db):
             effective_fact_date = orig_fact_date
+            # S3-R2-04 (LOCK_ORDER_UNIFICATION): EVERY multi-lock write
+            # path in this module takes the branches common lock FIRST,
+            # before any contract / book-entry / closure / disposition
+            # row lock.  The previous order (contract row and the
+            # correction target row at the old L7302/L7305, branches only
+            # later) was the exact reverse of the closure path (branches
+            # first, entries FOR UPDATE after) and formed a static
+            # deadlock cycle: correction txn holds the target row and
+            # waits for the branch lock while the closure txn holds the
+            # branch lock and waits for the target row.  The branch set
+            # is computed from UNLOCKED peeks / caller values only; the
+            # origin attribution it depends on is immutable for an
+            # existing entry (COV03-M03), and the locked re-read below
+            # re-verifies it before any use.
+            peek_target = None
+            if kind == "CORRECTION":
+                peek_target = get(
+                    db, "statutory_book_entries", values["corrects_entry_id"])
+            if kind == "CORRECTION":
+                _origin_b = peek_target["origin_branch_id"]
+                _recorded_b = (
+                    values.get("recorded_branch_id")
+                    if values.get("recorded_branch_id") is not None
+                    else _origin_b)
+            elif kind in ("ORIGINAL", "CHANGE"):
+                _origin_b = (
+                    values.get("origin_branch_id")
+                    if values.get("origin_branch_id") is not None
+                    else values.get("recorded_branch_id"))
+                _recorded_b = _origin_b
+            else:  # SUPPLEMENT
+                _origin_b = (
+                    values.get("origin_branch_id")
+                    if values.get("origin_branch_id") is not None
+                    else values.get("recorded_branch_id"))
+                _recorded_b = (
+                    values.get("recorded_branch_id")
+                    if values.get("recorded_branch_id") is not None
+                    else _origin_b)
+            for lock_branch_id in sorted(
+                    {b for b in (_origin_b, _recorded_b) if _is_int(b)}):
+                get(db, "branches", lock_branch_id, lock=True)
             contract = get(db, "management_contracts", values["management_contract_id"], lock=True)
             target = None
             if kind == "CORRECTION":
                 target = get(db, "statutory_book_entries", values["corrects_entry_id"], lock=True)
+                if (int(target["origin_branch_id"]) != int(peek_target["origin_branch_id"])
+                        or int(target["origin_fiscal_year"]) != int(peek_target["origin_fiscal_year"])):
+                    conflict("訂正対象の帰属が競合により変更されました。再読み込みしてください")
                 if target["management_contract_id"] != contract["id"]:
                     invalid("corrects_entry_id が management_contract_id と一致しません")
                 # COV03-M03: the corrected fact identity is derived from
@@ -7344,6 +7840,38 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if event_date is not None and event_date != trusted_event_date:
                     invalid("original_fact_date が source_event_ref の事実日と一致しません")
                 event_date = trusted_event_date
+            if (kind == "CORRECTION" and target is not None
+                    and target["original_fact_date"] is None
+                    and effective_fact_date is not None):
+                # S3-R2-01 residual 1: a fact date that was UNKNOWN may
+                # be concretized only on a real evidentiary basis --
+                # never merely because the caller typed a date.  The
+                # basis is a conclusion event of THIS contract whose
+                # trusted fact date equals the claimed date: either the
+                # event the target fact itself is bound to, or the
+                # event cited by correction_event_ref.
+                basis_ok = (
+                    trusted_event_date is not None
+                    and effective_fact_date == trusted_event_date)
+                if not basis_ok:
+                    cev = re.fullmatch(
+                        r"CONCL:([1-9][0-9]{0,18})",
+                        values.get("correction_event_ref") or "")
+                    if cev is not None:
+                        basis_event = db.execute(
+                            "SELECT * FROM conclusion_events "
+                            "WHERE tenant_id=? AND id=?",
+                            (TENANT_ID, int(cev[1])),
+                        ).fetchone()
+                        if (basis_event is not None
+                                and basis_event["contract_id"] == contract["id"]
+                                and _event_fact_date(
+                                    basis_event["fact_at"],
+                                    basis_event["fact_precision"])
+                                == effective_fact_date):
+                            basis_ok = True
+                if not basis_ok:
+                    invalid("未知だった事実日を具体化するには、同一契約の締結イベントによる根拠が必要です")
             today = _today_jst()
             if terms is not None and not _terms_cover_date(terms, event_date or today):
                 invalid("terms_version_id の適用期間に事実日が含まれていません")
@@ -7454,14 +7982,26 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                              recorded_branch_id=recorded_branch_id, recorded_fiscal_year=recorded_fy)
             if not all(_is_int(value) for value in locations.values()):
                 invalid("支店 ID と事業年度は整数で指定してください")
-            # STAGE0-M22: the branches row always exists, so it is the
-            # common lock shared by registration, carryover, prepare and
-            # close. Without it, a registration whose closure SELECT finds
-            # no closure row holds no lock in common with prepare/close
-            # (READ COMMITTED) and can commit into a year that was closed
-            # in between, outside the closed set.
-            for lock_branch_id in sorted({origin_branch_id, recorded_branch_id}):
-                get(db, "branches", lock_branch_id, lock=True)
+            # STAGE0-M22 + S3-R2-04: the branches common lock shared by
+            # registration, carryover, prepare and close was ALREADY
+            # taken at the head of this operation, before the contract
+            # and correction-target row locks (unified lock order).
+            # Without it, a registration whose closure SELECT finds no
+            # closure row holds no lock in common with prepare/close
+            # (READ COMMITTED) and can commit into a year that was
+            # closed in between, outside the closed set.  Re-locking the
+            # same rows here would be a no-op; the origin/recorded pair
+            # derived below is asserted to be the pair locked above.
+            for lock_branch_id in sorted(
+                    {origin_branch_id, recorded_branch_id}
+                    - {b for b in (_origin_b, _recorded_b) if _is_int(b)}):
+                # Defensive only: by construction the derived pair is
+                # always a subset of the pair locked at the head; this
+                # branch is unreachable unless a future derivation rule
+                # changes, in which case the extra row is locked here
+                # rather than silently left outside the common lock.
+                if _is_int(lock_branch_id):
+                    get(db, "branches", lock_branch_id, lock=True)
             # COV03-M04: the origin fiscal year must exist and must be the
             # fiscal year that actually contains the fact date (trusted
             # conclusion-event date, or the declared original fact date).
@@ -7490,7 +8030,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # HISTORICAL:/CARRYOVER:/MIGRATION: prefix is not a
             # historical-inheritance context.
             sources = _book_sources(
-                db, contract["id"], terms, values["owner_party_id"])
+                db, contract["id"], terms, values["owner_party_id"],
+                as_of=event_date or today)
             problems = _statutory_items_problems(
                 values["statutory_items"], False, sources,
                 fact_date=trusted_event_date)
@@ -7589,6 +8130,32 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 invalid(
                     f"事業年度 {recorded_fy} は終了日（{fy_rec['end_date']}）を過ぎているため "
                     "ORIGINAL/CHANGE は登録できません。当年度の SUPPLEMENT または CORRECTION を使用してください"
+                )
+
+            if (kind in ("CORRECTION", "SUPPLEMENT")
+                    and values.get("recorded_fiscal_year") is not None
+                    and _as_date(fy_rec["end_date"]) < today
+                    and not (closure is not None
+                             and closure["status"] == "PREPARED")):
+                # S3-R2-01 residual 2: the recorded fiscal year of a
+                # CORRECTION / SUPPLEMENT is the year the correcting /
+                # supplementing ACT occurs, distinct from the original
+                # fact's origin year.  It may not be freely chosen to
+                # bypass period limits: an already-ended year accepts
+                # such entries ONLY inside its lawful gap-discharge
+                # window -- while that branch x year's closure is
+                # PREPARED.  Otherwise the entry is recorded in the
+                # currently open fiscal year (the default derivation).
+                reject_audit(
+                    actor, "g104.book_entries.rejected",
+                    "statutory_book_entries", None,
+                    f"年度 {recorded_fy} は終了済みのため CORRECTION/SUPPLEMENT の直接指定不可",
+                )
+                invalid(
+                    f"事業年度 {recorded_fy} は終了日（{fy_rec['end_date']}）を過ぎているため "
+                    "CORRECTION/SUPPLEMENT をその年度へ直接記録できません。"
+                    "記録年度は当年度（オープンな事業年度）とするか、対象支店・年度の閉鎖が "
+                    "PREPARED の欠落補記ウィンドウ内でのみ指定できます"
                 )
 
             row_id = insert(db, actor, "statutory_book_entries", dict(
@@ -7792,8 +8359,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                            WHERE tenant_id=? AND id=?""",
                         (TENANT_ID, prev_row["terms_version_id"]),
                     ).fetchone()
+                # S3-R2-03 item 7: housing sources are the unit
+                # assignments effective AT THE TARGET-YEAR BOUNDARY.
                 sources = _book_sources(
-                    db, cid, boundary_terms, carry_owner)
+                    db, cid, boundary_terms, carry_owner, as_of=boundary)
                 derived = _parse_json(prev_row["statutory_items"], {})
                 if not isinstance(derived, dict):
                     derived = {}
@@ -7806,8 +8375,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     derived["受託業務内容"] = sources["business"]
                 if sources.get("special") is not None:
                     derived["特約・参考事項"] = sources["special"]
+                elif sources.get("special_none"):
+                    # S3-R2-03 item 7: an explicit agreed-none fact in
+                    # the boundary snapshot generates an explicit
+                    # no-special-terms fact in the carried row; the
+                    # previous row's special terms are NEVER inherited
+                    # across a confirmed-none boundary.
+                    derived["特約・参考事項"] = {"confirmed_none": True}
                 if sources.get("concl_date") is not None:
                     derived["締結年月日"] = sources["concl_date"]
+                if sources.get("housing_units"):
+                    # Re-derive the housing content from the boundary
+                    # unit set itself (building + unit identities).
+                    derived["対象住宅"] = [
+                        f"{u['building_name']} {u['unit_number']}号室"
+                        for u in sources["housing_units"]
+                    ]
                 if _statutory_items_problems(derived, True, sources):
                     skipped.append(cid)
                     continue
@@ -7990,13 +8573,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                            WHERE tenant_id=? AND id=?""",
                         (TENANT_ID, r["terms_version_id"]),
                     ).fetchone()
+                # S3-R2-03 items 5+6: closure revalidation is the
+                # SAME predicate with the SAME semantics and
+                # parameters as registration -- trusted historical
+                # qualification comes from provenance records, never
+                # from the ref prefix, and the row's trusted fact date
+                # is passed exactly as registration passes
+                # trusted_event_date.
+                row_fact_date = _book_row_trusted_fact_date(db, r)
                 row_sources = _book_sources(
                     db, int(r["management_contract_id"]), row_terms,
-                    int(r["owner_party_id"]))
+                    int(r["owner_party_id"]), as_of=row_fact_date)
                 if _statutory_items_problems(
                         _parse_json(r["statutory_items"]),
-                        _book_historical_ref(r["source_event_ref"]),
-                        row_sources):
+                        _book_historical_trusted(db, r),
+                        row_sources,
+                        fact_date=_book_row_trusted_event_date(db, r)):
                     entry_ref = f"ENTRY:{int(r['id'])}"
                     if entry_ref not in disposed_refs:
                         incomplete_refs.append(entry_ref)
@@ -8118,10 +8710,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             fact_ref = values["fact_ref"]
             contract_match = re.fullmatch(r"CONTRACT:([1-9][0-9]*)", fact_ref)
             concl_match = re.fullmatch(r"CONCL:([1-9][0-9]*)", fact_ref)
+            unknown_match = re.fullmatch(
+                r"CONCL-UNKNOWN:([1-9][0-9]*)", fact_ref)
             carry_match = re.fullmatch(
                 r"CARRYOVER:([1-9][0-9]*):([1-9][0-9]*)", fact_ref)
             entry_match = re.fullmatch(r"ENTRY:([1-9][0-9]*)", fact_ref)
             if contract_match is not None or concl_match is not None \
+                    or unknown_match is not None \
                     or carry_match is not None:
                 if carry_match is not None and \
                         int(carry_match[2]) != int(values["fiscal_year"]):
@@ -8154,16 +8749,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                            WHERE tenant_id=? AND id=?""",
                         (TENANT_ID, entry["terms_version_id"]),
                     ).fetchone()
+                entry_fact_date = _book_row_trusted_fact_date(db, entry)
                 entry_sources = _book_sources(
                     db, int(entry["management_contract_id"]), entry_terms,
-                    int(entry["owner_party_id"]))
+                    int(entry["owner_party_id"]), as_of=entry_fact_date)
                 if not _statutory_items_problems(
                         _parse_json(entry["statutory_items"]),
-                        _book_historical_ref(entry["source_event_ref"]),
-                        entry_sources):
+                        _book_historical_trusted(db, entry),
+                        entry_sources,
+                        fact_date=_book_row_trusted_event_date(db, entry)):
                     invalid("fact_ref の帳簿行は完全であり欠落事実ではありません")
             else:
-                invalid("fact_ref の形式が正しくありません（CONTRACT:<id> / CONCL:<id> / CARRYOVER:<id>:<fiscal_year> / ENTRY:<id>）")
+                invalid("fact_ref の形式が正しくありません（CONTRACT:<id> / CONCL:<id> / CONCL-UNKNOWN:<contract_id> / CARRYOVER:<id>:<fiscal_year> / ENTRY:<id>）")
             dup_disp = db.execute(
                 """SELECT id FROM closure_gap_dispositions
                    WHERE tenant_id=? AND branch_id=? AND fiscal_year=?
@@ -8233,6 +8830,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             fact_match = re.fullmatch(r"CONTRACT:([0-9]+)", fact_ref)
             if fact_match is not None and int(entry["management_contract_id"]) != int(fact_match[1]):
                 invalid("補記・訂正エントリの管理契約がギャップの対象事実と一致しません")
+            unknown_match = re.fullmatch(r"CONCL-UNKNOWN:([0-9]+)", fact_ref)
+            if unknown_match is not None and int(
+                    entry["management_contract_id"]) != int(unknown_match[1]):
+                invalid("補記・訂正エントリの管理契約がギャップの対象事実と一致しません")
             concl_match = re.fullmatch(r"CONCL:([0-9]+)", fact_ref)
             carry_match = re.fullmatch(r"CARRYOVER:([0-9]+):([0-9]+)", fact_ref)
             if concl_match is not None or carry_match is not None:
@@ -8283,6 +8884,23 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if not lineage_ok and not (
                     entry["source_event_ref"] == target_row["source_event_ref"]
                     and entry["entry_kind"] in ("SUPPLEMENT", "CORRECTION")
+                    # S3-R2-02/03: the string-equality fallback is
+                    # lawful only when the supplement provably denotes
+                    # the SAME authoritative business fact as the
+                    # target: same contract, same terms version and
+                    # same origin attribution -- not merely the same
+                    # ref string.
+                    and int(entry["management_contract_id"])
+                        == int(target_row["management_contract_id"])
+                    and (entry["terms_version_id"] is None) == (
+                        target_row["terms_version_id"] is None)
+                    and (entry["terms_version_id"] is None
+                         or int(entry["terms_version_id"])
+                         == int(target_row["terms_version_id"]))
+                    and int(entry["origin_branch_id"])
+                        == int(target_row["origin_branch_id"])
+                    and int(entry["origin_fiscal_year"])
+                        == int(target_row["origin_fiscal_year"])
                 ):
                     invalid("補記・訂正エントリがギャップの対象事実（訂正譜系）と一致しません")
             if (
@@ -8339,33 +8957,112 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
+    # S3-R2-04 (S3-R1-05 residual): lawful reopening of a
+    # FINAL_DISPOSITION gap disposition.  The frozen specification
+    # (COV03-M11) requires the necessary confirmation and audit
+    # conditions for a lawful reopen but does not enumerate them; the
+    # R2 candidate required only a free-text reopen_basis, which the
+    # Stage-3 R2 signoff rejected as insufficient.  CONSTRUCTION RULE
+    # (strictest reasonable reading, disclosed for signoff ruling):
+    # a reopen is lawful only when ALL of the following hold --
+    #   (1) reopen_basis: a concrete reason text (as before);
+    #   (2) reopen_evidence_file_id: a reference to an ACTIVE stored
+    #       file whose physical bytes hash-match the registered file
+    #       (the basis document for the reopening);
+    #   (3) a PRIOR confirmation of the identical reopen content
+    #       (canonical hash of disp_id + basis + evidence file) by a
+    #       DIFFERENT executive, recorded through
+    #       /gap-dispositions/{id}/reopen-confirm -- the same
+    #       two-person discipline the CORRECTION/SUPPLEMENT book-entry
+    #       path already applies;
+    #   (4) the closure for the branch x year is not CLOSED (as
+    #       before; reopening a disposition never reopens a closure).
+    # And the previous final disposition must remain historically
+    # traceable: the reopen audit event carries a full snapshot of
+    # the pre-reopen disposition row (previous status, previous
+    # final_disposition_basis, disposed_by, supplement_entry_id) in
+    # its detail, instead of the old behaviour of clearing the basis
+    # field behind a generic audit row with no old values.
+    def _reopen_confirmation_ref(disp_id, values):
+        return canonical_sha256({
+            "disp_id": disp_id,
+            "reopen_basis": values["reopen_basis"],
+            "reopen_evidence_file_id": values["reopen_evidence_file_id"],
+        })
+
+    def _reopen_precheck(db, disp_id, values):
+        disp_peek = get(db, "closure_gap_dispositions", disp_id)
+        get(db, "branches", int(disp_peek["branch_id"]), lock=True)
+        disp = get(db, "closure_gap_dispositions", disp_id, lock=True)
+        pair_closure = db.execute(
+            """SELECT * FROM statutory_book_closures
+               WHERE tenant_id=? AND branch_id=? AND fiscal_year=?
+               FOR UPDATE""",
+            (TENANT_ID, disp["branch_id"], disp["fiscal_year"]),
+        ).fetchone()
+        if pair_closure is not None and pair_closure["status"] == "CLOSED":
+            invalid("対象支店・年度の法定帳簿は既に確定（CLOSED）されているため欠落処置は再開できません")
+        if disp["disposition_status"] != "FINAL_DISPOSITION":
+            invalid("再開できるのは FINAL_DISPOSITION の欠落処置のみです")
+        _physically_verified_evidence_file(
+            db, values["reopen_evidence_file_id"])
+        return disp
+
+    @router.post("/gap-dispositions/{disp_id}/reopen-confirm")
+    def confirm_gap_disposition_reopen(disp_id: int, payload: dict,
+                                       actor=Depends(executive)):
+        values = body_of(
+            payload, ("reopen_basis", "reopen_evidence_file_id"),
+            required=("reopen_basis", "reopen_evidence_file_id"),
+        )
+        _check_str(values["reopen_basis"], "reopen_basis", 10000)
+        if not _is_int(values["reopen_evidence_file_id"]):
+            invalid("reopen_evidence_file_id は整数で指定してください")
+
+        def operation(db):
+            _reopen_precheck(db, disp_id, values)
+            ref = _reopen_confirmation_ref(disp_id, values)
+            audit104(
+                db, actor, "g104.gap_dispositions.reopen_confirm",
+                "closure_gap_dispositions", disp_id, ref=ref)
+            return {"confirmed_by": actor.user_id,
+                    "confirmation_hash": ref}
+
+        return write(operation)
+
     @router.post("/gap-dispositions/{disp_id}/reopen")
     def reopen_gap_disposition(disp_id: int, payload: dict,
                                actor=Depends(hq_finance)):
         values = body_of(
-            payload, ("reopen_basis",), required=("reopen_basis",),
+            payload, ("reopen_basis", "reopen_evidence_file_id"),
+            required=("reopen_basis", "reopen_evidence_file_id"),
         )
         _check_str(values["reopen_basis"], "reopen_basis", 10000)
+        if not _is_int(values["reopen_evidence_file_id"]):
+            invalid("reopen_evidence_file_id は整数で指定してください")
 
         def operation(db):
-            # S3-R1-05: a FINAL_DISPOSITION gap may be lawfully
-            # reopened while its closure is not CLOSED, under the same
-            # common lock discipline.  This is strictly distinct from
-            # reopening the closure itself: a CLOSED closure's original
-            # set stays frozen and its gaps may not be reopened.
-            disp_peek = get(db, "closure_gap_dispositions", disp_id)
-            get(db, "branches", int(disp_peek["branch_id"]), lock=True)
-            disp = get(db, "closure_gap_dispositions", disp_id, lock=True)
-            pair_closure = db.execute(
-                """SELECT * FROM statutory_book_closures
-                   WHERE tenant_id=? AND branch_id=? AND fiscal_year=?
-                   FOR UPDATE""",
-                (TENANT_ID, disp["branch_id"], disp["fiscal_year"]),
-            ).fetchone()
-            if pair_closure is not None and pair_closure["status"] == "CLOSED":
-                invalid("対象支店・年度の法定帳簿は既に確定（CLOSED）されているため欠落処置は再開できません")
-            if disp["disposition_status"] != "FINAL_DISPOSITION":
-                invalid("再開できるのは FINAL_DISPOSITION の欠落処置のみです")
+            # S3-R1-05 + S3-R2-04: a FINAL_DISPOSITION gap may be
+            # lawfully reopened while its closure is not CLOSED, under
+            # the same common lock discipline and the confirmation /
+            # evidence / history conditions frozen above.  This is
+            # strictly distinct from reopening the closure itself: a
+            # CLOSED closure original set stays frozen and its gaps
+            # may not be reopened.
+            disp = _reopen_precheck(db, disp_id, values)
+            ref = _reopen_confirmation_ref(disp_id, values)
+            if not _executive_fact(
+                    db, "g104.gap_dispositions.reopen_confirm",
+                    "closure_gap_dispositions", disp_id, ref,
+                    other_than=actor.user_id):
+                invalid("欠落処置の再開には、再開根拠と根拠ファイルに対する別の役員の事前確認（reopen-confirm）が必要です")
+            previous = {
+                "disposition_status": disp["disposition_status"],
+                "final_disposition_basis": disp["final_disposition_basis"],
+                "disposed_by": disp["disposed_by"],
+                "supplement_entry_id": disp["supplement_entry_id"],
+                "fact_ref": disp["fact_ref"],
+            }
             update(db, actor, "closure_gap_dispositions", disp, dict(
                 disposition_status="PENDING_SUPPLEMENT",
                 final_disposition_basis=None,
@@ -8374,6 +9071,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 db, actor, "g104.gap_dispositions.reopen",
                 "closure_gap_dispositions", disp_id,
                 ref=values["reopen_basis"],
+                note=canonical_json({
+                    "reopen_basis": values["reopen_basis"],
+                    "reopen_evidence_file_id":
+                        values["reopen_evidence_file_id"],
+                    "reopen_confirmation_hash": ref,
+                    "previous_final_disposition": previous,
+                }),
             )
             return dict(get(db, "closure_gap_dispositions", disp_id))
 
@@ -8452,19 +9156,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 excluded.add(complaint_id)
         return excluded
 
-    def complaint_gate(db, contract_id, period_start=None, period_end=None):
-        """S3-R1-07: the gate consumes the SAME as-of fact set as
-        report-set (classification/attribution resolved as of the
-        period end). An UNCLASSIFIED complaint belonging as-of blocks
-        without a reasoned exclusion; a classified statutory
-        complaint whose occurrence time is UNKNOWN is an
-        investigation-gate target for every period it could affect
-        and blocks as well -- it is never silently dropped."""
-        p_start = _as_date(period_start) if period_start is not None else None
-        p_end = _as_date(period_end) if period_end is not None else None
-        b_ids = _contract_building_ids(db, contract_id)
-        excluded_ids = _excluded_complaint_ids(db, contract_id)
-        linked_ids = {
+    def _linked_ids_asof(db, contract_id, p_end):
+        """S3-R2-06(3): the ONE period rule for case links, shared by
+        the gate, report-set and the derived-item probe: a link is a
+        subsequent fact and applies only to periods ending on or
+        after its creation date."""
+        return {
             int(r["complaint_id"])
             for r in db.execute(
                 """SELECT complaint_id, created_at FROM complaint_case_links
@@ -8474,6 +9171,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if p_end is None or r["created_at"] is None
             or _jst_date(r["created_at"]) <= p_end
         }
+
+    def complaint_gate(db, contract_id, period_start=None, period_end=None):
+        """S3-R2-06(3): the gate consumes the SAME single fact set as
+        report-set and the derived-item probe
+        (_complaint_period_facts + _linked_ids_asof) -- it no longer
+        re-implements attribution/link/exclusion semantics. An
+        UNCLASSIFIED complaint belonging as-of blocks without a
+        reasoned exclusion; a classified statutory complaint whose
+        occurrence time is UNKNOWN blocks as well."""
+        p_start = _as_date(period_start) if period_start is not None else None
+        p_end = _as_date(period_end) if period_end is not None else None
+        b_ids = _contract_building_ids(db, contract_id)
+        excluded_ids = _excluded_complaint_ids(db, contract_id)
+        linked_ids = _linked_ids_asof(db, contract_id, p_end)
         rows = db.execute(
             """SELECT * FROM complaints
                WHERE tenant_id=? ORDER BY id""",
@@ -8485,10 +9196,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if cid in excluded_ids:
                 continue
             if p_end is not None:
-                asof_class, asof_contract = _complaint_asof(db, c, p_end)
+                facts = _complaint_period_facts(
+                    db, c, p_start if p_start is not None else p_end,
+                    p_end)
+                asof_class = facts["asof_class"]
+                asof_contract = facts["asof_contract"]
+                occ_unknown = facts["occ_unknown"]
+                occ_d = facts["occ_date"]
             else:
                 asof_class, asof_contract = (
                     c["statutory_class"], c["management_contract_id"])
+                occ_unknown = (c["occurred_unknown"] == 1
+                               or c["occurred_at"] is None)
+                occ_d = (None if occ_unknown
+                         else _jst_date(c["occurred_at"]))
             belongs = (
                 (asof_contract is not None
                  and int(asof_contract) == int(contract_id))
@@ -8500,10 +9221,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if not belongs:
                 continue
             if asof_class == "UNCLASSIFIED":
-                if c["occurred_unknown"] == 1 or c["occurred_at"] is None:
+                if occ_unknown:
                     in_scope = True
                 elif p_start is not None and p_end is not None:
-                    occ_d = _jst_date(c["occurred_at"])
                     in_scope = p_start <= occ_d <= p_end
                 else:
                     in_scope = True
@@ -8514,7 +9234,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             elif (
                 asof_class == "STATUTORY_TENANT"
                 and p_start is not None and p_end is not None
-                and (c["occurred_unknown"] == 1 or c["occurred_at"] is None)
+                and occ_unknown
             ):
                 blockers.append(
                     f"発生時期不明の法定苦情（complaint_id={cid}）は"
@@ -8656,13 +9376,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     db, crow, p_start, p_end)
                 if facts["asof_class"] != "STATUTORY_TENANT":
                     continue
-                linked = db.execute(
-                    """SELECT 1 FROM complaint_case_links
-                       WHERE tenant_id=? AND complaint_id=?
-                         AND management_contract_id=? LIMIT 1""",
-                    (TENANT_ID, int(crow["id"]),
-                     inst["management_contract_id"]),
-                ).fetchone() is not None
+                linked = int(crow["id"]) in _linked_ids_asof(
+                    db, inst["management_contract_id"], p_end)
                 if not (
                     (facts["asof_contract"] is not None
                      and int(facts["asof_contract"])
@@ -9197,6 +9912,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                WHERE tenant_id=? AND complaint_id=? ORDER BY id""",
             (TENANT_ID, complaint_id),
         ).fetchall()
+        if not actions:
+            crow = db.execute(
+                """SELECT * FROM complaints
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, complaint_id),
+            ).fetchone()
+            if crow is not None:
+                actions = legacy_virtual_actions(crow)
         _, _, resolved_dt, _ = derive_complaint_status(actions)
         return actions, resolved_dt
 
@@ -9282,6 +10005,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                WHERE tenant_id=? AND complaint_id=? ORDER BY id""",
             (TENANT_ID, int(c["id"])),
         ).fetchall()
+        if not actions:
+            actions = legacy_virtual_actions(c)
         valid = complaint_valid_actions(actions)
         unknown_actions = [
             a for a in valid if complaint_action_date(a) is None
@@ -9345,15 +10070,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # FIX-E (COV04-M02): case links apply from their creation
             # (a subsequent fact); links created after the period end
             # do not rewrite that period's set.
-            linked_ids = {
-                int(r["complaint_id"])
-                for r in db.execute(
-                    """SELECT complaint_id, created_at FROM complaint_case_links
-                       WHERE tenant_id=? AND management_contract_id=?""",
-                    (TENANT_ID, contract_id),
-                ).fetchall()
-                if r["created_at"] is None or _jst_date(r["created_at"]) <= p_e
-            }
+            linked_ids = _linked_ids_asof(db, contract_id, p_e)
             all_rows = db.execute(
                 """SELECT * FROM complaints
                    WHERE tenant_id=?
@@ -9384,6 +10101,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     continue
 
                 c_view = _complaint_view(c)
+                # S3-R2-06(3): the period view explicitly carries the
+                # as-of classification and attribution it was selected
+                # by, not only the current row's fields.
+                c_view["asof_class"] = facts["asof_class"]
+                c_view["asof_contract"] = facts["asof_contract"]
                 # S3-R1-07 (COV04-M05): period-end and current status
                 # are separate, explicitly named projections.
                 c_view["derived_status"] = facts["current_status"]
@@ -9516,6 +10238,42 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if not _is_int(corrects_index) or not (
                         0 <= corrects_index < len(hist)):
                     invalid("corrects_history_index が履歴の範囲外です")
+                # S3-R2-06(2): a correction must target a real fact
+                # segment, never another ERROR_CORRECTION entry --
+                # history resolution skips correction entries, so
+                # correcting one would succeed with no effect.
+                if hist[corrects_index].get("change_kind") == \
+                        "ERROR_CORRECTION":
+                    invalid("訂正対象が既に訂正記録そのものであるため、"
+                            "訂正の訂正はできません（対象の実績セグメントを"
+                            "指定してください）")
+            # S3-R2-06(4c): frozen retry identity for classify -- an
+            # identical re-send of the immediately preceding segment
+            # (same kind, target class/contract, note, correction
+            # target and occurrence payload) is a retry of the SAME
+            # fact change: no second segment, no second impact.
+            if hist:
+                last = hist[-1]
+                occ_same = (not occ_touched) or (
+                    (occ_unknown and c["occurred_unknown"] == 1)
+                    or (not occ_unknown and occ_at is not None
+                        and c["occurred_at"] is not None
+                        and _jst_date(c["occurred_at"])
+                        == _jst_date(occ_at)))
+                if (last.get("change_kind") == change_kind
+                        and last.get("to") == values["statutory_class"]
+                        and last.get("to_contract_id") == new_contract_id
+                        and last.get("note")
+                        == values["classification_note"]
+                        and last.get("corrects_history_index")
+                        == corrects_index
+                        and c["statutory_class"]
+                        == values["statutory_class"]
+                        and occ_same):
+                    out = _complaint_view(c)
+                    out["report_correction_candidate"] = False
+                    out["idempotent_retry"] = True
+                    return out
             entry = {
                 "from": c["statutory_class"],
                 "to": values["statutory_class"],
@@ -9575,15 +10333,25 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if occ_touched and occ_unknown:
                 after_occ = None
 
+            # S3-R2-06(1): the CURRENT projection is the as-of state
+            # at the END of the (updated) segment timeline, never the
+            # values of the one segment a correction rewrote. For a
+            # SUBSEQUENT_CHANGE the timeline end is the new segment
+            # itself, so this is the same write as before; for an
+            # ERROR_CORRECTION of an early segment it keeps the later
+            # segments' state as the current truth.
+            probe = dict(c)
+            probe["classification_history"] = canonical_json(hist)
+            cur_class, cur_contract = _complaint_asof(
+                db, probe, date(9999, 12, 31))
             patch = dict(
-                statutory_class=values["statutory_class"],
+                statutory_class=cur_class,
                 classification_note=values["classification_note"],
                 classification_history=canonical_json(hist),
             )
             if "reporter_attribute" in values:
                 patch["reporter_attribute"] = values["reporter_attribute"]
-            if "management_contract_id" in values:
-                patch["management_contract_id"] = new_contract_id
+            patch["management_contract_id"] = cur_contract
             if "occurred_at" in values or "occurred_unknown" in values:
                 patch["occurred_at"] = occ_at
                 patch["occurred_unknown"] = 1 if occ_unknown else 0
@@ -9600,10 +10368,29 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 or change_kind == "ERROR_CORRECTION"
             )
             if changed:
+                # S3-R2-06(4b): the check set covers EVERY attribution
+                # the complaint has ever held (segment history and
+                # the attribution-history table), not only the
+                # pre/post values of this one write -- a report
+                # already issued for an old attribution is exactly
+                # what a correction must surface.
                 check_cids = {
                     cid for cid in (c["management_contract_id"], new_contract_id)
                     if cid is not None
                 }
+                for e in hist:
+                    if isinstance(e, dict):
+                        for k in ("from_contract_id", "to_contract_id"):
+                            if e.get(k) is not None:
+                                check_cids.add(e[k])
+                for r in db.execute(
+                        """SELECT from_contract_id, to_contract_id
+                           FROM complaint_attribution_history
+                           WHERE tenant_id=? AND complaint_id=?""",
+                        (TENANT_ID, complaint_id)).fetchall():
+                    for k in ("from_contract_id", "to_contract_id"):
+                        if r[k] is not None:
+                            check_cids.add(r[k])
                 check_cids.update(_linked_contract_ids(db, complaint_id))
                 impact_key = "classify:" + canonical_sha256({
                     "complaint_id": complaint_id,
@@ -9685,6 +10472,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         def operation(db):
             c = get(db, "complaints", complaint_id, lock=True)
             _, resolved_before = _actions_and_resolved(db, complaint_id)
+            target = None
             if atype == "CORRECTION":
                 target = db.execute(
                     """SELECT * FROM complaint_actions
@@ -9693,6 +10481,39 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 ).fetchone()
                 if target is None:
                     invalid("訂正対象のアクションがこの苦情に見つかりません")
+                # S3-R2-06(2): correcting a CORRECTION is a lineage
+                # error -- valid-action resolution already excludes
+                # CORRECTION rows, so it would succeed with no effect.
+                if target["action_type"] == "CORRECTION":
+                    invalid("訂正対象が訂正記録そのものであるため、"
+                            "訂正の訂正はできません（対象の実績アクションを"
+                            "指定してください）")
+            # S3-R2-06(4c): frozen retry identity for action appends
+            # -- a re-send of the identical request (same type, time,
+            # unknown flag, summary, evidence and correction target)
+            # returns the existing fact row; it never creates a
+            # second action row or a second impact.
+            for ex in db.execute(
+                    """SELECT * FROM complaint_actions
+                       WHERE tenant_id=? AND complaint_id=?
+                         AND action_type=? ORDER BY id""",
+                    (TENANT_ID, complaint_id, atype)).fetchall():
+                if (ex["occurred_unknown"] == (1 if occ_unknown else 0)
+                        and ex["summary"] == values["summary"]
+                        and ex["evidence_ref"] == values.get("evidence_ref")
+                        and ex["corrects_action_id"]
+                        == values.get("corrects_action_id")
+                        and (occ_unknown
+                             or (ex["occurred_at"] is not None
+                                 and occ_at is not None
+                                 and ex["occurred_at"] == occ_at))):
+                    acts_now, _ = _actions_and_resolved(db, complaint_id)
+                    (ds_now, lat_now, _, _) = \
+                        derive_complaint_status(acts_now)
+                    return {"action": dict(ex),
+                            "derived_status": ds_now,
+                            "latest_action_type": lat_now,
+                            "idempotent_retry": True}
             row_id = insert(db, actor, "complaint_actions", dict(
                 complaint_id=complaint_id,
                 action_type=atype,
@@ -9731,6 +10552,24 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             act_date = None if occ_unknown else _jst_date(occ_at)
             impact_cids = {c["management_contract_id"]}
             impact_cids.update(_linked_contract_ids(db, complaint_id))
+            # S3-R2-06(4b): historical attributions are checked too.
+            hist_c = _parse_json(c["classification_history"], [])
+            if isinstance(hist_c, list):
+                for e in hist_c:
+                    if isinstance(e, dict):
+                        for k in ("from_contract_id", "to_contract_id"):
+                            if e.get(k) is not None:
+                                impact_cids.add(e[k])
+            # S3-R2-06(4a): for a CORRECTION the changed fact's own
+            # span is the CORRECTED action's occurrence date, not
+            # the correction's registration/occurrence date.
+            if atype == "CORRECTION" and target is not None:
+                tgt_date = complaint_action_date(target)
+                changed_span = ((tgt_date, tgt_date)
+                                if tgt_date is not None else (None, None))
+            else:
+                changed_span = ((act_date, act_date)
+                                if act_date is not None else (None, None))
             _record_impacts(
                 db, actor, complaint_id,
                 impact_key=f"action:{row_id}",
@@ -9739,8 +10578,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 spans=[
                     _relevance_span(occ_d, resolved_before),
                     _relevance_span(occ_d, resolved_after),
-                    (act_date, act_date) if act_date is not None
-                    else (None, None),
+                    changed_span,
                 ],
             )
             audit104(
@@ -9765,6 +10603,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                    WHERE tenant_id=? AND complaint_id=? ORDER BY id""",
                 (TENANT_ID, complaint_id),
             ).fetchall()
+            if not rows:
+                rows = legacy_virtual_actions(
+                    get(db, "complaints", complaint_id))
             (derived_status, latest_action_type,
              derived_resolved_at, latest_state_change) = \
                 derive_complaint_status(rows)
@@ -9807,9 +10648,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             return _create_complaint_case_link(
                 complaint_id, payload, actor)
         except HTTPException as exc:
-            reject_audit(actor, "g104.complaints.case_links.rejected",
-                         "complaint_case_links", complaint_id,
-                         str(exc.detail))
+            # S3-R2-08: the audit object is the REAL request target
+            # (the complaint the link was requested for); the
+            # proposed link identity (case_id + contract) rides in
+            # the reason -- a not-yet-created link row has no id, and
+            # the complaint's id is not a complaint_case_links id.
+            reject_audit(
+                actor, "g104.complaints.case_links.rejected",
+                "complaints", complaint_id,
+                f"{exc.detail} [case_id={payload.get('case_id')} "
+                f"management_contract_id="
+                f"{payload.get('management_contract_id')}]"
+                if isinstance(payload, dict) else str(exc.detail))
             raise
 
     def _create_complaint_case_link(complaint_id, payload, actor):
@@ -9837,8 +10687,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                    WHERE tenant_id=? ORDER BY id LIMIT 1""",
                 (TENANT_ID,),
             ).fetchone()
-            if lock_row is not None:
-                get(db, "branches", int(lock_row["id"]), lock=True)
+            if lock_row is None:
+                # S3-R2-07(2): the common lock object is a hard
+                # precondition -- without it there is no exclusivity
+                # discipline, so creation must fail, never proceed
+                # silently unlocked.
+                invalid("共通ロック対象（支店）が存在しないため、"
+                        "関連付けを作成できません")
+            get(db, "branches", int(lock_row["id"]), lock=True)
             complaint = get(db, "complaints", complaint_id, lock=True)
             get(db, "management_contracts", values["management_contract_id"])
             # S3-R1-09: the relation must be a real business fact
@@ -9848,27 +10704,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # whose valid period covers the occurrence date. Sharing
             # a building at some unrelated time is not a basis.
             occ_d = _complaint_occ_date(complaint)
-            attributed = (
-                complaint["management_contract_id"] is not None
-                and int(complaint["management_contract_id"])
-                == int(values["management_contract_id"])
-            )
-            unit_rel = db.execute(
-                """SELECT 1 FROM management_contract_units mcu
-                   JOIN units u
-                     ON u.tenant_id=mcu.tenant_id AND u.id=mcu.unit_id
-                   WHERE mcu.tenant_id=? AND mcu.management_contract_id=?
-                     AND u.building_id=?
-                     AND (? IS NULL OR (mcu.valid_from<=?
-                                        AND (mcu.valid_to IS NULL
-                                             OR mcu.valid_to>=?)))
-                   LIMIT 1""",
-                (TENANT_ID, values["management_contract_id"],
-                 complaint["building_id"], occ_d, occ_d, occ_d),
-            ).fetchone() is not None
-            if not (attributed or unit_rel):
-                invalid("対象契約と苦情に業務上の関連（同一建物・帰属）が"
-                        "苦情の発生時点で有効でないため関連付けできません")
+            if occ_d is None and complaint["occurred_unknown"] != 1                     and complaint["received_at"] is not None:
+                # Not an UNKNOWN fact: a not-yet-classified legacy
+                # row still carries its recorded reception time,
+                # which is real period evidence (the complaint
+                # existed, in this building, on that date). Only an
+                # explicitly UNKNOWN occurrence (occurred_unknown=1
+                # or an unknown-flagged row) gets NO period evidence.
+                occ_d = _jst_date(complaint["received_at"])
+            # S3-R2-07(3)/M16 ordering: identity checks for an
+            # EXISTING pair (and case_id clashes) are judged
+            # BEFORE the business-relation proof. A resubmission
+            # against an existing link is an identity question
+            # (case_id / basis), not a re-proof of the relation
+            # that was established at creation -- the complaint
+            # may legitimately have become UNKNOWN-timed since.
+            # The relation proof below governs NEW links only.
             existing = db.execute(
                 """SELECT * FROM complaint_case_links
                    WHERE tenant_id=? AND complaint_id=? AND management_contract_id=?
@@ -9885,6 +10736,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     conflict("同一の苦情・契約には異なる case_id が既に"
                              "関連付けられています")
                 original_basis = _case_link_basis(db, int(existing["id"]))
+                if original_basis is None:
+                    # S3-R2-07(3): with no persisted basis audit the
+                    # original request cannot be proven identical to
+                    # this one; presuming equality would silently
+                    # bless an unverifiable retry, so it conflicts
+                    # and the gap must be resolved explicitly.
+                    conflict("既存関連の業務根拠（basis）が記録されて"
+                             "おらず、再提出が同一リクエストであること"
+                             "を確認できないため競合として扱います")
                 if (original_basis is not None
                         and original_basis != values["basis"]):
                     conflict("同一の苦情・契約には異なる業務根拠（basis）が"
@@ -9901,6 +10761,34 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if clash is not None:
                 conflict("この case_id は別の苦情の業務身份に既に"
                          "紐付いています")
+            attributed = (
+                complaint["management_contract_id"] is not None
+                and int(complaint["management_contract_id"])
+                == int(values["management_contract_id"])
+            )
+            # S3-R2-07(1): an UNKNOWN occurrence date is NOT a
+            # wildcard that satisfies every assignment period. With
+            # no occurrence date there is no valid-period evidence,
+            # so the building-assignment relation alone can never
+            # establish a link (the complaint's own attribution
+            # remains a valid basis, checked separately above).
+            unit_rel = False
+            if occ_d is not None:
+                unit_rel = db.execute(
+                    """SELECT 1 FROM management_contract_units mcu
+                       JOIN units u
+                         ON u.tenant_id=mcu.tenant_id AND u.id=mcu.unit_id
+                       WHERE mcu.tenant_id=? AND mcu.management_contract_id=?
+                         AND u.building_id=?
+                         AND mcu.valid_from<=?
+                         AND (mcu.valid_to IS NULL OR mcu.valid_to>=?)
+                       LIMIT 1""",
+                    (TENANT_ID, values["management_contract_id"],
+                     complaint["building_id"], occ_d, occ_d),
+                ).fetchone() is not None
+            if not (attributed or unit_rel):
+                invalid("対象契約と苦情に業務上の関連（同一建物・帰属）が"
+                        "苦情の発生時点で有効でないため関連付けできません")
             row_id = insert(db, actor, "complaint_case_links", dict(
                 case_id=values["case_id"],
                 complaint_id=complaint_id,
@@ -10007,6 +10895,23 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if attributed != contract_id and linked is None and not by_building:
                 invalid("contract_id が苦情の対象契約に一致しません")
             basis = _complaint_exclusion_basis(complaint_id, contract_id, values["basis"])
+            # S3-R2-06(4c): frozen retry identity for exclusions --
+            # an identical re-send (same contract, same basis) of an
+            # ACTIVE determination returns that determination; it
+            # never creates a second row or a second impact.
+            for ex in db.execute(
+                    """SELECT * FROM applicability_determinations
+                       WHERE tenant_id=? AND contract_id=?
+                         AND duty_kind='REPORT'
+                         AND conclusion='NOT_APPLICABLE'
+                         AND status='ACTIVE' ORDER BY id""",
+                    (TENANT_ID, contract_id)).fetchall():
+                try:
+                    ex_basis = _parse_json(ex["basis"], {})
+                except ValueError:
+                    continue
+                if ex_basis == basis:
+                    return _deserialize_row(ex, ("basis",))
             row_id = insert(db, actor, "applicability_determinations", dict(
                 contract_id=values["contract_id"],
                 duty_kind="REPORT",

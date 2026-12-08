@@ -58,7 +58,8 @@ def make_terms(contract, snapshot, effective_from="2026-04-01",
 
 
 tv = make_terms(c, {"owner_party_id": p, "fee_amount": 50000,
-                    "business": "維持管理", "special": "特約A"})
+                    "business": "維持管理", "special": "特約A",
+                    "conclusion_date": "2026-05-01"})
 BASE = {"委託者名": owner_name, "締結年月日": "2026-05-01",
         "対象住宅": "帳簿検証住宅 101号室", "受託業務内容": "維持管理",
         "報酬の額": 50000, "特約・参考事項": "特約A"}
@@ -106,7 +107,10 @@ for i, (label, items) in enumerate(cases):
 
 # Zero fee is a fact when the authoritative fee fact is zero.
 c0 = h.clone_contract("R2M21Z", owner_party_id=p)
-tv0 = make_terms(c0, {"owner_party_id": p, "fee_amount": 0}, version=1)
+tv0 = make_terms(c0, {"owner_party_id": p, "fee_amount": 0,
+                      "business": "維持管理・清掃",
+                      "special": "NONE_CONFIRMED",
+                      "conclusion_date": "2026-05-01"}, version=1)
 s, e = finance.call("POST", f"{G}/book-entries", {
     "recorded_branch_id": b, "recorded_fiscal_year": 2026,
     "entry_kind": "ORIGINAL", "management_contract_id": c0,
@@ -121,7 +125,10 @@ h.check("S3-R1-11 zero fee is accepted when the authoritative fee fact is zero",
 # A lawful confirmation of no special terms is accepted when the terms
 # carry no special-terms fact.
 c1 = h.clone_contract("R2M21N", owner_party_id=p)
-tv1 = make_terms(c1, {"owner_party_id": p, "fee_amount": 50000}, version=1)
+tv1 = make_terms(c1, {"owner_party_id": p, "fee_amount": 50000,
+                      "business": "維持管理",
+                      "special": "NONE_CONFIRMED",
+                      "conclusion_date": "2026-05-01"}, version=1)
 s, e = finance.call("POST", f"{G}/book-entries", {
     "recorded_branch_id": b, "recorded_fiscal_year": 2026,
     "entry_kind": "ORIGINAL", "management_contract_id": c1,
@@ -129,8 +136,9 @@ s, e = finance.call("POST", f"{G}/book-entries", {
     "statutory_items": dict(BASE, 特約・参考事項={"confirmed_none": True}),
     "source_event_ref": f"R2M21-NONE-{tag}", "terms_version_id": tv1,
     "original_fact_date": "2026-06-01"})
-h.check("S3-R1-11 lawful no-special-terms confirmation is accepted when no "
-        "special fact exists", s == 201, f"{s} {e}")
+h.check("S3-R1-11 lawful no-special-terms confirmation is accepted when the "
+        "bound document explicitly confirms none (corrected criterion: a "
+        "missing special field is not a none source)", s == 201, f"{s} {e}")
 
 # Forged historical prefixes on the ordinary path obtain no UNKNOWN
 # exception for the conclusion date.
@@ -162,9 +170,41 @@ h.sql(
     f"'HISTORICAL:R2M21H-{tag}', 3)")
 s_p, prep = finance.call("POST", f"{G}/book-closures/prepare",
                          {"branch_id": bh, "fiscal_year": 2025})
+# CORRECTED CRITERION (S3-R2-03, disclosed): a bare SQL-inserted row
+# carrying a HISTORICAL: prefix is NOT a trusted historical fact --
+# the prefix alone proves nothing at closure either.  Closure must
+# treat the row as incomplete until a traceable takeover record
+# (migration registry: POSTED batch + POSTED item targeting this
+# entry) proves its historical qualification.
 s_c, closed = exec1.call("POST", f"{G}/book-closures/{prep['id']}/close", {})
-h.check("S3-R1-11 genuine historical fact keeps UNKNOWN conclusion-date "
-        "semantics at closure revalidation (not treated as incomplete)",
+h.check("S3-R2-03 prefix-only historical row is NOT trusted at closure "
+        "revalidation (no provenance record)",
+        s_c >= 400, f"{s_c} {closed}")
+hist_entry_id = int(h.sql(
+    "SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
+    f"AND source_event_ref='HISTORICAL:R2M21H-{tag}'"))
+h.sql(
+    "INSERT INTO migration_batches (tenant_id, batch_code, migration_kind, "
+    "source_description, cutoff_date, first_open_month, status, "
+    "control_totals, created_by, posted_by) VALUES "
+    f"(1, 'MB-R3A-{tag}', 'INITIAL_ONBOARDING', 'R3A historical takeover', "
+    "'2025-03-31', '2025-04-01', 'POSTED', '{}', 3, 3)")
+batch_id = int(h.sql(
+    f"SELECT id FROM migration_batches WHERE batch_code='MB-R3A-{tag}'"))
+zero_hash = "0" * 64
+h.sql(
+    "INSERT INTO migration_batch_items (tenant_id, batch_id, source_system, "
+    "source_namespace, source_record_key, source_identity_key, "
+    "object_category, source_payload_hash, target_entity_type, "
+    "target_entity_id, source_amount, result, item_role, created_by) VALUES "
+    f"(1, {batch_id}, 'LEGACY_BOOK', 'statutory_book', 'R2M21H-{tag}', "
+    f"'statutory_book_entries:{hist_entry_id}', 'BOOK_ENTRY', "
+    f"'{zero_hash}', 'statutory_book_entries', {hist_entry_id}, 0, "
+    "'POSTED', 'ROOT', 3)")
+s_c, closed = exec1.call("POST", f"{G}/book-closures/{prep['id']}/close", {})
+h.check("S3-R1-11 genuine historical fact (proven by a POSTED migration "
+        "takeover record) keeps UNKNOWN conclusion-date semantics at "
+        "closure revalidation (not treated as incomplete)",
         s_c == 200 and closed["status"] == "CLOSED", f"{s_c} {closed}")
 
 print(f"stage3r2_m21: PASS={h.PASS_COUNT} FAIL={len(h.FAILURES)} {h.FAILURES}")
