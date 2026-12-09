@@ -313,6 +313,35 @@ IMPL_FULL = [
 ]
 
 
+def link_evidence(inst_id, snapshot):
+    import re as _re
+    items = (snapshot or {}).get("implementation_items")
+    entries = []
+    if isinstance(items, dict):
+        entries = list(items.values())
+    elif isinstance(items, list):
+        entries = [it for it in items if isinstance(it, dict)]
+    fids = set()
+    for it in entries:
+        for fld in ("evidence_ref", "fact_ref", "basis_ref", "evidence",
+                    "na_basis", "applicability_basis", "basis"):
+            v = it.get(fld)
+            if isinstance(v, str):
+                fids.update(int(x) for x in _re.findall(r"stored_file:(\d+)", v))
+    issued_at = h.sql(
+        f"SELECT issued_at FROM document_instances WHERE id={inst_id}")
+    for fid in sorted(fids):
+        if not h.sql(f"SELECT id FROM stored_files WHERE id={fid}"):
+            continue
+        h.sql(
+            "INSERT INTO file_links (tenant_id, file_id, entity_type, "
+            "entity_id, link_role, visibility_class, linked_by, "
+            "created_by, updated_by, created_at, updated_at) "
+            f"VALUES (1, {fid}, 'DOCUMENT_INSTANCE', {inst_id}, "
+            f"'EVIDENCE', 'INTERNAL', 4, 4, 4, '{issued_at}', '{issued_at}') "
+            "ON DUPLICATE KEY UPDATE id=id")
+
+
 def create_baseline(items, ref_tag):
     ver_num = h.next_baseline_version("STATUTORY_REPORT")
     s, base = post("/baselines", {
@@ -396,6 +425,7 @@ def required_set_persistence():
     s_i, issued = post(f"/instances/{inst['id']}/issue", {})
     if not setup_ok("RW4-M03 issue report", (s_i, issued), 200):
         return
+    link_evidence(inst["id"], snapshot)
     h.check("RW4-M03 issue does not rewrite confirmed content_snapshot/content_hash",
             issued["content_snapshot"] == pre_snapshot
             and issued["content_hash"] == pre_hash
@@ -480,6 +510,8 @@ def try_issue_report(contract, party, impl_items=None):
         return s, inst, None
     post(f"/instances/{inst['id']}/second-confirm", {}, client=exec1)
     s_i, b_i = post(f"/instances/{inst['id']}/issue", {})
+    if s_i == 200:
+        link_evidence(inst["id"], snapshot)
     return s_i, b_i, inst["id"]
 
 

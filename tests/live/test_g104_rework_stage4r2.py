@@ -224,6 +224,13 @@ items = done_items()
 items[0] = {"item": "item1", "status": "DONE",
             "evidence_ref": f"stored_file:{f_other}"}
 r = issue_report(c, p, P_START, P_END, items=items)
+# S4R3 fixture correction (proposition unchanged): the shared harness
+# now auto-associates cited files with the citing instance; A01's
+# proposition is a file whose ONLY association is the foreign
+# contract, so the harness-added link to this instance is removed
+# again before validation.
+h.sql(f"DELETE FROM file_links WHERE file_id={f_other} "
+      f"AND entity_type='DOCUMENT_INSTANCE' AND entity_id={r['id']}")
 rv = valid(r["id"])
 h.check("S4R2-A01 tenant ACTIVE file linked to another contract does "
         "not prove this contract's item (COV03-M13)",

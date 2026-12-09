@@ -1,5 +1,6 @@
 """Shared harness for G1-04 live suites (adapted from b4harness.py)."""
 import hashlib
+import re
 import http.cookiejar
 import json
 import subprocess
@@ -378,7 +379,8 @@ def build_snapshot_for_baseline(manager, legal_class, title="テスト文書", e
 
 def create_and_issue_doc(manager, exec_c, doc_type, ver_id, contract_id, party_id, *,
                          business_root_key=None, applicability_mode="FULL",
-                         content_snapshot=None, subject_refs=None, source_event_id=None):
+                         content_snapshot=None, subject_refs=None, source_event_id=None,
+                         auto_link_evidence=True):
     """Create a DRAFT instance, executive second-confirm, and issue it."""
     if content_snapshot is None:
         content_snapshot = build_snapshot_for_baseline(
@@ -405,6 +407,45 @@ def create_and_issue_doc(manager, exec_c, doc_type, ver_id, contract_id, party_i
     assert s2 == 200, (s2, sc)
     s3, iss = manager.call("POST", f"{G104}/instances/{inst['id']}/issue", {})
     assert s3 == 200, (s3, iss)
+    if auto_link_evidence:
+        # S4R3 fixture supplementation (verdict S4-R2-01): a stored_file
+        # cited by an issued instance receives its real, verifiable
+        # business association -- a file_links row to THIS document
+        # instance, established at the instance's issuance time. The
+        # product predicate (positive association + item/proof
+        # relevance + cutoff provability) consumes exactly this link.
+        items = (content_snapshot or {}).get("implementation_items")
+        entries = []
+        if isinstance(items, dict):
+            entries = list(items.values())
+        elif isinstance(items, list):
+            entries = [it for it in items if isinstance(it, dict)]
+        fids = set()
+        for it in entries:
+            for fld in ("evidence_ref", "fact_ref", "basis_ref", "evidence",
+                        "na_basis", "applicability_basis", "basis"):
+                v = it.get(fld)
+                if isinstance(v, str):
+                    fids.update(int(x) for x in
+                                re.findall(r"stored_file:(\d+)", v))
+        issued_at = iss.get("issued_at") if isinstance(iss, dict) else None
+        for fid in sorted(fids):
+            if not sql(f"SELECT id FROM stored_files WHERE id={fid}"):
+                continue
+            if issued_at:
+                sql("INSERT INTO file_links (tenant_id, file_id, entity_type, "
+                    "entity_id, link_role, visibility_class, linked_by, "
+                    "created_by, updated_by, created_at, updated_at) "
+                    f"VALUES (1, {fid}, 'DOCUMENT_INSTANCE', {int(iss['id'])}, "
+                    f"'EVIDENCE', 'INTERNAL', 4, 4, 4, '{issued_at}', '{issued_at}') "
+                    "ON DUPLICATE KEY UPDATE id=id")
+            else:
+                sql("INSERT INTO file_links (tenant_id, file_id, entity_type, "
+                    "entity_id, link_role, visibility_class, linked_by, "
+                    "created_by, updated_by) "
+                    f"VALUES (1, {fid}, 'DOCUMENT_INSTANCE', {int(iss['id'])}, "
+                    "'EVIDENCE', 'INTERNAL', 4, 4, 4) "
+                    "ON DUPLICATE KEY UPDATE id=id")
     return iss
 
 
