@@ -10993,17 +10993,46 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         r"(stored_file|settlement|fee_accrual|complaint|"
         r"document_instance|contract):(\d+)")
 
-    def _report_fact_ref_valid(db, inst, value, *, allow_contract=False):
-        """COV03-M13 / Q5: a basis / evidence reference is credible
-        only as a typed reference (<kind>:<id>) resolving to an
-        existing fact bound to THIS report's contract (or, for
-        stored_file, an ACTIVE stored evidence file of the tenant).
-        Free text alone never resolves (source-proof discipline: a
-        matching string is not an identity). Returns True on the
-        first token that resolves."""
+    def _report_fact_ref_valid(db, inst, value, *, allow_contract=False,
+                               item_key=None, proof="IMPLEMENTED",
+                               at_cutoff=None):
+        """COV03-M13 / Q5 + S4-R1-01: a basis / evidence reference is
+        credible only as a typed reference (<kind>:<id>) that proves
+        THIS report item: bound to this report's contract, to the
+        report period (or the fact's applicable period) and to the
+        item's proof nature (IMPLEMENTED fact vs NOT_APPLICABLE fact),
+        and the source itself must be in a determined/effective state.
+        In particular (verdict S4-R1-01): a tenant ACTIVE stored_file
+        that is linked to ANOTHER contract proves nothing here;
+        a settlement proves the money item only when FINALIZED (the
+        M23-F1 determined-state parity) and inside the report period;
+        a document_instance must be ISSUED, of this contract, and its
+        period must overlap the report period; the contract ID itself
+        never proves an item (in particular never NOT_APPLICABLE).
+        When at_cutoff is given (S4-R1-02), dated source confirmations
+        (settlement / fee-accrual last-change time, document issuance)
+        must additionally be provable no later than the cutoff; a
+        confirmation that only exists after the cutoff cannot create
+        cutoff-time proof. stored_file carries no reliable
+        confirmation instant in this schema, so its cutoff discipline
+        is the link discipline above, not a fabricated timestamp."""
         if not isinstance(value, str) or not value.strip():
             return False
         contract_id = int(inst["management_contract_id"])
+        srefs = _parse_json(inst["subject_refs"], {})
+        p_start, p_end, period_err = _report_period(
+            srefs if isinstance(srefs, dict) else {})
+        if period_err is not None:
+            return False
+
+        def _confirmed_by_cutoff(raw):
+            if at_cutoff is None:
+                return True
+            parsed = _s4b_parse_fact(raw)
+            if parsed is None:
+                return False
+            return _s4b_not_after(parsed, at_cutoff)
+
         for kind, raw_id in _REPORT_REF_TOKEN.findall(value):
             rid = int(raw_id)
             if kind == "stored_file":
@@ -11012,30 +11041,83 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                        WHERE tenant_id=? AND id=?""",
                     (TENANT_ID, rid),
                 ).fetchone()
-                if row is not None and row["status"] == "ACTIVE":
-                    return True
+                if row is None or row["status"] != "ACTIVE":
+                    continue
+                # Link discipline: a file explicitly linked to a
+                # contract / document of ANOTHER contract belongs to
+                # that other matter and proves nothing here. A file
+                # with no contract/document link is tenant-level
+                # evidence (the pre-R2 fixture form) and stays usable.
+                links = db.execute(
+                    """SELECT entity_type, entity_id FROM file_links
+                       WHERE tenant_id=? AND file_id=?""",
+                    (TENANT_ID, rid),
+                ).fetchall()
+                foreign = False
+                for lk in links:
+                    if lk["entity_type"] == "MANAGEMENT_CONTRACT":
+                        if int(lk["entity_id"]) != contract_id:
+                            foreign = True
+                    elif lk["entity_type"] == "DOCUMENT_INSTANCE":
+                        doc = db.execute(
+                            """SELECT management_contract_id
+                               FROM document_instances
+                               WHERE tenant_id=? AND id=?""",
+                            (TENANT_ID, int(lk["entity_id"])),
+                        ).fetchone()
+                        if doc is not None and int(
+                                doc["management_contract_id"]) != contract_id:
+                            foreign = True
+                if foreign:
+                    continue
+                return True
             elif kind == "settlement":
+                if item_key is not None and \
+                        item_key != REPORT_DERIVED_MONEY_KEY:
+                    continue
                 row = db.execute(
-                    """SELECT management_contract_id FROM owner_settlements
+                    """SELECT * FROM owner_settlements
                        WHERE tenant_id=? AND id=?""",
                     (TENANT_ID, rid),
                 ).fetchone()
-                if row is not None and \
-                        int(row["management_contract_id"]) == contract_id:
-                    return True
+                if row is None or \
+                        int(row["management_contract_id"]) != contract_id:
+                    continue
+                # M23-F1 parity: only the determined state proves an
+                # implemented money fact (DRAFT / SUBMITTED / APPROVED
+                # do not, exactly as in the money derivation).
+                if row["status"] != "FINALIZED":
+                    continue
+                month = _as_date(row["settlement_month"])
+                if month is None or not (p_start <= month <= p_end):
+                    continue
+                if not _confirmed_by_cutoff(row["updated_at"]):
+                    continue
+                return True
             elif kind == "fee_accrual":
+                if item_key is not None and \
+                        item_key != REPORT_DERIVED_MONEY_KEY:
+                    continue
                 row = db.execute(
                     """SELECT * FROM management_fee_accruals
                        WHERE tenant_id=? AND id=?""",
                     (TENANT_ID, rid),
                 ).fetchone()
-                if (
-                    row is not None
-                    and int(row["management_contract_id"]) == contract_id
-                    and _fee_accrual_effective(row)
-                ):
-                    return True
+                if row is None or \
+                        int(row["management_contract_id"]) != contract_id:
+                    continue
+                if not _fee_accrual_effective(row):
+                    continue
+                month = _as_date(row["period_month"])
+                if month is None or not (p_start <= month <= p_end):
+                    continue
+                if not _confirmed_by_cutoff(row["updated_at"]):
+                    continue
+                return True
             elif kind == "complaint":
+                if item_key is not None and \
+                        item_key != REPORT_DERIVED_COMPLAINTS_KEY:
+                    continue
                 row = db.execute(
                     """SELECT management_contract_id FROM complaints
                        WHERE tenant_id=? AND id=?""",
@@ -11049,19 +11131,36 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     return True
             elif kind == "document_instance":
                 row = db.execute(
-                    """SELECT management_contract_id FROM document_instances
+                    """SELECT * FROM document_instances
                        WHERE tenant_id=? AND id=?""",
                     (TENANT_ID, rid),
                 ).fetchone()
-                if (
-                    row is not None
-                    and rid != int(inst["id"])
-                    and int(row["management_contract_id"]) == contract_id
-                ):
-                    return True
+                if row is None or rid == int(inst["id"]):
+                    continue
+                if int(row["management_contract_id"]) != contract_id:
+                    continue
+                # The proving document must itself be in an effective
+                # state (ISSUED; a draft / void / superseded draft
+                # proves nothing) and its own period must overlap the
+                # report period (proof relation to THIS matter).
+                if row["status"] != "ISSUED":
+                    continue
+                drefs = _parse_json(row["subject_refs"], {})
+                d_start, d_end, d_err = _report_period(
+                    drefs if isinstance(drefs, dict) else {})
+                if d_err is not None:
+                    continue
+                if d_end < p_start or d_start > p_end:
+                    continue
+                if not _confirmed_by_cutoff(row["issued_at"]):
+                    continue
+                return True
             elif kind == "contract":
-                if allow_contract and rid == contract_id:
-                    return True
+                # S4-R1-01 (A04): the contract's own existence never
+                # proves a specific item, implemented or not
+                # applicable. allow_contract is retained in the
+                # signature for call-site compatibility only.
+                continue
         return False
 
     def _required_set_hash(instance_id, baseline_id, baseline_version,
@@ -11415,7 +11514,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         or item.get("basis_ref")
                         or item.get("evidence")
                     )
-                    if not _report_fact_ref_valid(db, inst, impl_ref):
+                    if not _report_fact_ref_valid(db, inst, impl_ref,
+                                                  item_key=key,
+                                                  proof="IMPLEMENTED"):
                         reasons.append(
                             f"項目 {key} の {item_status} に実施事実への"
                             "有効な根拠引用がありません（COV03-M13/Q5）"
@@ -11438,7 +11539,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             "NOT_APPLICABLE にできません（RW3-M04）"
                         )
                     elif not _report_fact_ref_valid(
-                        db, inst, basis, allow_contract=True
+                        db, inst, basis, allow_contract=True,
+                        item_key=key, proof="NOT_APPLICABLE"
                     ):
                         # COV03-M13 (S4A): the basis must point at a
                         # verifiable applicability fact of this
@@ -11590,6 +11692,46 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ok, _reasons = _report_valid_check(db, inst)
         if not ok:
             return False
+        # S4-R1-02 (COV03-M14): current Valid is not enough -- every
+        # OTHER necessary condition must also be provable AT the
+        # renewal cutoff. In particular each item's proof source must
+        # already have been confirmed by the cutoff (a settlement
+        # FINALIZED only after the renewal, or a proving document
+        # issued only after it, cannot retroactively create
+        # renewal-time eligibility). Sources whose confirmation time
+        # cannot be proven are treated as not provable at the cutoff
+        # inside _report_fact_ref_valid(at_cutoff=...).
+        snap = _parse_json(inst["content_snapshot"], {})
+        impl_items = snap.get("implementation_items") \
+            if isinstance(snap, dict) else None
+        entries = []
+        if isinstance(impl_items, dict):
+            entries = list(impl_items.items())
+        elif isinstance(impl_items, list):
+            entries = [
+                (it.get("item") or it.get("item_key") or it.get("name"), it)
+                if isinstance(it, dict) else (None, it)
+                for it in impl_items
+            ]
+        for key, item in entries:
+            if not isinstance(item, dict):
+                continue
+            st = item.get("status")
+            if st in ("IMPLEMENTED", "DONE"):
+                ref = (item.get("evidence_ref") or item.get("fact_ref")
+                       or item.get("basis_ref") or item.get("evidence"))
+                if not _report_fact_ref_valid(
+                        db, inst, ref, item_key=key,
+                        proof="IMPLEMENTED", at_cutoff=cutoff):
+                    return False
+            elif st == "NOT_APPLICABLE":
+                basis = (item.get("na_basis")
+                         or item.get("applicability_basis")
+                         or item.get("basis") or item.get("note"))
+                if basis and not _report_fact_ref_valid(
+                        db, inst, basis, item_key=key,
+                        proof="NOT_APPLICABLE", at_cutoff=cutoff):
+                    return False
         return _explanation_and_delivery_at(
             db, inst,
             lambda fact: fact is not None and _s4b_not_after(fact, cutoff))
@@ -11701,6 +11843,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         closed. The original row is never mutated here."""
         if row["determination"] != "EXEMPT":
             return False
+        # S4-R1-03-A (COV03-M16): a correction determination that
+        # corrects THIS row and is not itself EXEMPT supersedes it --
+        # the corrected-away EXEMPT may no longer be consumed, with
+        # no separate manual invalidation required. The original row
+        # itself is retained unmutated (history preserved).
+        for other in db.execute(
+                """SELECT * FROM report_exemption_determinations
+                   WHERE tenant_id=? AND contract_id=?
+                     AND determination != 'EXEMPT'""",
+                (TENANT_ID, int(row["contract_id"]))).fetchall():
+            ob = _s4b_binding_of(other)
+            if ob is not None and \
+                    ob.get("corrects_exemption_id") == int(row["id"]):
+                return False
         binding = _s4b_binding_of(row)
         if binding is None:
             return False
@@ -11930,29 +12086,67 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             f"更新前1年間（{win_start}〜{win_end}）を連続カバーできていません"
                         )
 
-            pending_reports = db.execute(
-                """SELECT id, status FROM document_instances
-                   WHERE tenant_id=? AND management_contract_id=?
-                     AND document_type IN ('PERIODIC_REPORT', 'FINAL_REPORT')
-                     AND status IN ('DRAFT', 'CORRECTED')""",
-                (TENANT_ID, cid),
-            ).fetchall()
+            # S4-R1-02 (COV03-M14): the unfinished-report check is
+            # rebuilt AT the renewal instant, never from current
+            # state. A report counts as blocking at the renewal only
+            # when it already existed at the cutoff (record creation
+            # no later than the cutoff) and had not been issued by
+            # the cutoff: a draft created after the renewal for the
+            # next period cannot negate established eligibility
+            # (B02), and a report that was pending at the renewal
+            # still blocks even after it is later issued/completed
+            # (B03). CORRECTED rows block when no successor had been
+            # issued by the cutoff. Existence/issuance are compared
+            # at the renewal fact's own precision via the S4B fact
+            # comparison (same-day order unprovable fails closed,
+            # Q1-B semantics preserved).
+            pending_reports = []
+            cutoff = _s4b_renewal_cutoff(renewal_ce) \
+                if renewal_ce is not None else None
+            if cutoff is not None:
+                all_reports = db.execute(
+                    """SELECT * FROM document_instances
+                       WHERE tenant_id=? AND management_contract_id=?
+                         AND document_type IN ('PERIODIC_REPORT', 'FINAL_REPORT')
+                       ORDER BY id""",
+                    (TENANT_ID, cid),
+                ).fetchall()
+                for pr in all_reports:
+                    created = _s4b_parse_fact(pr["created_at"])
+                    if created is None or not _s4b_not_after(created, cutoff):
+                        continue
+                    issued = _s4b_parse_fact(pr["issued_at"])
+                    if issued is not None and _s4b_not_after(issued, cutoff):
+                        continue
+                    if pr["status"] == "CORRECTED":
+                        pass  # handled below
+                    elif True:
+                        # Existed at the cutoff and not issued by
+                        # it: it WAS an unfinished (draft) report at
+                        # the renewal, whatever its current status
+                        # (a later issuance does not erase that).
+                        pending_reports.append(pr)
+                    if pr["status"] == "CORRECTED":
+                        rep2 = db.execute(
+                            """SELECT issued_at FROM document_instances
+                               WHERE tenant_id=? AND supersedes_instance_id=?
+                                 AND status='ISSUED'""",
+                            (TENANT_ID, pr["id"]),
+                        ).fetchall()
+                        if not any(
+                                _s4b_not_after(
+                                    _s4b_parse_fact(r2["issued_at"]), cutoff)
+                                for r2 in rep2):
+                            pending_reports.append(pr)
             for pr in pending_reports:
-                if pr["status"] == "DRAFT":
+                if pr["status"] in ("DRAFT", "ISSUED", "VOID"):
                     fail_reasons.append(
                         f"未発行（DRAFT）の報告書（id={pr['id']}）が残存しています"
                     )
                 else:
-                    rep = db.execute(
-                        """SELECT id FROM document_instances
-                           WHERE tenant_id=? AND supersedes_instance_id=?
-                             AND status='ISSUED' LIMIT 1""",
-                        (TENANT_ID, pr["id"]),
-                    ).fetchone()
-                    if rep is None:
-                        fail_reasons.append(
-                            f"訂正中（CORRECTED）の報告書（id={pr['id']}）の後続発行が未完了です"
-                        )
+                    fail_reasons.append(
+                        f"訂正中（CORRECTED）の報告書（id={pr['id']}）の後続発行が未完了です"
+                    )
             binding["conditions"]["no_pending_reports"] = not any(
                 "未発行" in r or "訂正中" in r for r in fail_reasons)
 
@@ -12013,19 +12207,32 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if row["invalidated_at"] is not None:
                 conflict("この報告書免除判定は既に失効しています")
             now = _now_utc()
-            if eff_raw is not None:
-                eff = _check_fact_time(eff_raw, "effective_at")
-                eff_iso = eff.isoformat() if eff is not None else None
-            elif kind == "EXPIRY_NATURAL":
-                # Natural expiry takes effect the day after the
-                # derived applicable period ends.
-                eff_iso = None
+            if kind == "EXPIRY_NATURAL":
+                # S4-R1-03-C (COV03-M16): natural expiry is a fact of
+                # the applicable period itself. Its effective time is
+                # ALWAYS derived here from the period (the day after
+                # the derived applicable period ends); a
+                # caller-supplied effective_at may neither advance
+                # nor delay it and is ignored for this kind.
                 ap = row["applicable_period"] or ""
                 m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})", ap.strip())
                 if m:
                     eff_iso = (_as_date(m.group(2)) + timedelta(days=1)).isoformat()
                 else:
                     eff_iso = now.date().isoformat()
+            elif eff_raw is not None:
+                eff = _check_fact_time(eff_raw, "effective_at")
+                eff_iso = eff.isoformat() if eff is not None else None
+                if kind == "FUTURE_REVOCATION" and eff is not None:
+                    # S4-R1-03-C: a future revocation takes effect at
+                    # the actual condition change; a caller date in
+                    # the past may not backdate it (no retroactive
+                    # revocation) -- it is clamped to the invalidation
+                    # instant, never earlier.
+                    eff_dt = eff if isinstance(eff, datetime) else \
+                        datetime(eff.year, eff.month, eff.day)
+                    if eff_dt < now:
+                        eff_iso = now.isoformat()
             elif kind == "ORIGINAL_ERROR":
                 binding = _s4b_binding_of(row)
                 eff_iso = (binding or {}).get("renewal_fact_at") or now.isoformat()
@@ -13963,14 +14170,35 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             term_d = c_end
                         elif c_end is None:
                             uncertain_term = True
+                        else:
+                            # S4-R1-04-C (COV04-M13): status says
+                            # ended but the termination date is still
+                            # in the future -- an explicit state/fact
+                            # contradiction, never silently treated
+                            # as a normal active lifecycle.
+                            add_gap(cid, {
+                                "kind": "TERMINATION_DATE_CONTRADICTION",
+                                "contract_id": cid,
+                                "end_date": c_end.isoformat(),
+                            })
                 if uncertain_term:
+                    # S4-R1-04-C: the uncertainty is explicit; the
+                    # contract is NOT skipped wholesale -- the annual
+                    # section below still runs (its independently
+                    # provable duties stay visible through the other
+                    # channels), but no termination date is presumed,
+                    # so no annual period is fabricated from an
+                    # unknown termination and no final obligation is
+                    # derived (cf. D-C-N07b: no presumed date).
                     add_gap(cid, {
                         "kind": "TERMINATION_DATE_UNCERTAIN",
                         "contract_id": cid,
                     })
-                    continue
 
-                if _add_years_date(start_d, 1) <= today or term_d is not None:
+                if True:  # S4-R1-04-A: entry is governed solely by
+                    # report_periods inside the loop (the former outer
+                    # _add_years_date guard disagreed with it on
+                    # leap-day boundaries and is removed).
                     # S4B (M15/M16): exemption consumption is per-period
                     # and revalidated at consumption time via
                     # _s4b_exemption_covers -- an EXEMPT determination
@@ -13995,6 +14223,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             break
                         applicable_by_contract[cid] = True
                         cov = _report_complete_check(db, cid, p_s, p_e)
+                        if uncertain_term:
+                            # No annual gap is fabricated from an
+                            # unknown termination date (D-C-N07b).
+                            idx += 1
+                            continue
                         if not cov["complete"]:
                             if any(_s4b_exemption_covers(db, r, p_s, p_e)
                                    for r in exempt_rows):
@@ -14046,6 +14279,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         if rs is None or re_ is None:
                             continue
                         if rs <= f_start and re_ >= term_d:
+                            # S4-R1-04-B (COV04-M13): the same
+                            # single-report maximum-period qualification
+                            # as _report_complete_check -- an over-long
+                            # FINAL_REPORT never discharges the
+                            # final-report obligation.
+                            if re_ > _add_years_date(rs, 1) - timedelta(days=1):
+                                continue
                             covered = True
                             break
                     if not covered:
