@@ -791,10 +791,35 @@ def _migration_item_for_row(db, row):
     ).fetchone()
 
 
+def _previous_fiscal_year(db, fiscal_year):
+    """The fiscal year preceding ``fiscal_year`` BY THE FISCAL-YEAR
+    TABLE (start_date order) -- the one derivation used by carryover
+    generation, closure and source verification alike (S3-R4-03-03:
+    the R4 verification side used recorded_fiscal_year - 1 while
+    generation used the table; they are not equivalent under every
+    year configuration)."""
+    row = db.execute(
+        "SELECT start_date FROM fiscal_years "
+        "WHERE tenant_id=? AND fiscal_year=?",
+        (TENANT_ID, int(fiscal_year)),
+    ).fetchone()
+    if row is None:
+        return int(fiscal_year) - 1
+    prev = db.execute(
+        """SELECT fiscal_year FROM fiscal_years
+           WHERE tenant_id=? AND start_date<?
+           ORDER BY start_date DESC LIMIT 1""",
+        (TENANT_ID, row["start_date"]),
+    ).fetchone()
+    return int(prev["fiscal_year"]) if prev else int(fiscal_year) - 1
+
+
 def _carryover_prev_row(db, row):
-    """The previous-year row a carryover of THIS row would have been
-    derived from: the latest row of the same contract in the same
-    branch in the preceding fiscal year."""
+    """LEGACY dynamic lookup: the latest previous-year row of the
+    same contract in the same branch.  Used ONLY for carryover rows
+    created before generation-time bindings existed; a bound row is
+    always resolved through _carryover_bound_prev_row."""
+    prev_fy = _previous_fiscal_year(db, row["recorded_fiscal_year"])
     return db.execute(
         """SELECT * FROM statutory_book_entries
            WHERE tenant_id=? AND management_contract_id=?
@@ -802,11 +827,46 @@ def _carryover_prev_row(db, row):
                   OR (origin_branch_id=? AND origin_fiscal_year=?))
            ORDER BY id DESC LIMIT 1""",
         (TENANT_ID, int(row["management_contract_id"]),
-         int(row["recorded_branch_id"]),
-         int(row["recorded_fiscal_year"]) - 1,
-         int(row["recorded_branch_id"]),
-         int(row["recorded_fiscal_year"]) - 1),
+         int(row["recorded_branch_id"]), prev_fy,
+         int(row["recorded_branch_id"]), prev_fy),
     ).fetchone()
+
+
+def _carryover_bound_prev_row(db, row):
+    """The source row BOUND to this carryover row at generation time:
+    the per-row carryover audit written by the generation operation
+    itself names the actual source row id.  None when the row carries
+    no generation binding."""
+    hits = db.execute(
+        """SELECT reason FROM audit_events
+           WHERE action='g104.book.carryover'
+             AND object_type='statutory_book_entries'
+             AND object_id=? ORDER BY id""",
+        (int(row["id"]),),
+    ).fetchall()
+    for hit in hits:
+        detail = _parse_json(hit["reason"], {})
+        note = detail.get("note") if isinstance(detail, dict) else None
+        if isinstance(note, str):
+            m = re.search(r"source_entry_id=([1-9][0-9]*)", note)
+            if m is not None:
+                return db.execute(
+                    "SELECT * FROM statutory_book_entries "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, int(m[1])),
+                ).fetchone()
+    return None
+
+
+def _carryover_source_row(db, row):
+    """The concrete previous-year source row of a carryover row: the
+    generation-time binding when present (immutable -- a later
+    previous-year correction never rebinds it), else the legacy
+    dynamic lookup for rows created before bindings existed."""
+    bound = _carryover_bound_prev_row(db, row)
+    if bound is not None:
+        return bound
+    return _carryover_prev_row(db, row)
 
 
 def _row_provenance_trusted(db, row, _depth=0):
@@ -866,7 +926,7 @@ def _row_provenance_trusted(db, row, _depth=0):
         ).fetchone()
         if hit is None:
             return False
-        prev = _carryover_prev_row(db, row)
+        prev = _carryover_source_row(db, row)
         if prev is None:
             return False
         return _row_provenance_trusted(db, prev, _depth + 1)
@@ -906,7 +966,7 @@ def _book_row_inheritance_items(db, row):
             return payload["statutory_items"]
         return None
     if ref.startswith("CARRYOVER:"):
-        prev = _carryover_prev_row(db, row)
+        prev = _carryover_source_row(db, row)
         if prev is None:
             return None
         items = _parse_json(prev["statutory_items"], {})
@@ -993,6 +1053,24 @@ def _book_row_trusted_event_date(db, row):
     if event is None:
         return None
     return _event_fact_date(event["fact_at"], event["fact_precision"])
+
+
+def _book_row_concl_event_kind(db, row):
+    """The event_kind of the conclusion event a stored row's lineage
+    root is bound to (CONCL:<id>), else None.  The statutory
+    predicate distinguishes what an event can prove by its kind
+    (S3-R4-03-01): only an INITIAL event proves a conclusion date."""
+    root = _book_row_root(db, row)
+    ref = root["source_event_ref"] or ""
+    concl = re.fullmatch(r"CONCL:([1-9][0-9]{0,18})", ref)
+    if concl is None:
+        return None
+    event = db.execute(
+        "SELECT event_kind FROM conclusion_events "
+        "WHERE tenant_id=? AND id=?",
+        (TENANT_ID, int(concl[1])),
+    ).fetchone()
+    return event["event_kind"] if event is not None else None
 
 
 def _statutory_sources_from_snapshot(snapshot):
@@ -1417,13 +1495,21 @@ def _statutory_items_problems(items, historical, sources=None,
                     except Exception:
                         ok = False
                 if ok and not proven:
-                    # The bound conclusion event proves a date that
-                    # does not postdate it; a verified confirmation
-                    # proves the exact date it binds; a trusted
-                    # inherited record proves the date it states.
-                    # "Earlier than some real event" alone, with no
-                    # such source, proves nothing (R3-03-D).
-                    if fact_date is not None and parsed <= fact_date:
+                    # S3-R4-03-01 (R5, R5-N06): the bound
+                    # conclusion event proves a conclusion date ONLY
+                    # when the claimed date IS that event's own fact
+                    # date (equality): an INITIAL event proves its
+                    # own conclusion date, and a CHANGE event proves
+                    # the date its own change was concluded.  NO
+                    # event -- INITIAL, CHANGE or RENEWAL -- proves
+                    # an arbitrary EARLIER date: the R4
+                    # ``parsed <= fact_date`` presumption is deleted.
+                    # A verified confirmation proves the exact date
+                    # it binds; a trusted inherited record proves the
+                    # date it states.
+                    if (sources.get("concl_event_kind") is not None
+                            and fact_date is not None
+                            and parsed == fact_date):
                         proven = True
                     elif _confirmation_proves(
                             sources, field, parsed.isoformat()):
@@ -1456,13 +1542,16 @@ def _statutory_items_problems(items, historical, sources=None,
                     historical and _inheritance_proves(
                         sources, field, value))
             if ok and historical and not boundary_current \
-                    and sources.get("terms_bound") \
                     and not sources.get("owner_name_from_snapshot"):
-                # R3-03-D: a historical fact's entrustor name is NOT
-                # proven by the party record's CURRENT name when a
-                # terms document is bound but freezes no point-in-time
-                # name.  Only a verified confirmation or the trusted
-                # inherited record can prove it.
+                # R3-03-D + S3-R4-03-02 (R5, R5-N07): a historical
+                # fact's entrustor name is NOT proven by the party
+                # record's CURRENT name -- source validity is judged
+                # at the FACT's point in time, whether or not a terms
+                # document is bound and whatever the ref prefix looks
+                # like.  Only a point-in-time name frozen in the bound
+                # document (owner_name_from_snapshot, handled above),
+                # a verified confirmation, or the trusted inherited
+                # record can prove a historical name.
                 ok = _confirmation_proves(sources, field, name) or (
                     _inheritance_proves(sources, field, value))
         elif field == "\u5bfe\u8c61\u4f4f\u5b85":
@@ -1506,9 +1595,22 @@ def _statutory_items_problems(items, historical, sources=None,
             if meaningful is None:
                 ok = False
             elif source_business is not None:
-                ok = meaningful == source_business or (
-                    isinstance(meaningful, list)
-                    and source_business in meaningful)
+                # S3-R4-03-05 (R5, R5-N10): exact correspondence --
+                # the recorded business set must EQUAL the
+                # authoritative business set.  Containment (the
+                # authoritative business plus unproven extras) is
+                # not correspondence and proves nothing extra.
+                def _biz_set(v):
+                    if isinstance(v, str):
+                        return {v.strip()} if v.strip() else set()
+                    if isinstance(v, list):
+                        return {x.strip() for x in v
+                                if isinstance(x, str) and x.strip()}
+                    return None
+                _mset = _biz_set(meaningful)
+                _sset = _biz_set(source_business)
+                ok = (_mset is not None and _sset is not None
+                      and _mset == _sset)
             else:
                 ok = (
                     isinstance(meaningful, str)
@@ -7776,6 +7878,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ).fetchone()
         if party is not None:
             sources["owner_name"] = party["display_name"]
+            # The party record states the CURRENT name only; it is
+            # not, by itself, a point-in-time source (S3-R4-03-02).
+            sources["owner_name_from_party"] = True
         unit_sql = (
             """SELECT u.unit_number, b.building_name, b.address
                FROM management_contract_units mcu
@@ -7811,6 +7916,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             sources["terms_bound"] = True
             snapshot = _parse_json(terms["terms_snapshot"], {})
             sources.update(_statutory_sources_from_snapshot(snapshot))
+            if sources.get("owner_name_from_snapshot"):
+                sources.pop("owner_name_from_party", None)
             if isinstance(snapshot, dict):
                 # A-3: a formal contract document that STATES the
                 # managed housing is an authoritative housing source
@@ -7913,15 +8020,39 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         and row["original_fact_date"] is not None \
                         and _as_date(row["original_fact_date"]) != trusted:
                     return None
+                # S3-R4-02-B (R5, R5-N05): attribution closure -- the
+                # row must belong (recorded pair OR origin pair) to
+                # THIS branch x fiscal year, and a known event date
+                # must fall inside this fiscal year.  A row recorded
+                # under another branch x year never discharges this
+                # branch x year's fact, not even through a correction
+                # lineage that points at it.
+                if not (
+                        (int(row["recorded_branch_id"]) == branch_id
+                         and int(row["recorded_fiscal_year"]) == fy_num)
+                        or (int(row["origin_branch_id"]) == branch_id
+                            and int(row["origin_fiscal_year"]) == fy_num)):
+                    return None
+                if trusted is not None and not (
+                        fy_start <= trusted <= fy_end):
+                    return None
                 return ref
             carry = re.fullmatch(
                 r"CARRYOVER:([1-9][0-9]*):([1-9][0-9]*)", ref)
             if carry is not None:
-                if (int(carry[1]) == int(row["management_contract_id"])
+                if not (int(carry[1]) == int(row["management_contract_id"])
                         and int(carry[2]) == int(row["recorded_fiscal_year"])
                         and row["entry_kind"] == "ORIGINAL"):
-                    return ref
-                return None
+                    return None
+                # S3-R4-02-B (R5): the string form is necessary but
+                # not sufficient -- the row must carry the specific
+                # provenance chain and a resolvable concrete source
+                # row (the row bound at generation time).
+                if not _row_provenance_trusted(db, row):
+                    return None
+                if _carryover_source_row(db, row) is None:
+                    return None
+                return ref
             return None
 
         covered_refs = set()
@@ -8099,9 +8230,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         int(r["management_contract_id"]) == cid
                         and r["entry_kind"] in ("ORIGINAL", "CHANGE")
                         and (
-                            r["original_fact_date"] is None
-                            or _as_date(r["original_fact_date"])
-                            == c_start
+                            (r["original_fact_date"] is not None
+                             and _as_date(r["original_fact_date"])
+                             == c_start)
                             or (row_verified_ref(r) or "").startswith(
                                 "CONCL:"))
                         for r in entries):
@@ -8605,9 +8736,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             sources = _book_sources(
                 db, contract["id"], terms, values["owner_party_id"],
                 as_of=event_date or effective_fact_date or today)
+            if event_match is not None:
+                sources["concl_event_kind"] = event["event_kind"]
             problems = _statutory_items_problems(
-                values["statutory_items"], False, sources,
-                fact_date=trusted_event_date)
+                values["statutory_items"],
+                target is not None
+                and _book_historical_trusted(db, target),
+                sources, fact_date=trusted_event_date)
             if problems:
                 invalid(
                     "法定帳簿の記載事項が不完全です: " + ", ".join(problems))
@@ -8713,16 +8848,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     and values.get("recorded_fiscal_year") is not None
                     and _as_date(fy_rec["start_date"]) > today
                     and origin_fy_rec is not None
-                    and _as_date(origin_fy_rec["end_date"]) < today):
-                # S3-R3-01 (R4, N02): a HISTORICAL backfill (origin
-                # year already ended) may be recorded only in the
-                # current open year or in its origin year's lawful
-                # PREPARED gap window -- never in a future year, which
-                # would sever the entry from both the fact's year and
-                # the recording act's year.  (Scope note, disclosed:
-                # entries whose origin year is the current open year
-                # keep the pre-existing derivation discipline;
-                # COV03-M10's attribution fixtures are unaffected.)
+                    and _as_date(origin_fy_rec["start_date"]) <= today):
+                # S3-R3-01 (R4, N02) + S3-R4-01-A (R5, R5-N01): a
+                # CORRECTION / SUPPLEMENT whose origin year has begun
+                # (already ended OR the current open year) may be
+                # recorded only in the current open year or in its
+                # origin year's lawful PREPARED gap window -- never
+                # directly in a future year, which would sever the
+                # entry from both the fact's year and the recording
+                # act's year.  The R4 form of this guard required the
+                # origin year to have ENDED, so a fact of the current
+                # open year could still be recorded straight into a
+                # future year; that path is now closed as well.
                 reject_audit(
                     actor, "g104.book_entries.rejected",
                     "statutory_book_entries", None,
@@ -8742,35 +8879,62 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 # for the very fact it corrects / supplements
                 # (ENTRY:<target> for a correction; the contract /
                 # event / carryover fact for a supplement).
+                # S3-R4-01-B (R5, R5-N02/N03): the gap must be the
+                # REAL target gap of THIS recorded branch x year.
+                # Only refs that verifiably denote the very fact this
+                # entry discharges are admissible: ENTRY:<target> for
+                # a correction; for a supplement, its own CONCL fact
+                # (event of this contract, dated inside the recorded
+                # year -- or its event-level UNKNOWN form), its own
+                # CARRYOVER fact of the recorded year, or the CONTRACT
+                # fact of a contract that began inside the recorded
+                # year.  Other years' gaps, other categories' gaps
+                # and already-completed gaps authorize nothing.
                 gap_refs = set()
                 if kind == "CORRECTION" and target is not None:
                     gap_refs.add(f"ENTRY:{int(target['id'])}")
-                else:
-                    gap_refs.add(
-                        f"CONTRACT:{int(values['management_contract_id'])}")
-                    gap_refs.add(
-                        f"CARRYOVER:{int(values['management_contract_id'])}"
-                        f":{origin_fy}")
+                elif kind == "SUPPLEMENT":
+                    cid = int(values["management_contract_id"])
                     own_ref = values.get("source_event_ref") or ""
-                    if re.fullmatch(r"CONCL:[1-9][0-9]*", own_ref):
-                        gap_refs.add(own_ref)
-                        gap_refs.add(
-                            f"CONCL-UNKNOWN:"
-                            f"{int(values['management_contract_id'])}:"
-                            f"{own_ref.split(':')[1]}")
-                gap_hit = db.execute(
-                    """SELECT 1 FROM closure_gap_dispositions
-                       WHERE tenant_id=?
-                         AND ((branch_id=? AND fiscal_year=?)
-                              OR (branch_id=? AND fiscal_year=?))
-                         AND fact_ref IN ({})
-                         AND disposition_status IN
-                             ('PENDING_SUPPLEMENT', 'SUPPLEMENTED')
-                       LIMIT 1""".format(
-                        ", ".join("?" for _ in gap_refs)),
-                    (TENANT_ID, recorded_branch_id, recorded_fy,
-                     origin_branch_id, origin_fy, *sorted(gap_refs)),
-                ).fetchone()
+                    concl_m = re.fullmatch(r"CONCL:([1-9][0-9]*)", own_ref)
+                    carry_m = re.fullmatch(
+                        r"CARRYOVER:([1-9][0-9]*):([1-9][0-9]*)", own_ref)
+                    if concl_m is not None:
+                        ev = db.execute(
+                            "SELECT * FROM conclusion_events "
+                            "WHERE tenant_id=? AND id=?",
+                            (TENANT_ID, int(concl_m[1])),
+                        ).fetchone()
+                        if ev is not None and int(ev["contract_id"]) == cid:
+                            ev_date = _event_fact_date(
+                                ev["fact_at"], ev["fact_precision"])
+                            if ev_date is None:
+                                gap_refs.add(
+                                    f"CONCL-UNKNOWN:{cid}:{concl_m[1]}")
+                            elif (_as_date(fy_rec["start_date"]) <= ev_date
+                                    <= _as_date(fy_rec["end_date"])):
+                                gap_refs.add(own_ref)
+                    elif carry_m is not None:
+                        if (int(carry_m[1]) == cid
+                                and int(carry_m[2]) == recorded_fy):
+                            gap_refs.add(own_ref)
+                    c_start = _as_date(contract["start_date"])
+                    if (_as_date(fy_rec["start_date"]) <= c_start
+                            <= _as_date(fy_rec["end_date"])):
+                        gap_refs.add(f"CONTRACT:{cid}")
+                gap_hit = None
+                if gap_refs:
+                    gap_hit = db.execute(
+                        """SELECT 1 FROM closure_gap_dispositions
+                           WHERE tenant_id=?
+                             AND branch_id=? AND fiscal_year=?
+                             AND fact_ref IN ({})
+                             AND disposition_status='PENDING_SUPPLEMENT'
+                           LIMIT 1""".format(
+                            ", ".join("?" for _ in gap_refs)),
+                        (TENANT_ID, recorded_branch_id, recorded_fy,
+                         *sorted(gap_refs)),
+                    ).fetchone()
                 if gap_hit is None:
                     reject_audit(
                         actor, "g104.book_entries.rejected",
@@ -9070,8 +9234,26 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     statutory_items=canonical_json(derived),
                     source_event_ref=ref,
                     terms_version_id=carry_terms_id,
+                    # S3-R4-03-04 (R5, R5-N09): the carried row
+                    # carries the target-year boundary as its fact
+                    # date, so closure-side revalidation derives
+                    # row_fact_date = the boundary and judges the
+                    # SAME boundary housing set as generation --
+                    # never the all-period set a None date reads.
+                    original_fact_date=boundary,
                     recorded_by=actor.user_id,
                 ))
+                # S3-R4-03-03 (R5, R5-N08): per-row generation
+                # binding -- this audit names the ACTUAL source row
+                # this target row was generated from.  Verification
+                # reads the binding back; a later previous-year
+                # correction can never rebind the source.
+                audit104(
+                    db, actor, "g104.book.carryover",
+                    "statutory_book_entries", new_id,
+                    ref=ref,
+                    note=f"source_entry_id={int(prev_row['id'])}",
+                )
                 created.append(_book_entry_view(get(db, "statutory_book_entries", new_id)))
 
             audit104(
@@ -9249,6 +9431,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 row_sources = _book_sources(
                     db, int(r["management_contract_id"]), row_terms,
                     int(r["owner_party_id"]), as_of=row_fact_date)
+                _row_kind = _book_row_concl_event_kind(db, r)
+                if _row_kind is not None:
+                    row_sources["concl_event_kind"] = _row_kind
                 if _book_historical_trusted(db, r):
                     inherited = _book_row_inheritance_items(db, r)
                     if inherited is not None:
@@ -9422,6 +9607,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 entry_sources = _book_sources(
                     db, int(entry["management_contract_id"]), entry_terms,
                     int(entry["owner_party_id"]), as_of=entry_fact_date)
+                _entry_kind = _book_row_concl_event_kind(db, entry)
+                if _entry_kind is not None:
+                    entry_sources["concl_event_kind"] = _entry_kind
                 if _book_historical_trusted(db, entry):
                     inherited = _book_row_inheritance_items(db, entry)
                     if inherited is not None:
@@ -9606,6 +9794,24 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     and (entry["original_fact_date"] is None
                          or _as_date(entry["original_fact_date"])
                          == _as_date(target_row["original_fact_date"]))
+                    # S3-R4-02-C (R5, R5-X1): string / contract /
+                    # terms / date / attribution equality does NOT
+                    # prove the same actual fact when the source ref
+                    # is a plain caller-chosen string and BOTH fact
+                    # dates are unknown -- there is no verifiable
+                    # same-fact basis (no lineage, no system-bound
+                    # ref, no date identity).  The fallback is closed
+                    # for that constellation.
+                    and not (
+                        entry["original_fact_date"] is None
+                        and target_row["original_fact_date"] is None
+                        and not re.fullmatch(
+                            r"(CONCL:[0-9]+"
+                            r"|CONCL-UNKNOWN:[0-9]+:[0-9]+"
+                            r"|CARRYOVER:[0-9]+:[0-9]+"
+                            r"|CONTRACT:[0-9]+"
+                            r"|HISTORICAL:.*|MIGRATION:.*)",
+                            entry["source_event_ref"] or ""))
                 ):
                     invalid("補記・訂正エントリがギャップの対象事実（訂正譜系）と一致しません")
             if (
@@ -11020,6 +11226,28 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         request_id = values.get("request_id")
         if request_id is not None:
             _check_str(request_id, "request_id", 64)
+        # S3-R4-04 / R4-06-A: the request identity binds the fields
+        # the request ACTUALLY provided and their provided status,
+        # captured here from the payload alone. Values derived from
+        # the complaint's CURRENT state (its present attribution or
+        # occurrence) must never rebuild the original request
+        # identity at retry time: a field the caller omitted stays
+        # "not provided" in the identity even when the first
+        # processing followed the then-current business value.
+        req_provided = {
+            "management_contract_id":
+                "management_contract_id" in values,
+            "reporter_attribute": "reporter_attribute" in values,
+            "attribution_reason": "attribution_reason" in values,
+            "change_kind": "change_kind" in values,
+            "corrects_history_index":
+                "corrects_history_index" in values,
+            "occurred_at": "occurred_at" in values,
+            "occurred_unknown": "occurred_unknown" in values,
+        }
+        req_contract_id = values.get("management_contract_id")
+        req_change_kind = values.get("change_kind")
+        req_attribution_reason = values.get("attribution_reason")
 
         def operation(db):
             c = get(db, "complaints", complaint_id, lock=True)
@@ -11069,22 +11297,61 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     if not isinstance(e, dict) \
                             or e.get("request_id") != request_id:
                         continue
-                    same = (
-                        e.get("change_kind") == change_kind
-                        and e.get("to") == values["statutory_class"]
-                        and e.get("to_contract_id") == new_contract_id
-                        and e.get("note")
-                        == values["classification_note"]
-                        and e.get("corrects_history_index")
-                        == corrects_index
-                        and e.get("reporter_attribute")
-                        == values.get("reporter_attribute")
-                        and e.get("occurred_touched") == bool(occ_touched)
-                        and e.get("occurred_unknown")
-                        == (occ_unknown if occ_touched else None)
-                        and e.get("occurred_at")
-                        == (occ_at.isoformat()
-                            if occ_at is not None else None))
+                    if isinstance(e.get("request_provided"), dict):
+                        # S3-R4-04 / R4-06-A: compare the PROVIDED
+                        # identity only -- which fields were given,
+                        # and the values as given. The derived
+                        # to_contract_id of the segment is a business
+                        # EFFECT of the first processing, not part of
+                        # the request identity: when the contract
+                        # field was omitted, a later legitimate
+                        # attribution change must not turn the
+                        # original retry into a conflict.
+                        same = (
+                            e.get("request_provided") == req_provided
+                            and e.get("to")
+                            == values["statutory_class"]
+                            and e.get("request_contract_id")
+                            == req_contract_id
+                            and e.get("attribution_reason")
+                            == req_attribution_reason
+                            and e.get("note")
+                            == values["classification_note"]
+                            and e.get("request_change_kind")
+                            == req_change_kind
+                            and e.get("corrects_history_index")
+                            == corrects_index
+                            and e.get("reporter_attribute")
+                            == values.get("reporter_attribute")
+                            and e.get("occurred_touched")
+                            == bool(occ_touched)
+                            and e.get("occurred_unknown")
+                            == (occ_unknown if occ_touched else None)
+                            and e.get("occurred_at")
+                            == (occ_at.isoformat()
+                                if occ_at is not None else None))
+                    else:
+                        # Segments written before R4-06-A carry no
+                        # provided-status record; keep the R4
+                        # comparison for them unchanged.
+                        same = (
+                            e.get("change_kind") == change_kind
+                            and e.get("to") == values["statutory_class"]
+                            and e.get("to_contract_id")
+                            == new_contract_id
+                            and e.get("note")
+                            == values["classification_note"]
+                            and e.get("corrects_history_index")
+                            == corrects_index
+                            and e.get("reporter_attribute")
+                            == values.get("reporter_attribute")
+                            and e.get("occurred_touched")
+                            == bool(occ_touched)
+                            and e.get("occurred_unknown")
+                            == (occ_unknown if occ_touched else None)
+                            and e.get("occurred_at")
+                            == (occ_at.isoformat()
+                                if occ_at is not None else None))
                     if not same:
                         conflict("同一 request_id が異なる内容で再送"
                                  "されました（classify）")
@@ -11107,6 +11374,15 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 # so a later retry can be recognised and compared
                 # exactly.
                 "request_id": request_id,
+                # S3-R4-04 / R4-06-A: the provided identity of the
+                # request rides in the same segment JSON (no schema
+                # change): which fields were provided, and the
+                # contract / change-kind / attribution-reason values
+                # exactly as provided (null when not provided).
+                "request_provided": req_provided,
+                "request_contract_id": req_contract_id,
+                "request_change_kind": req_change_kind,
+                "attribution_reason": req_attribution_reason,
                 "reporter_attribute": values.get("reporter_attribute"),
                 "occurred_touched": bool(occ_touched),
                 "occurred_unknown": (occ_unknown if occ_touched

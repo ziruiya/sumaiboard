@@ -1249,6 +1249,106 @@ check("T12 undisposed missing fact blocks the finalize inside the "
       and f"CONTRACT:{cm}" in detail_text(closed),
       f"close={s_c} state={cl['status']} body={closed}")
 
+# ----------------------------------------------------------------
+# T12-W (R5 strengthening, S3-R4-05 / R5-N12): the original T12 leg
+# above proves only that a MISSING contract fact blocks the
+# finalize.  R5-N12 additionally requires proof that a row whose
+# recorded values are complete in shape but WRONG against their
+# actual authoritative source is blocked inside the closure
+# transaction.  Construction (dedicated to this leg): the row is
+# bound to the SAME real terms document as every other fixture
+# (terms_for states 受託業務内容 = "維持管理・清掃" verbatim), but
+# the row itself records the business as the list
+# ["維持管理・清掃", "未約定の追加業務"] -- the authoritative
+# business PLUS an extra item no source states.  This is exactly
+# the R4-M21-05 / R5-N10 shape: the R4 predicate accepted
+# containment (source_business in meaningful); the R5 A-cluster
+# predicate (S3-R4-03-05) requires exact set equality, so this leg
+# is the protocol-level differential evidence for that fix.
+#   W1: the wrong-source row is blocked INSIDE the closure
+#       transaction -- close fails, the closure stays PREPARED,
+#       no export/file side effect, the recorded row set and the
+#       row's stored items are untouched, and the rejection names
+#       the offending row (ENTRY:<id>).
+#   W2: item attribution -- the identical statutory predicate,
+#       exercised through the actual registration surface on a
+#       fresh unprepared branch (recorded in the current open
+#       year 2026, so no ended-year or freeze category can mask
+#       the items verdict), names 受託業務内容 as the ONLY
+#       unproven item of the wrong payload (the other five items
+#       are proven by the same bound sources), and the
+#       source-corrected payload registers successfully (201).
+#   W3: differential -- correcting ONLY the business item of the
+#       stored row to the authoritative value lets the SAME
+#       closure close successfully.
+log("=== T12-W wrong-source row blocked at closure (R5-N12) ===")
+bw, pw, cw = fixture("PT12W")
+WRONG = dict(FULL)
+WRONG["受託業務内容"] = ["維持管理・清掃", "未約定の追加業務"]
+seed_entry(bw, 2025, cw, pw, f"PT12W-SEED-{TAG}", items=WRONG)
+wid = int(q1("SELECT id FROM statutory_book_entries WHERE "
+             "tenant_id=1 AND source_event_ref=%s",
+             (f"PT12W-SEED-{TAG}",))["id"])
+prep_w = prepare(bw, 2025)
+fileset_w = closure_fileset()
+s_w, closed_w = close(prep_w["id"])
+clw = closure_row(bw, 2025)
+wrow_after = q1("SELECT statutory_items FROM statutory_book_entries "
+                "WHERE tenant_id=1 AND id=%s", (wid,))
+check("T12-W1 complete-shaped but source-wrong book row (entrusted "
+      "business carries an extra item the bound terms document "
+      "does not state) is blocked inside the closure transaction: "
+      "close fails, closure stays PREPARED, no export side effect, "
+      "recorded row set and stored items untouched, rejection "
+      "names the offending row ENTRY:<id> [R5-N12 / R4-M21-05]",
+      s_w >= 400 and clw["status"] == "PREPARED"
+      and clw["export_file_id"] is None
+      and closure_fileset() == fileset_w
+      and recorded_count(bw, 2025) == 1
+      and "未約定の追加業務" in (wrow_after["statutory_items"] or "")
+      and f"ENTRY:{wid}" in detail_text(closed_w),
+      f"close={s_w} state={clw['status']} body={closed_w}")
+ba2, pa2, ca2 = fixture("PT12A")
+wrong_payload = {
+    "recorded_branch_id": ba2, "recorded_fiscal_year": 2026,
+    "origin_branch_id": ba2, "origin_fiscal_year": 2026,
+    "entry_kind": "ORIGINAL", "management_contract_id": ca2,
+    "owner_party_id": pa2, "statutory_items": dict(WRONG),
+    "terms_version_id": terms_for(ca2, pa2),
+    "source_event_ref": f"PT12A-WRONG-{TAG}"}
+s_aw, body_aw = FIN.call("POST", f"{G}/book-entries", wrong_payload)
+right_payload = dict(wrong_payload)
+right_payload["statutory_items"] = dict(FULL)
+right_payload["source_event_ref"] = f"PT12A-RIGHT-{TAG}"
+s_ar, body_ar = FIN.call("POST", f"{G}/book-entries", right_payload)
+aw_text = detail_text(body_aw)
+check("T12-W2 item attribution: the statutory predicate names "
+      "受託業務内容 as the ONLY unproven item of the wrong-source "
+      "payload (the other five items are proven by the same bound "
+      "sources) and the source-corrected payload registers (201)",
+      s_aw == 422 and "受託業務内容" in aw_text
+      and "締結年月日" not in aw_text
+      and "対象住宅" not in aw_text
+      and "報酬の額" not in aw_text
+      and "特約・参考事項" not in aw_text
+      and "委託者名" not in aw_text
+      and s_ar == 201,
+      f"wrong_register={s_aw} body={body_aw} "
+      f"right_register={s_ar} body={body_ar}")
+exe("UPDATE statutory_book_entries SET statutory_items=%s "
+    "WHERE tenant_id=1 AND id=%s",
+    (json.dumps(FULL, ensure_ascii=False), wid))
+s_w3, closed_w3 = close(prep_w["id"])
+clw3 = closure_row(bw, 2025)
+check("T12-W3 differential: after ONLY the source-wrong business "
+      "item of the stored row is corrected to the authoritative "
+      "value, the SAME closure closes successfully (CLOSED, "
+      "export issued, entry_count=1)",
+      s_w3 == 200 and clw3["status"] == "CLOSED"
+      and clw3["export_file_id"] is not None
+      and int(clw3["entry_count"]) == 1,
+      f"close={s_w3} state={clw3['status']} body={closed_w3}")
+
 # ================================================================ DL
 # The signoff's static deadlock scenario, established
 # DETERMINISTICALLY in both directions:

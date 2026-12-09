@@ -276,7 +276,7 @@ def fee_doc(contract, party, version, fee):
 
 correction1_payload = {
     "recorded_branch_id": b28,
-    "recorded_fiscal_year": 2027,
+    "recorded_fiscal_year": 2026,
     "entry_kind": "CORRECTION",
     "corrects_entry_id": legacy_target_id,
     "management_contract_id": c28d,
@@ -291,7 +291,7 @@ exec1.call("POST", f"{h.G104}/book-entries/confirm", correction1_payload)
 s_c1, corr1 = finance.call("POST", f"{h.G104}/book-entries", correction1_payload)
 correction2_payload = {
     "recorded_branch_id": b28,
-    "recorded_fiscal_year": 2027,
+    "recorded_fiscal_year": 2026,
     "entry_kind": "CORRECTION",
     "corrects_entry_id": legacy_target_id,
     "management_contract_id": c28d,

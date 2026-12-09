@@ -174,8 +174,24 @@ for bad_ref in ("FOO:1", "CONTRACT:", "CONTRACT:abc", "ENTRY:xyz",
 # ---------------------------------------------------------------------------
 p3 = h.clone_party("R2F03")
 c3 = h.clone_contract("R2F03", owner_party_id=p3)
-h.sql(f"UPDATE management_contracts SET branch_id={b3} WHERE id={c3}")
-s, e3 = post_entry(original(b3, 2026, c3, p3, f"R2F03-{tag}"))
+# R5 fixture alignment (disclosed): S3-R4-02-A (R5) abolished the
+# unknown-date coverage basis -- an ORIGINAL/CHANGE row whose
+# original_fact_date is NULL no longer discharges the CONTRACT fact
+# (coverage now requires the row's fact date to equal the contract
+# start date, or a verified CONCL binding).  The pre-R5 construction
+# below recorded the row with no fact date against the template
+# contract's unpinned start date, so under the frozen R5 identity the
+# row no longer constitutes the recorded CONTRACT fact and the gap
+# became lawful.  The proposition (a gap for an already-recorded fact
+# is rejected) is unchanged; the construction now records the fact
+# under the R5-lawful identity: the contract begins on the very
+# conclusion date the fixture states (FULL / terms snapshot:
+# 2026-05-01) and the ORIGINAL row carries that explicit fact date.
+h.sql(f"UPDATE management_contracts SET branch_id={b3}, "
+      f"start_date='2026-05-01', end_date=NULL WHERE id={c3}")
+_payload3 = original(b3, 2026, c3, p3, f"R2F03-{tag}")
+_payload3["original_fact_date"] = "2026-05-01"
+s, e3 = post_entry(_payload3)
 assert s == 201, (s, e3)
 # The contract fact for FY2026 is recorded (not missing): gap rejected.
 s_d, d = gap(b3, 2026, f"CONTRACT:{c3}")

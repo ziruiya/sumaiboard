@@ -212,27 +212,33 @@ b10 = h.clone_branch("S3C10A")
 b10x = h.clone_branch("S3C10B")
 p10 = h.clone_party("S3C10")
 c10 = h.clone_contract("S3C10", owner_party_id=p10)
-supp10 = {"recorded_branch_id": b10, "recorded_fiscal_year": 2027,
-          "origin_branch_id": b10x, "origin_fiscal_year": 2026,
+# R5 fixture alignment (disclosed): the M10 scenario previously recorded
+# the supplement into FY2027, a year that has not started, for a fact of
+# the current open year FY2026 -- exactly the direct future-year recording
+# S3-R4-01-A (R5-N01) rejects. The scenario years are shifted back one
+# year (recorded 2026 / origin 2025); the branch x year mismatch in both
+# dimensions and all three assertions are unchanged.
+supp10 = {"recorded_branch_id": b10, "recorded_fiscal_year": 2026,
+          "origin_branch_id": b10x, "origin_fiscal_year": 2025,
           "entry_kind": "SUPPLEMENT", "supplement_kind": "OMISSION",
           "corrects_entry_id": None, "management_contract_id": c10,
           "owner_party_id": p10, "statutory_items": dict(FULL),
           "source_event_ref": f"S3C10-{tag}", "correction_reason": "検証用補記",
-          "original_fact_date": "2026-06-01",
+          "original_fact_date": "2025-06-01",
           "terms_version_id": terms_for(c10, p10)}
 exec1.call("POST", f"{G}/book-entries/confirm", supp10)
 s10, e10 = post_entry(supp10)
 assert s10 == 201, (s10, e10)
 _, rows = finance.call(
-    "GET", f"{G}/book-entries?branch_id={b10}&fiscal_year=2026&include_origin_view=true")
+    "GET", f"{G}/book-entries?branch_id={b10}&fiscal_year=2025&include_origin_view=true")
 h.check("S3C-M10 origin view does not splice recorded branch with origin year",
         not any(r["id"] == e10["id"] for r in rows), f"rows={rows}")
 _, rows = finance.call(
-    "GET", f"{G}/book-entries?branch_id={b10x}&fiscal_year=2026&include_origin_view=true")
+    "GET", f"{G}/book-entries?branch_id={b10x}&fiscal_year=2025&include_origin_view=true")
 h.check("S3C-M10 origin view still finds the row by its true origin pair",
         any(r["id"] == e10["id"] for r in rows), f"rows={rows}")
 _, rows = finance.call(
-    "GET", f"{G}/book-entries?branch_id={b10}&fiscal_year=2027&include_origin_view=true")
+    "GET", f"{G}/book-entries?branch_id={b10}&fiscal_year=2026&include_origin_view=true")
 h.check("S3C-M10 origin view still finds the row by its true recorded pair",
         any(r["id"] == e10["id"] for r in rows), f"rows={rows}")
 
