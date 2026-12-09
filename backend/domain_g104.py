@@ -312,6 +312,127 @@ def _event_fact_date(value, precision):
     return _jst_date(value)
 
 
+def _as_instant(value):
+    """A stored DATETIME value as a naive-UTC datetime (the module's
+    REGISTRATION contract: DATETIME columns store naive UTC).  A bare
+    date denotes its UTC midnight.  None when unparseable."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
+    return None
+
+
+def _event_fact_moment(value, precision):
+    """The credible precise moment of a conclusion-event fact, or
+    None when the fact carries DATE precision only.  A moment is
+    never fabricated from a date-precision fact (R6-M21-01-A)."""
+    if precision != "DATETIME":
+        return None
+    return _as_instant(value)
+
+
+def _party_update_after_fact(db, party_id, fact_date, fact_moment):
+    """S3-R6-02 (R7, R7-N04; COV03-M08 residual R6-M21-01-A):
+    owner_name_stale time comparison, on one JST-consistent axis.
+
+    * A fact with a credible precise moment (fact_moment) is
+      compared by INSTANT: a party-master update recorded after
+      that moment voids the current name for the fact; an update
+      before it does not.
+    * A DATE-precision fact cannot order same-day events, so a
+      party-master update on the fact's own JST day is
+      conservatively counted as voiding (stale), as is any later
+      day.  Audit instants are stored naive-UTC; their JST
+      calendar day is derived with _jst_date, the module's
+      ATTRIBUTION rule -- never with the storage axis's DATE().
+    """
+    rows = db.execute(
+        "SELECT event_at FROM audit_events "
+        "WHERE action='rental.parties.updated' "
+        "AND object_type='parties' AND object_id=?",
+        (int(party_id),),
+    ).fetchall()
+    for r in rows:
+        instant = _as_instant(r["event_at"])
+        if instant is None:
+            continue
+        if fact_moment is not None:
+            if instant > fact_moment:
+                return True
+        elif _jst_date(instant) >= fact_date:
+            return True
+    return False
+
+
+def _book_row_trusted_fact_moment(db, row):
+    """The credible precise moment of a stored row's fact: the
+    DATETIME-precision fact_at of the conclusion event its lineage
+    root is bound to, else None (a DATE-precision event, a declared
+    original fact date and a carryover boundary are date-precision
+    bases and yield no moment)."""
+    root = _book_row_root(db, row)
+    ref = root["source_event_ref"] or ""
+    concl = re.fullmatch(r"CONCL:([1-9][0-9]{0,18})", ref)
+    if concl is None:
+        return None
+    event = db.execute(
+        "SELECT fact_at, fact_precision FROM conclusion_events "
+        "WHERE tenant_id=? AND id=?",
+        (TENANT_ID, int(concl[1])),
+    ).fetchone()
+    if event is None:
+        return None
+    return _event_fact_moment(event["fact_at"], event["fact_precision"])
+
+
+def _row_records_verified_event(db, row):
+    """True when the row verifiably records a real conclusion
+    event: its lineage root's ref is CONCL:<id>, the event exists
+    and belongs to the row's contract, the bound terms versions
+    correspond, and the row's fact date corresponds to the event's
+    trusted fact date (the CONCL correspondence of
+    _expected_book_facts, without branch/year attribution)."""
+    root = _book_row_root(db, row)
+    ref = root["source_event_ref"] or ""
+    concl = re.fullmatch(r"CONCL:([1-9][0-9]{0,18})", ref)
+    if concl is None:
+        return False
+    event = db.execute(
+        "SELECT * FROM conclusion_events WHERE tenant_id=? AND id=?",
+        (TENANT_ID, int(concl[1])),
+    ).fetchone()
+    if event is None:
+        return False
+    if int(event["contract_id"]) != int(root["management_contract_id"]):
+        return False
+    ev_terms = event["terms_version_id"]
+    row_terms = root["terms_version_id"]
+    if (ev_terms is None) != (row_terms is None) or (
+            ev_terms is not None and int(ev_terms) != int(row_terms)):
+        return False
+    trusted = _event_fact_date(event["fact_at"], event["fact_precision"])
+    if trusted is not None and root["original_fact_date"] is not None \
+            and _as_date(root["original_fact_date"]) != trusted:
+        return False
+    return True
+
+
 def _check_fact_time(value, field):
     if type(value) is date:
         return value
@@ -1014,6 +1135,42 @@ def _verified_source_ref(db, row):
     return None
 
 
+def _entry_common_source_identity(db, entry, target_row):
+    """S3-R6-01 (R7; COV03-M07 residual R6-02-B): the common
+    source identity criterion of the ENTRY non-lineage fallback,
+    in its two lawful forms:
+
+    * both rows VERIFY against one and the same actual source --
+      the same real conclusion event, contract fact, migration
+      record or carryover record, resolved by
+      _verified_source_ref (one-sided proof never suffices: the
+      target must prove the same source as the supplement); or
+    * the S3-R2-02 basis retained since R3: the supplement is a
+      registration-validated record -- the creation audit bound
+      to this very row id (the registration branch of
+      _row_provenance_trusted) proves it entered through the
+      validated registration path -- while the caller's
+      conjunction has already established that it matches the
+      target on ref string, contract, terms version, origin
+      attribution and original fact date.
+
+    A directly stored row with no registration audit and no
+    verifiable source satisfies neither form, whatever its
+    dates look like.
+    """
+    verified = _verified_source_ref(db, entry)
+    if verified is not None:
+        return verified == _verified_source_ref(db, target_row)
+    hit = db.execute(
+        """SELECT 1 FROM audit_events
+           WHERE action='g104.book_entries.create'
+             AND object_type='statutory_book_entries'
+             AND object_id=? AND result='SUCCEEDED' LIMIT 1""",
+        (int(entry["id"]),),
+    ).fetchone()
+    return hit is not None
+
+
 def _entry_lineage_rows(db, entry):
     """The entry itself plus its correction-lineage ancestors
     (root last), cycle-safe."""
@@ -1047,10 +1204,43 @@ def _entry_denotes_initial_contract_fact(db, entry, contract):
     rows = [row for row in _entry_lineage_rows(db, entry)
             if int(row["management_contract_id"]) == cid]
     for row in rows:
+        # S3-R6-01 (R7, R7-N01; COV03-M07 residual R6-02-A): fact
+        # identity is judged FIRST by the identity the row
+        # VERIFIABLY denotes -- the event itself and its kind --
+        # never by calendar coincidence.  A row that verifiably
+        # denotes a specific fact denotes the initial contract
+        # fact only when that fact IS the initial one: the
+        # CONTRACT fact itself, or this contract's INITIAL
+        # conclusion event.  A same-day CHANGE / RENEWAL event, a
+        # carryover fact or a historical record denotes ANOTHER
+        # fact, and a fact date equal to the contract start date
+        # does not override that identity.
+        verified = _verified_source_ref(db, row)
+        if verified is not None:
+            if verified == f"CONTRACT:{cid}":
+                return True
+            concl_v = re.fullmatch(
+                r"CONCL:([1-9][0-9]{0,18})", verified)
+            if concl_v is not None:
+                event = db.execute(
+                    "SELECT event_kind FROM conclusion_events "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, int(concl_v[1])),
+                ).fetchone()
+                if event is not None \
+                        and event["event_kind"] == "INITIAL":
+                    return True
+            continue
+        if re.fullmatch(r"CONCL:([1-9][0-9]{0,18})",
+                        row["source_event_ref"] or "") is not None:
+            # The row CLAIMS a conclusion-event identity that does
+            # not verify (no such event, or another contract's
+            # event): a claimed-but-unverifiable event identity
+            # denotes nothing, and date equality cannot resurrect
+            # it as the initial contract fact.
+            continue
         if row["original_fact_date"] is not None and _as_date(
                 row["original_fact_date"]) == c_start:
-            return True
-        if _verified_source_ref(db, row) == f"CONTRACT:{cid}":
             return True
     # A supplement that verifiably denotes NO other fact, written
     # for a contract that has no conclusion events at all: the
@@ -8070,7 +8260,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def _book_sources(db, contract_id, terms, owner_party_id, as_of=None):
+    def _book_sources(db, contract_id, terms, owner_party_id, as_of=None,
+                      fact_moment=None):
         """Authoritative source facts for the M21 predicates: the actual
         entrustor (owner party), the housing identifiers of the
         contract's units, and the determinate values of the bound terms
@@ -8107,13 +8298,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # exactly like a migration-inherited one.
             stale = False
             if as_of is not None:
-                stale = db.execute(
-                    """SELECT 1 FROM audit_events
-                       WHERE action='rental.parties.updated'
-                         AND object_type='parties' AND object_id=?
-                         AND DATE(event_at) > ? LIMIT 1""",
-                    (int(owner_party_id), _as_date(as_of)),
-                ).fetchone() is not None
+                # S3-R6-02 (R7, R7-N04; R6-M21-01-A): the comparison
+                # is by credible instant when the fact has one, and
+                # conservatively same-day-inclusive on the JST axis
+                # when it has date precision only -- see
+                # _party_update_after_fact.
+                stale = _party_update_after_fact(
+                    db, owner_party_id, _as_date(as_of), fact_moment)
             if stale:
                 sources["owner_name_stale"] = True
             else:
@@ -8191,6 +8382,103 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     else:
                         sources["source_confirmation_unverified"] = True
         return sources
+
+    def _verified_lineage_owner_name(db, root):
+        """S3-R6-02 (R7, R7-N05/N06; COV03-M08 residual
+        R6-M21-01-B): the ONE historical-name source rule, shared
+        by registration, closure revalidation and gap
+        revalidation -- same source set, same judgment, all three
+        faces.
+
+        A correction lineage may inherit its root row's stated
+        entrustor name only when that name is itself PROVEN by
+        the sources that prove an independent row's name: the
+        bound terms document, a verified source confirmation,
+        the provenance-trusted inherited record, the point-in-
+        time party record, or the root row's own verified fact
+        record (a real conclusion event the row verifiably
+        records, per _row_records_verified_event).  Lineage
+        membership proves the RELATIONSHIP only, never the
+        root's content: a self-stated name with no such proof
+        gains no authority by sitting at a lineage root, a name
+        contradicted by the root's own document or verified
+        confirmation is void, and a candidate that merely
+        repeats the party's current name while that name is
+        already void at the root's fact time (owner_name_stale)
+        is not proven either (the R7-N04 principle: a later
+        current name never proves an earlier historical name).
+        Returns the proven name, or None.
+        """
+        items = _parse_json(root["statutory_items"], {})
+        if not isinstance(items, dict):
+            return None
+        raw_name = items.get("\u59d4\u8a17\u8005\u540d")
+        name = None
+        if isinstance(raw_name, str):
+            name = raw_name.strip() or None
+        elif isinstance(raw_name, dict):
+            for k in ("name", "party_name", "\u59d4\u8a17\u8005\u540d"):
+                if isinstance(raw_name.get(k), str) \
+                        and raw_name[k].strip():
+                    name = raw_name[k].strip()
+                    break
+        if not name:
+            return None
+        root_terms = None
+        if root["terms_version_id"] is not None:
+            root_terms = db.execute(
+                "SELECT * FROM contract_terms_versions "
+                "WHERE tenant_id=? AND id=?",
+                (TENANT_ID, int(root["terms_version_id"])),
+            ).fetchone()
+        root_sources = _book_sources(
+            db, int(root["management_contract_id"]), root_terms,
+            int(root["owner_party_id"]),
+            as_of=_book_row_trusted_fact_date(db, root),
+            fact_moment=_book_row_trusted_fact_moment(db, root))
+        _kind = _book_row_concl_event_kind(db, root)
+        if _kind is not None:
+            root_sources["concl_event_kind"] = _kind
+        if _book_historical_trusted(db, root):
+            inherited = _book_row_inheritance_items(db, root)
+            if inherited is not None:
+                root_sources["inheritance_items"] = inherited
+        # Determinate contradiction first: a bound document, or a
+        # verified confirmation, stating a DIFFERENT name voids
+        # the root's self-statement outright.
+        if root_sources.get("owner_name_from_snapshot") \
+                and root_sources.get("owner_name") is not None \
+                and root_sources["owner_name"] != name:
+            return None
+        conf = root_sources.get("source_confirmation")
+        if isinstance(conf, dict) \
+                and conf.get("fact") == "\u59d4\u8a17\u8005\u540d" \
+                and conf.get("value") is not None \
+                and str(conf["value"]).strip() != name:
+            return None
+        # Positive proof by the independent-row source set.
+        if root_sources.get("owner_name") is not None \
+                and root_sources["owner_name"] == name:
+            return name
+        if _confirmation_proves(
+                root_sources, "\u59d4\u8a17\u8005\u540d", name):
+            return name
+        if _inheritance_proves(
+                root_sources, "\u59d4\u8a17\u8005\u540d", raw_name):
+            return name
+        if _row_records_verified_event(db, root):
+            if root_sources.get("owner_name_stale"):
+                party_now = db.execute(
+                    "SELECT display_name FROM parties "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, int(root["owner_party_id"])),
+                ).fetchone()
+                if party_now is not None and isinstance(
+                        party_now["display_name"], str) \
+                        and party_now["display_name"].strip() == name:
+                    return None
+            return name
+        return None
 
     def _expected_book_facts(db, branch_id, fy_row):
         """Fact-level closure expectation for one branch x fiscal year.
@@ -8977,7 +9265,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # only the fallback for a fact with no date at all.
             sources = _book_sources(
                 db, contract["id"], terms, values["owner_party_id"],
-                as_of=event_date or effective_fact_date or today)
+                as_of=event_date or effective_fact_date or today,
+                fact_moment=(_event_fact_moment(
+                    event["fact_at"], event["fact_precision"])
+                    if event_match is not None else None))
             if event_match is not None:
                 sources["concl_event_kind"] = event["event_kind"]
             # S3-R5-03 (R6, R6-N04; R5-M21-01): at registration the
@@ -8998,18 +9289,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     db, reg_root)
                 if reg_root_date is not None and reg_root_date < today:
                     reg_past_fact = True
-                    reg_basis = None
-                    if _book_historical_trusted(db, reg_root):
-                        reg_basis = _book_row_inheritance_items(
-                            db, reg_root)
-                    if not isinstance(reg_basis, dict):
-                        reg_basis = _parse_json(
-                            reg_root["statutory_items"], {})
-                    if isinstance(reg_basis, dict):
-                        reg_name = reg_basis.get("\u59d4\u8a17\u8005\u540d")
-                        if isinstance(reg_name, str) and reg_name.strip():
-                            sources["lineage_owner_name"] = (
-                                reg_name.strip())
+                    # S3-R6-02 (R7, R7-N05/N06; R6-M21-01-B):
+                    # the lineage basis is no longer the root
+                    # row's self-statement taken directly -- the
+                    # shared rule returns the root's name only
+                    # when that name is itself proven by the
+                    # independent-row source set (document /
+                    # confirmation / event record / trusted
+                    # inheritance / point-in-time party record).
+                    reg_name = _verified_lineage_owner_name(
+                        db, reg_root)
+                    if reg_name is not None:
+                        sources["lineage_owner_name"] = reg_name
             # S3-R5-03 (R6, R6-N07; R5-M21-03): a SUPPLEMENT that
             # discharges a carryover fact of its recorded year, with
             # the target-year boundary as its fact date, is judged
@@ -9773,10 +10064,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 row_fact_date = _book_row_trusted_fact_date(db, r)
                 row_sources = _book_sources(
                     db, int(r["management_contract_id"]), row_terms,
-                    int(r["owner_party_id"]), as_of=row_fact_date)
+                    int(r["owner_party_id"]), as_of=row_fact_date,
+                    fact_moment=_book_row_trusted_fact_moment(db, r))
                 _row_kind = _book_row_concl_event_kind(db, r)
                 if _row_kind is not None:
                     row_sources["concl_event_kind"] = _row_kind
+                # S3-R6-02 (R7, R7-N06; R6-M21-01-B): closure
+                # revalidation applies the SAME shared historical-
+                # name source rule as registration -- a name the
+                # shared rule proves for the row's lineage root is
+                # a source here exactly as it is there.
+                if _book_row_past_fact(db, r):
+                    _row_lineage_name = _verified_lineage_owner_name(
+                        db, _book_row_root(db, r))
+                    if _row_lineage_name is not None:
+                        row_sources["lineage_owner_name"] = (
+                            _row_lineage_name)
                 if _book_historical_trusted(db, r):
                     inherited = _book_row_inheritance_items(db, r)
                     if inherited is not None:
@@ -9959,10 +10262,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 entry_fact_date = _book_row_trusted_fact_date(db, entry)
                 entry_sources = _book_sources(
                     db, int(entry["management_contract_id"]), entry_terms,
-                    int(entry["owner_party_id"]), as_of=entry_fact_date)
+                    int(entry["owner_party_id"]), as_of=entry_fact_date,
+                    fact_moment=_book_row_trusted_fact_moment(
+                        db, entry))
                 _entry_kind = _book_row_concl_event_kind(db, entry)
                 if _entry_kind is not None:
                     entry_sources["concl_event_kind"] = _entry_kind
+                # S3-R6-02 (R7, R7-N06; R6-M21-01-B): gap
+                # revalidation applies the SAME shared historical-
+                # name source rule as registration and closure.
+                if _book_row_past_fact(db, entry):
+                    _entry_lineage_name = (
+                        _verified_lineage_owner_name(
+                            db, _book_row_root(db, entry)))
+                    if _entry_lineage_name is not None:
+                        entry_sources["lineage_owner_name"] = (
+                            _entry_lineage_name)
                 if _book_historical_trusted(db, entry):
                     inherited = _book_row_inheritance_items(db, entry)
                     if inherited is not None:
@@ -10179,23 +10494,23 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     # same-fact basis (no lineage, no system-bound
                     # ref, no date identity).  The fallback is closed
                     # for that constellation.
-                    and not (
-                        entry["original_fact_date"] is None
-                        and target_row["original_fact_date"] is None
-                        # S3-R5-02 (R6, R6-N03; COV03-M07 residual
-                        # R5-02-A): the R5 form of this gate matched
-                        # the ref's STRING SHAPE against a system-
-                        # prefix regex -- a shape is not a source.
-                        # The fallback now requires the ref to
-                        # VERIFY against the real record behind it
-                        # (event / contract / migration / carryover
-                        # provenance, see _verified_source_ref); an
-                        # unverifiable HISTORICAL:MANUAL-* string
-                        # grants no fact identity.  The genuine
-                        # correction-lineage path above is untouched,
-                        # and refs backed by real sources keep the
-                        # fallback lawful.
-                        and _verified_source_ref(db, entry) is None)
+                    # S3-R6-01 (R7, R7-N02/N03; COV03-M07 residual
+                    # R6-02-B): the non-lineage alternative path is
+                    # governed by a COMMON SOURCE IDENTITY
+                    # criterion for every date constellation, not
+                    # only when both dates are unknown: the
+                    # supplement AND the target must each verify
+                    # against one and the same actual source (the
+                    # same real event / contract fact / migration
+                    # / carryover record, resolved by
+                    # _verified_source_ref).  One-sided proof,
+                    # date equality and unverifiable strings grant
+                    # no same-fact identity; the genuine
+                    # correction-lineage path above is untouched,
+                    # and pairs that jointly verify against a real
+                    # source keep the fallback lawful.
+                    and _entry_common_source_identity(
+                        db, entry, target_row)
                 ):
                     invalid("補記・訂正エントリがギャップの対象事実（訂正譜系）と一致しません")
             if (
