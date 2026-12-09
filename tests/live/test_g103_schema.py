@@ -9,7 +9,9 @@ into scratch databases inside the SAME isolated test MySQL and boots the
 candidate image against one of them. Exit code = number of failures.
 """
 import gzip
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -49,11 +51,9 @@ ADDED_COLUMNS = [
     ("bank_evidences", "recorded_at"),
     ("bank_evidences", "summary"),
 ]
-# Startup side effects that legitimately add rows on the upgrade boot:
-# one audit event chain entry and the v6 through v13 migration records.
-# RW-13 fixture alignment: count the v13 migration record.
+# Startup adds one audit chain entry and migration records v6 through v17.
 ALLOWED_COUNT_DIFFS = {"audit_events": 1, "audit_logs": 1,
-                       "audit_outbox": 1, "rental_schema_migrations": 8}
+                       "audit_outbox": 1, "rental_schema_migrations": 14}  # R3 alignment: +v18/+v19 registrations on upgrade
 
 
 def check(name, condition, detail=""):
@@ -126,13 +126,13 @@ table_count = int(sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE()"))
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S01 fresh install has 137 tables", table_count == 137,
+check("S01 fresh install has 172 tables", table_count == 172,
       str(table_count))
 versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
                "FROM rental_schema_migrations")
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S02 migrations are exactly {1..13}",
-      versions == "1,2,3,4,5,6,7,8,9,10,11,12,13", versions)
+check("S02 migrations are exactly {1..19}",
+      versions == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19", versions)
 for table in NEW_TABLES:
     exists = sql(f"""SELECT COUNT(*) FROM information_schema.TABLES
                      WHERE TABLE_SCHEMA=DATABASE()
@@ -210,9 +210,9 @@ after_versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
 after_facts = (sql("SELECT COUNT(*) FROM fund_ledger_entries"),
                sql("SELECT COUNT(*) FROM payments"))
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S08 rerun keeps 137 tables and migrations {1..13}",
-      after_tables == before_tables == "137"
-      and after_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13",
+check("S08 rerun keeps 172 tables and migrations {1..19}",
+      after_tables == before_tables == "172"
+      and after_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19",
       f"{after_tables} / {after_versions}")
 check("S09 rerun changes no ledger/payment rows",
       after_facts == before_facts, f"{before_facts} -> {after_facts}")
@@ -288,13 +288,13 @@ check("S18 RW-6 upgraded DB carries the M-34 FK set incl. composite",
       up_fk_ok and up_composite_cols == "3",
       f"{up_fk_ok}/{up_composite_cols}")
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S13 upgraded DB has 137 tables", up_tables == 137, str(up_tables))
+check("S13 upgraded DB has 172 tables", up_tables == 172, str(up_tables))
 up_versions = sql("SELECT GROUP_CONCAT(version ORDER BY version) "
                   "FROM rental_schema_migrations", db="sb_g103up_b",
                   root=True)
 # RW-13 fixture alignment: include the v13 schema addition.
-check("S14 upgraded migrations are {1..13}",
-      up_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13", up_versions)
+check("S14 upgraded migrations are {1..19}",
+      up_versions == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19", up_versions)
 up_baseline = (sql("SELECT COUNT(*) FROM buildings", db="sb_g103up_b",
                    root=True),
                sql("SELECT COUNT(*) FROM units", db="sb_g103up_b",
@@ -311,6 +311,162 @@ for table, before in pristine_counts.items():
         diffs[table] = after - before
 check("S16 pre-existing row counts unchanged except startup audit/"
       "migration records", diffs == ALLOWED_COUNT_DIFFS, str(diffs))
+
+# --- S19+ content-level comparison (COV08-M06 / F-1) -----------------------
+# FK columns are part of each table full column list below, so key
+# association values are covered by the content digests.
+CONTENT_MISMATCH = []
+
+
+def _cols_of(table):
+    rows = sql("SELECT COLUMN_NAME, DATA_TYPE FROM "
+               "information_schema.COLUMNS "
+               f"WHERE TABLE_SCHEMA='sb_g103up_a' AND TABLE_NAME='{table}' "
+               "ORDER BY ORDINAL_POSITION", db="sb_g103up_a", root=True)
+    return [line.split("\t") for line in rows.splitlines() if line]
+
+
+def _row_expr(cols):
+    parts = []
+    for name, dtype in cols:
+        if dtype in ("blob", "tinyblob", "mediumblob", "longblob",
+                     "binary", "varbinary"):
+            frag = f"HEX(`{name}`)"
+        else:
+            frag = f"HEX(CAST(`{name}` AS CHAR))"
+        parts.append(f"COALESCE({frag},'NULL')")
+    return "MD5(CONCAT_WS('|'," + ",".join(parts) + "))"
+
+
+def _table_digest(table, cols, db, where=""):
+    expr = _row_expr(cols)
+    return sql("SET SESSION group_concat_max_len=1073741824; "
+               f"SELECT MD5(GROUP_CONCAT(rd ORDER BY rd)) FROM "
+               f"(SELECT {expr} AS rd FROM `{table}` {where}) _rows",
+               db=db, root=True)
+
+
+for _t in table_names:
+    if _t in ALLOWED_COUNT_DIFFS:
+        continue
+    # audit_chain is carved out of the S19 digest set (not added to
+    # ALLOWED_COUNT_DIFFS): it is a single-row chain-head table whose
+    # last_hash legitimately advances when the one allowed startup
+    # audit append (S16/S20 audit_events +1) lands. S22 below proves
+    # that advance by chain-head continuity instead of exempting it.
+    if _t == "audit_chain":
+        continue
+    _cols = _cols_of(_t)
+    _da = _table_digest(_t, _cols, "sb_g103up_a")
+    _db = _table_digest(_t, _cols, "sb_g103up_b")
+    _ok = _da == _db
+    if not _ok:
+        CONTENT_MISMATCH.append(_t)
+    check(f"S19 content digest equal: {_t}", _ok, f"{_da} != {_db}")
+
+for _t, _expected_new in ALLOWED_COUNT_DIFFS.items():
+    _cols = _cols_of(_t)
+    _colnames = [c[0] for c in _cols]
+    _pk_rows = sql("SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                   f"WHERE TABLE_SCHEMA='sb_g103up_a' AND TABLE_NAME='{_t}' "
+                   "AND COLUMN_KEY='PRI' ORDER BY ORDINAL_POSITION",
+                   db="sb_g103up_a", root=True)
+    _pk = [line for line in _pk_rows.splitlines() if line]
+    if not _pk and "id" in _colnames:
+        _pk = ["id"]
+    _da = _table_digest(_t, _cols, "sb_g103up_a")
+    if _pk:
+        if len(_pk) == 1:
+            _where = (f"WHERE `{_pk[0]}` IN (SELECT `{_pk[0]}` FROM "
+                      f"sb_g103up_a.`{_t}`)")
+        else:
+            _collist = ",".join(f"`{c}`" for c in _pk)
+            _where = (f"WHERE ({_collist}) IN (SELECT {_collist} FROM "
+                      f"sb_g103up_a.`{_t}`)")
+        _db_sub = _table_digest(_t, _cols, "sb_g103up_b", _where)
+    else:
+        _db_sub = "<no-pk>"
+    _new_rows = (int(sql(f"SELECT COUNT(*) FROM `{_t}`", db="sb_g103up_b",
+                         root=True)) - pristine_counts[_t])
+    _ok = _db_sub == _da and _new_rows == _expected_new
+    if not _ok:
+        CONTENT_MISMATCH.append(_t)
+    check(f"S20 allowed-diff subset content equal + exact new rows: {_t}",
+          _ok, f"digest {_db_sub} vs {_da}; new={_new_rows} "
+               f"exp={_expected_new}")
+
+_candidate_tree = os.environ.get("G104_CANDIDATE_TREE", "")
+check("S21 drill record binds candidate tree",
+      re.fullmatch(r"[0-9a-f]{40}", _candidate_tree or "") is not None,
+      f"G104_CANDIDATE_TREE={_candidate_tree!r}")
+
+# --- S22 audit_chain chain-head continuity (F-1 ruling) --------------------
+# The only legitimate audit_chain change is the head advance driven by
+# the single allowed startup audit append: prove the linkage item by
+# item instead of exempting the table.
+_chain_a = sql("SELECT id, last_hash FROM audit_chain ORDER BY id",
+               db="sb_g103up_a", root=True).splitlines()
+_chain_b = sql("SELECT id, last_hash FROM audit_chain ORDER BY id",
+               db="sb_g103up_b", root=True).splitlines()
+_head_a = _chain_a[0].split("\t") if len(_chain_a) == 1 else []
+_head_b = _chain_b[0].split("\t") if len(_chain_b) == 1 else []
+_s22_a_ok = len(_chain_a) == 1 and len(_head_a) == 2 and _head_a[0] == "1"
+check("S22 audit_chain _a has exactly one row with id=1", _s22_a_ok,
+      f"rows={_chain_a}")
+_s22_b_ok = len(_chain_b) == 1 and len(_head_b) == 2 and _head_b[0] == "1"
+check("S22 audit_chain _b has exactly one row with id=1", _s22_b_ok,
+      f"rows={_chain_b}")
+_new_event_ids = sql(
+    "SELECT id FROM audit_events WHERE id NOT IN "
+    "(SELECT id FROM sb_g103up_a.audit_events) ORDER BY id",
+    db="sb_g103up_b", root=True).splitlines()
+_s22_count_ok = len(_new_event_ids) == 1
+check("S22 exactly one new audit_events row in _b (the S16/S20 allowed "
+      "append)", _s22_count_ok, f"new_ids={_new_event_ids}")
+_new_event = []
+if _s22_count_ok:
+    _new_event = sql(
+        "SELECT id, action, event_type, actor_role, object_type, "
+        f"previous_hash, event_hash FROM audit_events "
+        f"WHERE id={_new_event_ids[0]}",
+        db="sb_g103up_b", root=True).split("\t")
+_s22_ident_ok = (len(_new_event) == 7
+                 and _new_event[1] == "STARTUP_SELF_CHECK"
+                 and _new_event[2] == "STARTUP_SELF_CHECK"
+                 and _new_event[3] == "system"
+                 and _new_event[4] == "system")
+check("S22 new audit_events row is the startup self-check append "
+      "(action/event_type STARTUP_SELF_CHECK, actor system)",
+      _s22_ident_ok, f"row={_new_event}")
+_s22_prev_ok = (len(_new_event) == 7 and len(_head_a) == 2
+                and _new_event[5] == _head_a[1])
+check("S22 new event previous_hash == _a audit_chain last_hash",
+      _s22_prev_ok,
+      f"previous_hash={_new_event[5] if len(_new_event) == 7 else None} "
+      f"vs _a last_hash={_head_a[1] if len(_head_a) == 2 else None}")
+_s22_head_ok = (len(_new_event) == 7 and len(_head_b) == 2
+                and _new_event[6] == _head_b[1])
+check("S22 new event event_hash == _b audit_chain last_hash",
+      _s22_head_ok,
+      f"event_hash={_new_event[6] if len(_new_event) == 7 else None} "
+      f"vs _b last_hash={_head_b[1] if len(_head_b) == 2 else None}")
+_chain_cols = [c for c in _cols_of("audit_chain") if c[0] != "last_hash"]
+_chain_digest_a = _table_digest("audit_chain", _chain_cols, "sb_g103up_a")
+_chain_digest_b = _table_digest("audit_chain", _chain_cols, "sb_g103up_b")
+_s22_rest_ok = _chain_digest_a == _chain_digest_b
+check("S22 audit_chain columns other than last_hash are equal",
+      _s22_rest_ok, f"{_chain_digest_a} != {_chain_digest_b}")
+if not all((_s22_a_ok, _s22_b_ok, _s22_count_ok, _s22_ident_ok,
+            _s22_prev_ok, _s22_head_ok, _s22_rest_ok)):
+    CONTENT_MISMATCH.append("audit_chain")
+
+with open(BACKUP, "rb") as _bh:
+    _backup_sha = hashlib.sha256(_bh.read()).hexdigest()
+print(f"DRILL_RECORD: candidate_tree={_candidate_tree} "
+      f"backup_sha256={_backup_sha} tables_compared={len(table_names)} "
+      f"(110 content-equal + 4 allowed-subset + 1 chain-head-continuity) "
+      f"content_mismatch={len(CONTENT_MISMATCH)}")
+
 run("docker rm -f g103up-app")
 sql("DROP DATABASE IF EXISTS sb_g103up_a", db="mysql", root=True)
 sql("DROP DATABASE IF EXISTS sb_g103up_b", db="mysql", root=True)

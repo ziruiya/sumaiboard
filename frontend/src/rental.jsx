@@ -2,6 +2,7 @@ import React from "react";
 import { useEffect, useState } from "react";
 import { apiFetch } from "./api.js";
 import { todayJst } from "./jst-date.js";
+import G104Admin from "./g104.jsx";
 
 export const rentalPages = [
   ["dashboard", "ダッシュボード"],
@@ -13,13 +14,13 @@ export const rentalPages = [
   ["funds", "分別管理"],
   ["g102", "基盤管理"],
   ["g103", "資金実務"],
+  ["g104", "文書・法令"],
   ["owner-portal", "オーナーマイページ"],
 ];
 
 // Unbuilt modules shown as honest "in preparation" pages on the public
 // sample / demo deployments only (never in the product profile).
 export const sampleExtraPages = [
-  ["legal-documents", "法令書類"],
   ["data-exchange", "データ連携"],
 ];
 
@@ -132,7 +133,7 @@ export default function RentalPage({ page, apiBase, accountRole, userId, view, o
               : page === "funds" ? <RentalFunds apiBase={apiBase}/>
               : page === "g102" ? <G102Admin apiBase={apiBase} accountRole={accountRole}/>
               : page === "g103" ? <G103Admin apiBase={apiBase} accountRole={accountRole}/>
-              : page === "legal-documents" ? <ComingSoonPanel title="法令書類" intro="法令で定められた書類の作成・交付・保管に対応する機能です。現在は準備中です。" items={[["重要事項説明書", "賃貸住宅管理業法第13条"], ["契約締結時書面", "賃貸住宅管理業法第14条"], ["管理業務報告書", "賃貸住宅管理業法第20条"]]} />
+              : page === "g104" ? <G104Admin apiBase={apiBase} accountRole={accountRole}/>
               : page === "data-exchange" ? <ComingSoonPanel title="データ連携" intro="外部データの取込・出力に対応する機能です。現在は準備中です。" items={[["Excel 一括取込", "物件・契約・入居者データの移行"], ["期初資金移行", "移行時点の資金残高"], ["仕訳データ出力", "弥生・勘定奉行向け"], ["データ返還エクスポート", "解約時の全データ返却"], ["操作マニュアル・ヘルプ", "導入時の案内資料"]]} />
               : accountRole === "owner" ? <OwnerPortal apiBase={apiBase}/> : null}
   </section>;

@@ -164,7 +164,12 @@ TABLE_DEFINITIONS = {
         complaint_code VARCHAR(40) NOT NULL, building_id BIGINT NOT NULL, unit_id BIGINT, reporter_party_id BIGINT,
         received_at DATETIME(6) NOT NULL, category VARCHAR(32) NOT NULL, urgency VARCHAR(24) NOT NULL,
         description TEXT NOT NULL, assigned_user_id INT NOT NULL, resolved_at DATETIME(6),
-        resolution_summary TEXT, status VARCHAR(24) NOT NULL, UNIQUE (tenant_id, complaint_code)
+        resolution_summary TEXT, status VARCHAR(24) NOT NULL,
+        statutory_class VARCHAR(24) NOT NULL DEFAULT 'UNCLASSIFIED',
+        classification_note TEXT NULL, reporter_attribute VARCHAR(16) NULL,
+        management_contract_id BIGINT NULL, occurred_at DATETIME(6) NULL,
+        occurred_unknown TINYINT NOT NULL DEFAULT 0, classification_history JSON NULL,
+        UNIQUE (tenant_id, complaint_code)
     """,
     "work_orders": """
         work_order_code VARCHAR(40) NOT NULL, building_id BIGINT NOT NULL, unit_id BIGINT,
@@ -732,6 +737,300 @@ TABLE_DEFINITIONS = {
         status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
         consumed_instruction_id BIGINT NULL, consumed_leg VARCHAR(8) NULL,
         INDEX (tenant_id, status), INDEX (tenant_id, account_id)
+    """,
+    # ---- G1-04 statutory document/book/complaint tables (migration v14) ----
+    "doc_number_sequences": """
+        fiscal_year INT NOT NULL, last_seq INT NOT NULL,
+        UNIQUE (tenant_id, fiscal_year)
+    """,
+    "document_types": """
+        document_type VARCHAR(48) NOT NULL, legal_class VARCHAR(32) NOT NULL,
+        default_template_id BIGINT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        UNIQUE (tenant_id, document_type)
+    """,
+    "document_templates": """
+        document_type VARCHAR(48) NOT NULL, template_name VARCHAR(160) NOT NULL,
+        description TEXT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        default_version_id BIGINT NULL
+    """,
+    "document_template_versions": """
+        template_id BIGINT NOT NULL, version_no INT NOT NULL,
+        body_definition JSON NOT NULL, layout_file_id BIGINT NULL,
+        content_hash CHAR(64) NOT NULL, legal_source_refs JSON NOT NULL,
+        planned_from DATE NOT NULL, planned_to DATE NULL,
+        actual_from DATE NULL, actual_to DATE NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        approved_by INT NULL, approved_at DATETIME(6) NULL,
+        superseded_by_version_id BIGINT NULL, activated_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, template_id, version_no)
+    """,
+    "statutory_baselines": """
+        legal_class VARCHAR(32) NOT NULL, law_source_ref VARCHAR(32) NOT NULL,
+        items JSON NOT NULL, effective_from DATE NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        registered_by INT NOT NULL, confirmed_by INT NULL,
+        UNIQUE (tenant_id, legal_class, version)
+    """,
+    "applicability_determinations": """
+        contract_id BIGINT NOT NULL, duty_kind VARCHAR(24) NOT NULL,
+        conclusion VARCHAR(24) NOT NULL, basis TEXT NOT NULL,
+        determined_by INT NOT NULL, determined_at DATETIME(6) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'
+    """,
+    "legal_confirmation_records": """
+        lq_id VARCHAR(16) NOT NULL, status VARCHAR(16) NOT NULL,
+        owner VARCHAR(120) NOT NULL, basis_ref TEXT NOT NULL,
+        scope TEXT NOT NULL, decided_by INT NULL,
+        decided_at DATETIME(6) NULL, history JSON NULL,
+        UNIQUE (tenant_id, lq_id)
+    """,
+    "document_instances": """
+        doc_number VARCHAR(32) NULL, document_type VARCHAR(48) NOT NULL,
+        legal_class VARCHAR(32) NOT NULL, legal_applicability VARCHAR(24) NOT NULL,
+        applicability_mode VARCHAR(8) NULL,
+        intake_kind VARCHAR(24) NOT NULL DEFAULT 'NORMAL',
+        template_version_id BIGINT NOT NULL, management_contract_id BIGINT NOT NULL,
+        recipient_party_id BIGINT NOT NULL, subject_refs JSON NOT NULL,
+        business_root_key VARCHAR(191) NOT NULL, revision_no INT NOT NULL DEFAULT 1,
+        supersedes_instance_id BIGINT NULL, content_snapshot JSON NOT NULL,
+        content_hash CHAR(64) NOT NULL, approval_hash CHAR(64) NULL,
+        package_manifest JSON NULL, package_hash CHAR(64) NULL,
+        source_fact_type VARCHAR(16) NULL, source_event_id VARCHAR(120) NULL,
+        file_id BIGINT NULL, status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        issued_by INT NULL, issued_at DATETIME(6) NULL,
+        second_confirmer_id INT NULL, second_confirmed_at DATETIME(6) NULL,
+        void_reason TEXT NULL, voided_by INT NULL, voided_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, doc_number),
+        UNIQUE (tenant_id, business_root_key, revision_no)
+    """,
+    "document_deliveries": """
+        instance_id BIGINT NOT NULL, attempt_no INT NOT NULL,
+        method VARCHAR(24) NOT NULL, destination_snapshot JSON NOT NULL,
+        package_hash CHAR(64) NOT NULL, consent_id BIGINT NULL,
+        authorized_at DATETIME(6) NULL, method_type VARCHAR(24) NULL,
+        record_format VARCHAR(64) NULL, qualification_check VARCHAR(24) NULL,
+        initiated_by INT NOT NULL, initiated_at DATETIME(6) NOT NULL,
+        channel VARCHAR(24) NOT NULL, execution_idempotency_key VARCHAR(120) NOT NULL,
+        historical_copy_ref VARCHAR(120) NULL, legality_assessment VARCHAR(24) NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'INITIATED',
+        UNIQUE (tenant_id, execution_idempotency_key),
+        UNIQUE (tenant_id, instance_id, attempt_no)
+    """,
+    "delivery_events": """
+        delivery_id BIGINT NOT NULL, event_type VARCHAR(32) NOT NULL,
+        corrects_event_id BIGINT NULL, correction_effect VARCHAR(16) NULL,
+        occurred_at DATETIME(6) NOT NULL, recorded_by INT NOT NULL,
+        evidence_file_id BIGINT NULL, receipt_id BIGINT NULL, note TEXT NULL
+    """,
+    # ---- G1-04 RW-3 trusted fact carriers (migration v15) ----
+    "delivery_execution_receipts": """
+        delivery_id BIGINT NOT NULL, package_hash CHAR(64) NOT NULL,
+        method VARCHAR(24) NOT NULL, destination_party_id BIGINT NOT NULL,
+        destination_hash CHAR(64) NOT NULL, result VARCHAR(16) NOT NULL,
+        executed_at DATETIME(6) NOT NULL, executor_id VARCHAR(64) NOT NULL,
+        execution_reference VARCHAR(191) NOT NULL,
+        UNIQUE (tenant_id, delivery_id)
+    """,
+    "manual_delivery_verifications": """
+        delivery_id BIGINT NOT NULL, event_id BIGINT NOT NULL,
+        package_hash CHAR(64) NOT NULL, method VARCHAR(24) NOT NULL,
+        recipient_party_id BIGINT NOT NULL, evidence_file_id BIGINT NOT NULL,
+        evidence_sha256 CHAR(64) NOT NULL, occurred_at DATETIME(6) NOT NULL,
+        verified_by INT NOT NULL, verified_at DATETIME(6) NOT NULL,
+        verification_result VARCHAR(16) NOT NULL
+    """,
+    # ---- G1-04 RW-6 M13 verification corrections (migration v18) ----
+    "manual_verification_corrections": """
+        delivery_id BIGINT NOT NULL, event_id BIGINT NOT NULL,
+        original_verification_id BIGINT NOT NULL, correction_effect VARCHAR(16) NOT NULL,
+        reason TEXT NOT NULL, evidence_file_id BIGINT NOT NULL,
+        evidence_sha256 CHAR(64) NOT NULL, corrected_by INT NOT NULL,
+        corrected_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, original_verification_id)
+    """,
+    "manual_verification_correction_tasks": """
+        correction_id BIGINT NOT NULL, delivery_id BIGINT NOT NULL,
+        event_id BIGINT NOT NULL, instance_id BIGINT NOT NULL,
+        task_kind VARCHAR(48) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+        detail TEXT NULL,
+        UNIQUE (tenant_id, correction_id)
+    """,
+    # ---- G1-04 RW-6 M20 legal confirmation intervals (migration v19) ----
+    "legal_confirmation_versions": """
+        lq_record_id BIGINT NOT NULL, lq_id VARCHAR(16) NOT NULL, version_no INT NOT NULL,
+        status VARCHAR(16) NOT NULL, owner VARCHAR(120) NOT NULL, basis_ref TEXT NOT NULL,
+        scope TEXT NOT NULL, decided_by INT NULL, decided_at DATETIME(6) NOT NULL,
+        effective_from DATETIME(6) NULL, effective_to DATETIME(6) NULL,
+        applicability VARCHAR(32) NOT NULL DEFAULT 'EFFECTIVE',
+        UNIQUE (tenant_id, lq_id, version_no)
+    """,
+    "legal_confirmation_corrections": """
+        lq_id VARCHAR(16) NOT NULL, correction_kind VARCHAR(32) NOT NULL,
+        reason TEXT NOT NULL, evidence_file_id BIGINT NOT NULL, evidence_sha256 CHAR(64) NOT NULL,
+        corrected_by INT NOT NULL, corrected_at DATETIME(6) NOT NULL,
+        affected_from DATETIME(6) NULL, affected_to DATETIME(6) NULL
+    """,
+    "legal_confirmation_correction_tasks": """
+        correction_id BIGINT NOT NULL, lq_id VARCHAR(16) NOT NULL,
+        explanation_record_id BIGINT NOT NULL, instance_id BIGINT NOT NULL,
+        task_kind VARCHAR(48) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+        detail TEXT NULL,
+        UNIQUE (tenant_id, correction_id, explanation_record_id)
+    """,
+    "legal_confirmation_historical_reviews": """
+        lq_id VARCHAR(16) NOT NULL, explanation_record_id BIGINT NOT NULL,
+        instance_id BIGINT NOT NULL, decision VARCHAR(24) NOT NULL,
+        reason TEXT NOT NULL, evidence_file_id BIGINT NOT NULL, evidence_sha256 CHAR(64) NOT NULL,
+        reviewed_by INT NOT NULL, reviewed_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, explanation_record_id)
+    """,
+    # ---- G1-04 RW-4 required-set persistence (migration v16) ----
+    "report_required_sets": """
+        instance_id BIGINT NOT NULL, baseline_id BIGINT NULL,
+        baseline_version INT NULL, required_items JSON NOT NULL,
+        derived_items JSON NOT NULL, basis JSON NOT NULL,
+        set_hash CHAR(64) NOT NULL,
+        UNIQUE (tenant_id, instance_id)
+    """,
+    "electronic_consents": """
+        party_id BIGINT NOT NULL, scope_type VARCHAR(16) NOT NULL,
+        scope_types JSON NULL, method_types JSON NOT NULL,
+        record_format VARCHAR(64) NOT NULL, presentation_snapshot JSON NOT NULL,
+        acquisition_channel VARCHAR(16) NOT NULL, acquired_at DATETIME(6) NULL,
+        consent_obtained_at DATETIME(6) NULL, system_activated_at DATETIME(6) NULL,
+        acquired_by INT NOT NULL, confirmer_evidence TEXT NULL,
+        evidence_file_id BIGINT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING_EVIDENCE',
+        valid_from DATETIME(6) NULL, valid_to DATETIME(6) NULL,
+        withdrawn_at DATETIME(6) NULL, withdrawal_channel VARCHAR(24) NULL,
+        withdrawal_evidence_file_id BIGINT NULL
+    """,
+    "consent_grants": """
+        consent_id BIGINT NOT NULL, document_type VARCHAR(48) NOT NULL,
+        method_type VARCHAR(24) NOT NULL,
+        grant_status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        grant_valid_from DATETIME(6) NOT NULL, grant_valid_to DATETIME(6) NULL,
+        end_reason VARCHAR(24) NULL, superseded_by_grant_id BIGINT NULL
+    """,
+    "provision_blocks": """
+        party_id BIGINT NOT NULL, scope JSON NOT NULL,
+        received_at DATETIME(6) NOT NULL, recorded_at DATETIME(6) NOT NULL,
+        source_note TEXT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE_BLOCK',
+        recorded_by INT NOT NULL
+    """,
+    "portal_grants": """
+        instance_id BIGINT NOT NULL, party_id BIGINT NOT NULL,
+        granted_at DATETIME(6) NOT NULL, revoked_at DATETIME(6) NULL,
+        granted_by INT NOT NULL
+    """,
+    "explanation_records": """
+        instance_id BIGINT NOT NULL, delivery_id BIGINT NULL,
+        party_id BIGINT NOT NULL, explainer_user_id INT NOT NULL,
+        method VARCHAR(16) NOT NULL, method_conditions JSON NULL,
+        started_at DATETIME(6) NULL, ended_at DATETIME(6) NULL,
+        outcome VARCHAR(16) NOT NULL,
+        understanding_confirmed TINYINT NOT NULL DEFAULT 0,
+        incomplete_reason TEXT NULL, continuation_of BIGINT NULL,
+        recorded_by INT NOT NULL
+    """,
+    "explanation_exemptions": """
+        party_id BIGINT NOT NULL, legal_basis VARCHAR(64) NOT NULL,
+        qualification_evidence TEXT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'PENDING_CONFIRMATION',
+        end_kind VARCHAR(24) NULL, confirmed_by INT NULL,
+        confirmed_at DATETIME(6) NULL, valid_from DATETIME(6) NULL,
+        valid_to DATETIME(6) NULL, end_reason TEXT NULL,
+        registered_by INT NOT NULL
+    """,
+    "conclusion_events": """
+        contract_id BIGINT NOT NULL, event_kind VARCHAR(16) NOT NULL,
+        fact_at DATETIME(6) NOT NULL,
+        fact_precision VARCHAR(8) NOT NULL DEFAULT 'DATETIME',
+        terms_version_id BIGINT NULL, source VARCHAR(24) NOT NULL,
+        source_ref VARCHAR(120) NULL, equivalence_evidence TEXT NULL,
+        recorded_by INT NOT NULL,
+        terms_version_key BIGINT GENERATED ALWAYS AS (COALESCE(terms_version_id, -1)) STORED,
+        UNIQUE (tenant_id, contract_id, event_kind, fact_at, terms_version_id),
+        UNIQUE KEY uq_conclusion_events_identity
+            (tenant_id, contract_id, event_kind, fact_at, terms_version_key)
+    """,
+    "fiscal_years": """
+        fiscal_year INT NOT NULL, start_date DATE NOT NULL,
+        end_date DATE NOT NULL,
+        UNIQUE (tenant_id, fiscal_year)
+    """,
+    "statutory_book_entries": """
+        recorded_branch_id BIGINT NOT NULL, recorded_fiscal_year INT NOT NULL,
+        origin_branch_id BIGINT NOT NULL, origin_fiscal_year INT NOT NULL,
+        entry_kind VARCHAR(16) NOT NULL, management_contract_id BIGINT NOT NULL,
+        owner_party_id BIGINT NOT NULL, statutory_items JSON NOT NULL,
+        source_event_ref VARCHAR(191) NOT NULL, terms_version_id BIGINT NULL,
+        corrects_entry_id BIGINT NULL, supplement_kind VARCHAR(16) NULL,
+        correction_reason TEXT NULL, correction_event_ref VARCHAR(191) NULL,
+        correction_seq INT NULL, original_fact_date DATE NULL,
+        recorded_by INT NOT NULL,
+        UNIQUE (tenant_id, source_event_ref, entry_kind),
+        UNIQUE (tenant_id, correction_event_ref),
+        UNIQUE (tenant_id, corrects_entry_id, correction_seq)
+    """,
+    "statutory_book_closures": """
+        branch_id BIGINT NOT NULL, fiscal_year INT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PREPARED',
+        prepared_by INT NOT NULL, prepared_at DATETIME(6) NOT NULL,
+        closed_by INT NULL, closed_at DATETIME(6) NULL,
+        closure_base_date DATE NOT NULL, original_set_hash CHAR(64) NULL,
+        export_file_id BIGINT NULL, export_hash CHAR(64) NULL,
+        entry_count INT NOT NULL DEFAULT 0, retention_until DATE NULL,
+        UNIQUE (tenant_id, branch_id, fiscal_year)
+    """,
+    "closure_gap_dispositions": """
+        closure_id BIGINT NULL, branch_id BIGINT NOT NULL,
+        fiscal_year INT NOT NULL, fact_ref VARCHAR(191) NOT NULL,
+        gap_reason TEXT NOT NULL, supplement_plan TEXT NULL,
+        disposition_status VARCHAR(24) NOT NULL DEFAULT 'PENDING_SUPPLEMENT',
+        supplement_entry_id BIGINT NULL, final_disposition_basis TEXT NULL,
+        disposed_by INT NOT NULL
+    """,
+    "report_exemption_determinations": """
+        contract_id BIGINT NOT NULL, determination VARCHAR(16) NOT NULL,
+        basis_evidence TEXT NOT NULL, determined_by INT NOT NULL,
+        determined_at DATETIME(6) NOT NULL, applicable_period VARCHAR(64) NULL,
+        invalidated_at DATETIME(6) NULL, invalidation_reason TEXT NULL
+    """,
+    "complaint_actions": """
+        complaint_id BIGINT NOT NULL, action_type VARCHAR(24) NOT NULL,
+        occurred_at DATETIME(6) NULL,
+        occurred_unknown TINYINT NOT NULL DEFAULT 0,
+        actor INT NULL, summary TEXT NOT NULL,
+        evidence_ref VARCHAR(191) NULL, corrects_action_id BIGINT NULL
+    """,
+    "complaint_attribution_history": """
+        complaint_id BIGINT NOT NULL, from_contract_id BIGINT NULL,
+        to_contract_id BIGINT NULL, effective_at DATETIME(6) NOT NULL,
+        reason TEXT NOT NULL, changed_by INT NOT NULL
+    """,
+    "complaint_case_links": """
+        case_id VARCHAR(64) NOT NULL, complaint_id BIGINT NOT NULL,
+        management_contract_id BIGINT NOT NULL,
+        UNIQUE (tenant_id, complaint_id, management_contract_id)
+    """,
+    "external_document_receipts": """
+        subject_type VARCHAR(24) NOT NULL, subject_id BIGINT NOT NULL,
+        instance_id BIGINT NULL, file_id BIGINT NOT NULL,
+        returned_file_hash CHAR(64) NOT NULL,
+        source_document_hash CHAR(64) NULL,
+        service_name VARCHAR(120) NOT NULL,
+        external_namespace VARCHAR(120) NOT NULL,
+        external_reference VARCHAR(191) NOT NULL,
+        verification_level VARCHAR(24) NOT NULL DEFAULT 'REGISTERED_ONLY',
+        executive_confirmed_by INT NULL,
+        executive_confirmed_at DATETIME(6) NULL,
+        signed_at_external DATETIME(6) NULL, obtained_at DATETIME(6) NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        void_reason TEXT NULL, superseded_by_receipt_id BIGINT NULL,
+        registered_by INT NOT NULL,
+        UNIQUE (tenant_id, external_namespace, external_reference, returned_file_hash)
     """,
 }
 
@@ -2478,6 +2777,645 @@ def verify_g103_schema(db):
     return True
 
 
+_G104_BASE_COLUMNS = (
+    "id", "tenant_id", "created_at", "updated_at",
+    "created_by", "updated_by", "version",
+)
+
+G104_TABLE_COLUMNS = {
+    "doc_number_sequences": _G104_BASE_COLUMNS + (
+        "fiscal_year", "last_seq",
+    ),
+    "document_types": _G104_BASE_COLUMNS + (
+        "document_type", "legal_class", "default_template_id", "status",
+    ),
+    "document_templates": _G104_BASE_COLUMNS + (
+        "document_type", "template_name", "description",
+        "status", "default_version_id",
+    ),
+    "document_template_versions": _G104_BASE_COLUMNS + (
+        "template_id", "version_no", "body_definition", "layout_file_id",
+        "content_hash", "legal_source_refs", "planned_from", "planned_to",
+        "actual_from", "actual_to", "status", "approved_by", "approved_at",
+        "superseded_by_version_id", "activated_at",
+    ),
+    "statutory_baselines": _G104_BASE_COLUMNS + (
+        "legal_class", "law_source_ref", "items", "effective_from",
+        "status", "registered_by", "confirmed_by",
+    ),
+    "applicability_determinations": _G104_BASE_COLUMNS + (
+        "contract_id", "duty_kind", "conclusion", "basis",
+        "determined_by", "determined_at", "status",
+    ),
+    "legal_confirmation_records": _G104_BASE_COLUMNS + (
+        "lq_id", "status", "owner", "basis_ref", "scope",
+        "decided_by", "decided_at", "history",
+    ),
+    "document_instances": _G104_BASE_COLUMNS + (
+        "doc_number", "document_type", "legal_class", "legal_applicability",
+        "applicability_mode", "intake_kind", "template_version_id",
+        "management_contract_id", "recipient_party_id", "subject_refs",
+        "business_root_key", "revision_no", "supersedes_instance_id",
+        "content_snapshot", "content_hash", "approval_hash",
+        "package_manifest", "package_hash", "source_fact_type",
+        "source_event_id", "file_id", "status", "issued_by", "issued_at",
+        "second_confirmer_id", "second_confirmed_at",
+        "void_reason", "voided_by", "voided_at",
+    ),
+    "document_deliveries": _G104_BASE_COLUMNS + (
+        "instance_id", "attempt_no", "method", "destination_snapshot",
+        "package_hash", "consent_id", "authorized_at", "method_type",
+        "record_format", "qualification_check", "initiated_by",
+        "initiated_at", "channel", "execution_idempotency_key",
+        "historical_copy_ref", "legality_assessment", "status",
+    ),
+    "delivery_events": _G104_BASE_COLUMNS + (
+        "delivery_id", "event_type", "corrects_event_id",
+        "correction_effect", "occurred_at", "recorded_by",
+        "evidence_file_id", "receipt_id", "note",
+    ),
+    "electronic_consents": _G104_BASE_COLUMNS + (
+        "party_id", "scope_type", "scope_types", "method_types",
+        "record_format", "presentation_snapshot", "acquisition_channel",
+        "acquired_at", "consent_obtained_at", "system_activated_at",
+        "acquired_by", "confirmer_evidence", "evidence_file_id", "status",
+        "valid_from", "valid_to", "withdrawn_at", "withdrawal_channel",
+        "withdrawal_evidence_file_id",
+    ),
+    "consent_grants": _G104_BASE_COLUMNS + (
+        "consent_id", "document_type", "method_type", "grant_status",
+        "grant_valid_from", "grant_valid_to", "end_reason",
+        "superseded_by_grant_id",
+    ),
+    "provision_blocks": _G104_BASE_COLUMNS + (
+        "party_id", "scope", "received_at", "recorded_at",
+        "source_note", "status", "recorded_by",
+    ),
+    "portal_grants": _G104_BASE_COLUMNS + (
+        "instance_id", "party_id", "granted_at", "revoked_at", "granted_by",
+    ),
+    "explanation_records": _G104_BASE_COLUMNS + (
+        "instance_id", "delivery_id", "party_id", "explainer_user_id",
+        "method", "method_conditions", "started_at", "ended_at", "outcome",
+        "understanding_confirmed", "incomplete_reason", "continuation_of",
+        "recorded_by",
+    ),
+    "explanation_exemptions": _G104_BASE_COLUMNS + (
+        "party_id", "legal_basis", "qualification_evidence", "status",
+        "end_kind", "confirmed_by", "confirmed_at", "valid_from", "valid_to",
+        "end_reason", "registered_by",
+    ),
+    "conclusion_events": _G104_BASE_COLUMNS + (
+        "contract_id", "event_kind", "fact_at", "fact_precision",
+        "terms_version_id", "source", "source_ref",
+        "equivalence_evidence", "recorded_by",
+    ),
+    "fiscal_years": _G104_BASE_COLUMNS + (
+        "fiscal_year", "start_date", "end_date",
+    ),
+    "statutory_book_entries": _G104_BASE_COLUMNS + (
+        "recorded_branch_id", "recorded_fiscal_year",
+        "origin_branch_id", "origin_fiscal_year", "entry_kind",
+        "management_contract_id", "owner_party_id", "statutory_items",
+        "source_event_ref", "terms_version_id", "corrects_entry_id",
+        "supplement_kind", "correction_reason", "correction_event_ref",
+        "correction_seq", "original_fact_date", "recorded_by",
+    ),
+    "statutory_book_closures": _G104_BASE_COLUMNS + (
+        "branch_id", "fiscal_year", "status", "prepared_by", "prepared_at",
+        "closed_by", "closed_at", "closure_base_date", "original_set_hash",
+        "export_file_id", "export_hash", "entry_count", "retention_until",
+    ),
+    "closure_gap_dispositions": _G104_BASE_COLUMNS + (
+        "closure_id", "branch_id", "fiscal_year", "fact_ref", "gap_reason",
+        "supplement_plan", "disposition_status", "supplement_entry_id",
+        "final_disposition_basis", "disposed_by",
+    ),
+    "report_exemption_determinations": _G104_BASE_COLUMNS + (
+        "contract_id", "determination", "basis_evidence", "determined_by",
+        "determined_at", "applicable_period", "invalidated_at",
+        "invalidation_reason",
+    ),
+    "complaint_actions": _G104_BASE_COLUMNS + (
+        "complaint_id", "action_type", "occurred_at", "occurred_unknown",
+        "actor", "summary", "evidence_ref", "corrects_action_id",
+    ),
+    "complaint_attribution_history": _G104_BASE_COLUMNS + (
+        "complaint_id", "from_contract_id", "to_contract_id",
+        "effective_at", "reason", "changed_by",
+    ),
+    "complaint_case_links": _G104_BASE_COLUMNS + (
+        "case_id", "complaint_id", "management_contract_id",
+    ),
+    "external_document_receipts": _G104_BASE_COLUMNS + (
+        "subject_type", "subject_id", "instance_id", "file_id",
+        "returned_file_hash", "source_document_hash", "service_name",
+        "external_namespace", "external_reference", "verification_level",
+        "executive_confirmed_by", "executive_confirmed_at",
+        "signed_at_external", "obtained_at", "status", "void_reason",
+        "superseded_by_receipt_id", "registered_by",
+    ),
+}
+
+G104_NEW_TABLES = tuple(G104_TABLE_COLUMNS)
+
+G104_ADDED_COLUMNS = (
+    ("company_settings", "management_license_authority",
+     "management_license_authority VARCHAR(120) NULL"),
+    ("company_settings", "management_license_number",
+     "management_license_number VARCHAR(32) NULL"),
+    ("company_settings", "management_license_date",
+     "management_license_date DATE NULL"),
+    ("complaints", "statutory_class",
+     "statutory_class VARCHAR(24) NOT NULL DEFAULT 'UNCLASSIFIED'"),
+    ("complaints", "classification_note",
+     "classification_note TEXT NULL"),
+    ("complaints", "reporter_attribute",
+     "reporter_attribute VARCHAR(16) NULL"),
+    ("complaints", "management_contract_id",
+     "management_contract_id BIGINT NULL"),
+    ("complaints", "occurred_at",
+     "occurred_at DATETIME(6) NULL"),
+    ("complaints", "occurred_unknown",
+     "occurred_unknown TINYINT NOT NULL DEFAULT 0"),
+    ("complaints", "classification_history",
+     "classification_history JSON NULL"),
+)
+
+
+def add_g104_schema(db):
+    """G1-04 migration v14: statutory document, statutory book, complaint
+    extension tables, and additive columns on company_settings/complaints."""
+    for table in G104_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    for table, column, definition in G104_ADDED_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+def _g104_require_unique(db, table, columns):
+    rows = db.execute(
+        """SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX, SUB_PART
+           FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+           ORDER BY INDEX_NAME, SEQ_IN_INDEX""",
+        (table,),
+    ).fetchall()
+    indexes = {}
+    for row in rows:
+        if int(row["NON_UNIQUE"]) == 0:
+            indexes.setdefault(row["INDEX_NAME"], []).append(
+                (row["COLUMN_NAME"], row["SUB_PART"]))
+    if [(column, None) for column in columns] not in indexes.values():
+        raise RuntimeError(f"G1-04 schema verify: missing UNIQUE {table}{columns}")
+
+
+def _g104_require_column_exact(db, table, column, expected_column_type, expected_nullable):
+    row = _g102_column_type(db, table, column)
+    if row is None:
+        raise RuntimeError(f"G1-04 schema verify: missing column {table}.{column}")
+    if (row["COLUMN_TYPE"].lower() != expected_column_type.lower()
+            or row["IS_NULLABLE"] != expected_nullable):
+        raise RuntimeError(
+            f"G1-04 schema verify: {table}.{column} has type "
+            f"{row['COLUMN_TYPE']} and IS_NULLABLE={row['IS_NULLABLE']}, "
+            f"expected {expected_column_type} and IS_NULLABLE={expected_nullable}")
+
+
+def _g104_require_engine(db, table):
+    row = db.execute(
+        """SELECT ENGINE FROM information_schema.TABLES
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+        (table,),
+    ).fetchone()
+    if row is None or row["ENGINE"] != "InnoDB":
+        actual = row["ENGINE"] if row is not None else None
+        raise RuntimeError(
+            f"G1-04 schema verify: {table} engine is {actual}, expected InnoDB")
+
+
+_G104_UNIQUE_KEYS = (
+    ("doc_number_sequences", ("tenant_id", "fiscal_year")),
+    ("document_types", ("tenant_id", "document_type")),
+    ("document_template_versions", ("tenant_id", "template_id", "version_no")),
+    ("statutory_baselines", ("tenant_id", "legal_class", "version")),
+    ("legal_confirmation_records", ("tenant_id", "lq_id")),
+    ("document_instances", ("tenant_id", "doc_number")),
+    ("document_instances", ("tenant_id", "business_root_key", "revision_no")),
+    ("document_deliveries", ("tenant_id", "execution_idempotency_key")),
+    ("document_deliveries", ("tenant_id", "instance_id", "attempt_no")),
+    ("fiscal_years", ("tenant_id", "fiscal_year")),
+    ("statutory_book_entries", ("tenant_id", "source_event_ref", "entry_kind")),
+    ("statutory_book_entries", ("tenant_id", "correction_event_ref")),
+    ("statutory_book_entries", ("tenant_id", "corrects_entry_id", "correction_seq")),
+    ("statutory_book_closures", ("tenant_id", "branch_id", "fiscal_year")),
+    ("complaint_case_links", ("tenant_id", "complaint_id", "management_contract_id")),
+    ("external_document_receipts",
+     ("tenant_id", "external_namespace", "external_reference", "returned_file_hash")),
+)
+
+_G104_EXACT_COLUMNS = (
+    ("document_template_versions", "content_hash", "char(64)", "NO"),
+    ("document_template_versions", "body_definition", "json", "NO"),
+    ("document_instances", "content_snapshot", "json", "NO"),
+    ("document_instances", "content_hash", "char(64)", "NO"),
+    ("document_instances", "issued_at", "datetime(6)", "YES"),
+    ("document_deliveries", "package_hash", "char(64)", "NO"),
+    ("document_deliveries", "initiated_at", "datetime(6)", "NO"),
+    ("delivery_events", "occurred_at", "datetime(6)", "YES"),
+    ("conclusion_events", "fact_at", "datetime(6)", "NO"),
+    ("statutory_baselines", "items", "json", "NO"),
+    ("statutory_book_entries", "statutory_items", "json", "NO"),
+    ("statutory_book_closures", "prepared_at", "datetime(6)", "NO"),
+    ("statutory_book_closures", "original_set_hash", "char(64)", "YES"),
+    ("external_document_receipts", "returned_file_hash", "char(64)", "NO"),
+    ("document_template_versions", "legal_source_refs", "json", "NO"),
+    ("document_instances", "approval_hash", "char(64)", "YES"),
+    ("document_instances", "package_hash", "char(64)", "YES"),
+    ("document_instances", "package_manifest", "json", "YES"),
+    ("document_deliveries", "authorized_at", "datetime(6)", "YES"),
+    ("document_deliveries", "destination_snapshot", "json", "NO"),
+    ("statutory_book_closures", "export_hash", "char(64)", "YES"),
+    ("statutory_book_closures", "closed_at", "datetime(6)", "YES"),
+    ("external_document_receipts", "source_document_hash", "char(64)", "YES"),
+)
+
+
+def verify_g104_schema(db):
+    """Startup gate for the G1-04 v14 objects (same discipline as v6-v13)."""
+    missing = []
+    for table in G104_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    for table, column, _definition in G104_ADDED_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-04 migration v14 blocked: missing schema objects: "
+            + ", ".join(missing))
+    for table in G104_NEW_TABLES:
+        _g104_require_engine(db, table)
+    for table, columns in _G104_UNIQUE_KEYS:
+        _g104_require_unique(db, table, columns)
+    for column_spec in _G104_EXACT_COLUMNS:
+        _g104_require_column_exact(db, *column_spec)
+    return True
+
+
+G104_RW3_TABLE_COLUMNS = {
+    "delivery_execution_receipts": _G104_BASE_COLUMNS + (
+        "delivery_id", "package_hash", "method", "destination_party_id",
+        "destination_hash", "result", "executed_at", "executor_id",
+        "execution_reference",
+    ),
+    "manual_delivery_verifications": _G104_BASE_COLUMNS + (
+        "delivery_id", "event_id", "package_hash", "method",
+        "recipient_party_id", "evidence_file_id", "evidence_sha256",
+        "occurred_at", "verified_by", "verified_at", "verification_result",
+    ),
+}
+
+G104_RW3_NEW_TABLES = tuple(G104_RW3_TABLE_COLUMNS)
+
+G104_RW3_ADDED_COLUMNS = (
+    ("delivery_events", "receipt_id", "receipt_id BIGINT NULL"),
+)
+
+
+def add_g104_rw3_schema(db):
+    """G1-04 RW-3 migration v15: trusted execution receipts and manual
+    delivery verification records (spec supplement 20261207, items 1/4).
+    Additive only; idempotent via CREATE IF NOT EXISTS / column guards."""
+    for table in G104_RW3_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    for table, column, definition in G104_RW3_ADDED_COLUMNS:
+        _g102_add_column(db, table, column, definition)
+
+
+def verify_g104_rw3_schema(db):
+    """Startup gate for the G1-04 RW-3 v15 objects."""
+    missing = []
+    for table in G104_RW3_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW3_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    for table, column, _definition in G104_RW3_ADDED_COLUMNS:
+        if not _g102_column_exists(db, table, column):
+            missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-04 RW-3 migration v15 blocked: missing schema objects: "
+            + ", ".join(missing))
+    for table in G104_RW3_NEW_TABLES:
+        _g104_require_engine(db, table)
+    _g104_require_unique(db, "delivery_execution_receipts", ("tenant_id", "delivery_id"))
+    for column_spec in (
+        ("delivery_execution_receipts", "package_hash", "char(64)", "NO"),
+        ("delivery_execution_receipts", "destination_hash", "char(64)", "NO"),
+        ("delivery_execution_receipts", "executed_at", "datetime(6)", "NO"),
+        ("manual_delivery_verifications", "evidence_sha256", "char(64)", "NO"),
+        ("manual_delivery_verifications", "occurred_at", "datetime(6)", "YES"),
+        ("manual_delivery_verifications", "package_hash", "char(64)", "NO"),
+        ("manual_delivery_verifications", "verified_at", "datetime(6)", "NO"),
+    ):
+        _g104_require_column_exact(db, *column_spec)
+    return True
+
+
+G104_RW4_TABLE_COLUMNS = {
+    "report_required_sets": _G104_BASE_COLUMNS + (
+        "instance_id", "baseline_id", "baseline_version",
+        "required_items", "derived_items", "basis", "set_hash",
+    ),
+}
+
+G104_RW4_NEW_TABLES = tuple(G104_RW4_TABLE_COLUMNS)
+
+
+def add_g104_rw4_schema(db):
+    """G1-04 RW-4 migration v16: independent immutable persistence for
+    the report required set (RW4-M03 scheme 2). Additive only;
+    idempotent via CREATE IF NOT EXISTS."""
+    for table in G104_RW4_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+
+
+def verify_g104_rw4_schema(db):
+    """Startup gate for the G1-04 RW-4 v16 objects."""
+    missing = []
+    for table in G104_RW4_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW4_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(
+            "G1-04 RW-4 migration v16 blocked: missing schema objects: "
+            + ", ".join(missing))
+    for table in G104_RW4_NEW_TABLES:
+        _g104_require_engine(db, table)
+    _g104_require_unique(db, "report_required_sets", ("tenant_id", "instance_id"))
+    _g104_require_column_exact(db, "report_required_sets", "set_hash", "char(64)", "NO")
+    _g104_require_column_exact(db, "report_required_sets", "required_items", "json", "NO")
+    _g104_require_column_exact(db, "report_required_sets", "derived_items", "json", "NO")
+    _g104_require_column_exact(db, "report_required_sets", "basis", "json", "NO")
+    return True
+
+
+def add_g104_rw6_schema(db):
+    """G1-04 RW-6 migration v17: enforce conclusion identity for NULL terms."""
+    if not _g102_column_exists(db, "conclusion_events", "terms_version_key"):
+        db.execute(
+            """ALTER TABLE conclusion_events ADD COLUMN terms_version_key BIGINT
+               GENERATED ALWAYS AS (COALESCE(terms_version_id, -1)) STORED"""
+        )
+    if not _g102_index_exists(db, "conclusion_events", "uq_conclusion_events_identity"):
+        db.execute(
+            """ALTER TABLE conclusion_events ADD UNIQUE KEY uq_conclusion_events_identity
+               (tenant_id, contract_id, event_kind, fact_at, terms_version_key)"""
+        )
+
+
+def verify_g104_rw6_schema(db):
+    """Startup gate for the G1-04 RW-6 v17 conclusion identity."""
+    prefix = "G1-04 RW-6 migration v17 blocked: "
+    row = db.execute(
+        """SELECT COLUMN_TYPE, GENERATION_EXPRESSION, EXTRA FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?""",
+        ("conclusion_events", "terms_version_key"),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(prefix + "missing column conclusion_events.terms_version_key")
+    expression = re.sub(r"`|\s+", "", row["GENERATION_EXPRESSION"] or "").lower()
+    expression = expression.replace("-(1)", "-1")
+    if (expression != "coalesce(terms_version_id,-1)"
+            or row["COLUMN_TYPE"].lower() != "bigint"
+            or "STORED GENERATED" not in row["EXTRA"]):
+        raise RuntimeError(prefix + "unexpected generation for conclusion_events.terms_version_key")
+    try:
+        _g104_require_unique(
+            db, "conclusion_events",
+            ("tenant_id", "contract_id", "event_kind", "fact_at", "terms_version_key"),
+        )
+        _g104_require_engine(db, "conclusion_events")
+    except RuntimeError as error:
+        raise RuntimeError(prefix + str(error)) from error
+    return True
+
+
+G104_RW6_M13_TABLE_COLUMNS = {
+    "manual_verification_corrections": _G104_BASE_COLUMNS + (
+        "delivery_id", "event_id", "original_verification_id", "correction_effect",
+        "reason", "evidence_file_id", "evidence_sha256", "corrected_by", "corrected_at",
+    ),
+    "manual_verification_correction_tasks": _G104_BASE_COLUMNS + (
+        "correction_id", "delivery_id", "event_id", "instance_id",
+        "task_kind", "status", "detail",
+    ),
+}
+
+G104_RW6_M13_NEW_TABLES = tuple(G104_RW6_M13_TABLE_COLUMNS)
+
+
+def add_g104_rw6_m13_schema(db):
+    """G1-04 RW-6 M13 migration v18: append-only verification corrections."""
+    for table in G104_RW6_M13_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+
+
+def verify_g104_rw6_m13_schema(db):
+    """Startup gate for the G1-04 RW-6 M13 v18 objects."""
+    prefix = "G1-04 RW-6 M13 migration v18 blocked: "
+    missing = []
+    for table in G104_RW6_M13_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW6_M13_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: " + ", ".join(missing))
+    try:
+        for table in G104_RW6_M13_NEW_TABLES:
+            _g104_require_engine(db, table)
+        _g104_require_unique(
+            db, "manual_verification_corrections", ("tenant_id", "original_verification_id"),
+        )
+        _g104_require_unique(
+            db, "manual_verification_correction_tasks", ("tenant_id", "correction_id"),
+        )
+        _g104_require_column_exact(
+            db, "manual_verification_corrections", "evidence_sha256", "char(64)", "NO",
+        )
+        _g104_require_column_exact(
+            db, "manual_verification_corrections", "corrected_at", "datetime(6)", "NO",
+        )
+    except RuntimeError as error:
+        raise RuntimeError(prefix + str(error)) from error
+    return True
+
+
+G104_RW6_M20_TABLE_COLUMNS = {
+    "legal_confirmation_versions": _G104_BASE_COLUMNS + (
+        "lq_record_id", "lq_id", "version_no", "status", "owner", "basis_ref", "scope",
+        "decided_by", "decided_at", "effective_from", "effective_to", "applicability",
+    ),
+    "legal_confirmation_corrections": _G104_BASE_COLUMNS + (
+        "lq_id", "correction_kind", "reason", "evidence_file_id", "evidence_sha256",
+        "corrected_by", "corrected_at", "affected_from", "affected_to",
+    ),
+    "legal_confirmation_correction_tasks": _G104_BASE_COLUMNS + (
+        "correction_id", "lq_id", "explanation_record_id", "instance_id", "task_kind",
+        "status", "detail",
+    ),
+    "legal_confirmation_historical_reviews": _G104_BASE_COLUMNS + (
+        "lq_id", "explanation_record_id", "instance_id", "decision", "reason",
+        "evidence_file_id", "evidence_sha256", "reviewed_by", "reviewed_at",
+    ),
+}
+
+G104_RW6_M20_NEW_TABLES = tuple(G104_RW6_M20_TABLE_COLUMNS)
+
+
+def add_g104_rw6_m20_schema(db):
+    """G1-04 RW-6 M20 migration v19: preserve stock decisions without effective dates."""
+    for table in G104_RW6_M20_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    db.execute("""
+        INSERT INTO legal_confirmation_versions (
+            tenant_id, lq_record_id, lq_id, version_no, status, owner, basis_ref, scope,
+            decided_by, decided_at, effective_from, effective_to, applicability
+        )
+        SELECT r.tenant_id, r.id, r.lq_id, 1, r.status, r.owner, r.basis_ref, r.scope,
+               r.decided_by, COALESCE(r.decided_at, r.created_at), NULL, NULL,
+               'HISTORICAL_UNCONFIRMED'
+        FROM legal_confirmation_records r
+        WHERE NOT EXISTS (
+            SELECT 1 FROM legal_confirmation_versions v
+            WHERE v.tenant_id=r.tenant_id AND v.lq_id=r.lq_id
+        )
+    """)
+
+
+def verify_g104_rw6_m20_schema(db):
+    """Startup gate for the G1-04 RW-6 M20 v19 objects."""
+    prefix = "G1-04 RW-6 M20 migration v19 blocked: "
+    missing = []
+    for table in G104_RW6_M20_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G104_RW6_M20_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: " + ", ".join(missing))
+    try:
+        for table in G104_RW6_M20_NEW_TABLES:
+            _g104_require_engine(db, table)
+        _g104_require_unique(
+            db, "legal_confirmation_versions", ("tenant_id", "lq_id", "version_no"),
+        )
+        _g104_require_unique(
+            db, "legal_confirmation_correction_tasks",
+            ("tenant_id", "correction_id", "explanation_record_id"),
+        )
+        _g104_require_unique(
+            db, "legal_confirmation_historical_reviews", ("tenant_id", "explanation_record_id"),
+        )
+        for table, time_column in (
+            ("legal_confirmation_corrections", "corrected_at"),
+            ("legal_confirmation_historical_reviews", "reviewed_at"),
+        ):
+            _g104_require_column_exact(db, table, "evidence_sha256", "char(64)", "NO")
+            _g104_require_column_exact(db, table, time_column, "datetime(6)", "NO")
+        _g104_require_column_exact(
+            db, "legal_confirmation_versions", "effective_from", "datetime(6)", "YES",
+        )
+    except RuntimeError as error:
+        raise RuntimeError(prefix + str(error)) from error
+    return True
+
+
+def reconcile_g104_stage2a_schema(db):
+    # Idempotent additive columns on existing entities, also needed on upgraded databases.
+    for table, column, definition, sql_type in (
+        ("electronic_consents", "supersedes_consent_id", "BIGINT NULL", "bigint"),
+        ("stored_files", "g104_generation_fact", "JSON NULL", "json"),
+    ):
+        _g102_add_column(db, table, column, f"{column} {definition}")
+        _g104_require_column_exact(db, table, column, sql_type, "YES")
+    db.execute(
+        """UPDATE statutory_baselines SET status='PENDING'
+           WHERE tenant_id=? AND status='ACTIVE'
+             AND (confirmed_by IS NULL OR confirmed_by=registered_by)""",
+        (TENANT_ID,),
+    )
+
+
+def reconcile_g104_stage2b_schema(db):
+    _g102_add_column(db, "explanation_exemptions", "entrustor_category",
+                     "entrustor_category INT NULL")
+    _g104_require_column_exact(db, "explanation_exemptions", "entrustor_category",
+                               "int", "YES")
+
+
+def reconcile_g104_stage2c_schema(db):
+    # Store DATE facts independently of precise timestamps. Legacy exact
+    # timestamps and legacy request history are left as recorded.
+    for table in ("delivery_events", "manual_delivery_verifications"):
+        column = _g102_column_type(db, table, "occurred_at")
+        if column is not None and column["IS_NULLABLE"] == "NO":
+            _g104_require_column_exact(db, table, "occurred_at", "datetime(6)", "NO")
+            db.execute(f"ALTER TABLE {table} MODIFY COLUMN occurred_at DATETIME(6) NULL")
+
+    for table, column, sql_type in (
+        ("delivery_events", "occurred_on", "date"),
+        ("manual_delivery_verifications", "occurred_on", "date"),
+        ("explanation_records", "ended_on", "date"),
+        ("explanation_records", "materials_content_hash", "char(64)"),
+        ("explanation_records", "materials_evidence_file_id", "bigint"),
+        ("explanation_records", "materials_package_hash", "char(64)"),
+        ("provision_blocks", "ended_at", "datetime(6)"),
+        ("consent_grants", "withdrawal_request_hash", "char(64)"),
+        ("document_deliveries", "request_hash", "char(64)"),
+        ("document_deliveries", "manual_occurred_at", "datetime(6)"),
+        ("document_deliveries", "manual_occurred_on", "date"),
+    ):
+        _g102_add_column(db, table, column, f"{column} {sql_type} NULL")
+        _g104_require_column_exact(db, table, column, sql_type, "YES")
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -2496,7 +3434,13 @@ def ensure_rental_schema(db):
                              (10, add_g103_rw4_schema),
                              (11, add_g103_rw5_schema),
                              (12, add_g103_rw6_schema),
-                             (13, add_g103_rw13_schema)):
+                             (13, add_g103_rw13_schema),
+                             (14, add_g104_schema),
+                             (15, add_g104_rw3_schema),
+                             (16, add_g104_rw4_schema),
+                             (17, add_g104_rw6_schema),
+                             (18, add_g104_rw6_m13_schema),
+                             (19, add_g104_rw6_m20_schema)):
         if version in applied:
             continue
         if migrate:
@@ -2520,6 +3464,15 @@ def ensure_rental_schema(db):
     verify_g103_rw5_schema(db)
     verify_g103_rw6_schema(db)
     verify_g103_rw13_schema(db)
+    reconcile_g104_stage2c_schema(db)
+    verify_g104_schema(db)
+    verify_g104_rw3_schema(db)
+    verify_g104_rw4_schema(db)
+    verify_g104_rw6_schema(db)
+    verify_g104_rw6_m13_schema(db)
+    verify_g104_rw6_m20_schema(db)
+    reconcile_g104_stage2a_schema(db)
+    reconcile_g104_stage2b_schema(db)
 
 
 def check_rental_reset_scope(db, *, existing_tables=None):
@@ -6056,6 +7009,102 @@ def register_rental_routes(app, connect, require_actor, audit):
         audit(db, actor.user_id, f"rental.{table}.created", table, row_id, note)
         return get(db, table, row_id)
 
+    def _record_rental_impacts(db, actor, complaint_row, *,
+                               impact_key, operation, spans):
+        """S3-R1-08: old-path fact changes are detected by the SAME
+        single impact core as the new path
+        (backend.domain_g104.record_complaint_report_impacts_core);
+        the former second detector in this module is deleted. The
+        audit writer binds the core to this transaction with the
+        same audit-event shape the g104 endpoint reads back."""
+        from backend import domain_g104 as _g104
+
+        def write_audit(note, ref):
+            audit(db, actor.user_id, "g104.complaints.report_impact",
+                  "complaints", complaint_row["id"],
+                  json.dumps({"result": "SUCCEEDED", "ref": ref,
+                              "note": json.dumps(note, ensure_ascii=False)},
+                             ensure_ascii=False))
+
+        contract_ids = set()
+        if complaint_row["management_contract_id"] is not None:
+            contract_ids.add(int(complaint_row["management_contract_id"]))
+        for link in db.execute(
+            """SELECT management_contract_id FROM complaint_case_links
+               WHERE tenant_id=? AND complaint_id=?""",
+            (TENANT_ID, complaint_row["id"]),
+        ).fetchall():
+            contract_ids.add(int(link["management_contract_id"]))
+        return _g104.record_complaint_report_impacts_core(
+            db, TENANT_ID, int(complaint_row["id"]),
+            impact_key=impact_key, operation=operation,
+            contract_ids=contract_ids, spans=spans,
+            write_audit=write_audit,
+        )
+
+    def _rental_derive(db, complaint_id):
+        """S3-R1-06: the old path derives complaint state through
+        the same single core as the new path. S3-R2-05(2): a legacy
+        row with no action facts yet is derived from the facts its
+        own columns still carry (legacy_virtual_actions), never
+        silently read as OPEN."""
+        from backend import domain_g104 as _g104
+        actions = db.execute(
+            """SELECT * FROM complaint_actions
+               WHERE tenant_id=? AND complaint_id=? ORDER BY id""",
+            (TENANT_ID, complaint_id),
+        ).fetchall()
+        if not actions:
+            crow = db.execute(
+                """SELECT * FROM complaints
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, complaint_id),
+            ).fetchone()
+            if crow is not None:
+                actions = _g104.legacy_virtual_actions(crow)
+        return _g104.derive_complaint_status(actions)
+
+    def _workflow_projection(derived_status, current_status, *,
+                             closing=False):
+        """S3-R3-05-B: the ONE mapping from the core's business
+        derived status to the old UI workflow status. The old path
+        NEVER falls back to the row's previous status: a derived
+        RESOLVED projects to RESOLVED (CLOSED when the operation is
+        the closing transition), and a derived OPEN projects to OPEN
+        whenever the row still claims a terminal state (RESOLVED /
+        CLOSED) -- the stale terminal projection is exactly the
+        failure this mapping removes -- and to IN_PROGRESS while the
+        complaint is being worked in the old workflow."""
+        if derived_status == "RESOLVED":
+            return "CLOSED" if closing else "RESOLVED"
+        if current_status in ("RESOLVED", "CLOSED"):
+            return "OPEN"
+        return "IN_PROGRESS"
+
+    def _materialize_legacy(db, actor, row):
+        """S3-R3-05-A (rental side): first-write materialisation of
+        a legacy row's own recorded facts, in the caller's
+        transaction (see domain_g104.legacy_materialization_rows)."""
+        from backend import domain_g104 as _g104
+        existing = db.execute(
+            """SELECT 1 FROM complaint_actions
+               WHERE tenant_id=? AND complaint_id=? LIMIT 1""",
+            (TENANT_ID, int(row["id"])),
+        ).fetchone()
+        if existing is not None:
+            return 0
+        n = 0
+        for vals in _g104.legacy_materialization_rows(row):
+            insert(db, actor, "complaint_actions", vals)
+            n += 1
+        return n
+
+    def _rental_occ_date(row):
+        if row["occurred_unknown"] == 1 or row["occurred_at"] is None:
+            return None
+        return row["occurred_at"].replace(
+            tzinfo=timezone.utc).astimezone(JST).date()
+
     def create_work_order_record(db, actor, values, complaint):
         if complaint is not None:
             if linked_work_order(db, complaint["id"]):
@@ -6107,9 +7156,23 @@ def register_rental_routes(app, connect, require_actor, audit):
         def operation(db):
             validate_refs(db, "complaints", values)
             check_location(db, values)
-            return insert_case(db, actor, "complaints", dict(
+            row = insert_case(db, actor, "complaints", dict(
                 values, complaint_code=f"CMP-{uuid.uuid4().hex}", status="OPEN",
             ))
+            # FIX-E (COV04-M01): the old creation path writes the same
+            # authoritative action fact as every other path -- a
+            # RECEIVED entry in complaint_actions, in the same
+            # transaction. complaints.status/received_at alone are no
+            # longer a second truth.
+            insert(db, actor, "complaint_actions", dict(
+                complaint_id=row["id"],
+                action_type="RECEIVED",
+                occurred_at=values.get("received_at"),
+                occurred_unknown=0,
+                actor=values.get("assigned_user_id") or actor.user_id,
+                summary=values.get("description") or "苦情受付",
+            ))
+            return row
 
         return write(operation)
 
@@ -6233,8 +7296,39 @@ def register_rental_routes(app, connect, require_actor, audit):
             order = create_work_order_record(db, actor, dict(
                 values, building_id=row["building_id"], unit_id=row["unit_id"], complaint_id=row_id,
             ), row)
+            # S3-R3-05-A: a legacy row's recorded facts are
+            # materialised in this transaction before the first real
+            # action lands.
+            _materialize_legacy(db, actor, row)
+            # S3-R2-05(1): the INVESTIGATION fact is appended FIRST,
+            # the single core re-derives the state, and only the
+            # resulting projection is written to the complaints row
+            # (the former change_case-before-fact order is gone).
+            act_at = datetime.now(timezone.utc)
+            act_id = insert(db, actor, "complaint_actions", dict(
+                complaint_id=row_id,
+                action_type="INVESTIGATION",
+                occurred_at=act_at.replace(tzinfo=None),
+                occurred_unknown=0,
+                actor=actor.user_id,
+                summary="対応開始（修繕化）",
+            ))
+            (conv_derived, _l, conv_resolved_at, _s) = \
+                _rental_derive(db, row_id)
+            # S3-R3-05-B: projection AND resolved_at both come from
+            # the single core via the unified mapping -- the convert
+            # path no longer leaves a stale resolved_at behind.
             change_case(db, actor, "complaints", row, "create-work-order",
-                        {"status": "IN_PROGRESS"}, f" / 修繕 {order['id']}")
+                        {"status": _workflow_projection(
+                            conv_derived, row["status"]),
+                         "resolved_at": conv_resolved_at},
+                        f" / 修繕 {order['id']}")
+            act_d = act_at.astimezone(JST).date()
+            _record_rental_impacts(
+                db, actor, row, impact_key=f"action:{act_id}",
+                operation="ACTION_INVESTIGATION",
+                spans=[(_rental_occ_date(row), None), (act_d, act_d)],
+            )
             return order
 
         return write(operation)
@@ -6244,6 +7338,26 @@ def register_rental_routes(app, connect, require_actor, audit):
         if action not in complaint_actions:
             raise HTTPException(404, "指定された苦情操作が見つかりません")
         source, target = complaint_actions[action]
+        # FIX-E (COV04-M15): resolving/closing a complaint changes the
+        # statutory derived status; the old path enforces the same
+        # manager discipline as the new path. Other staff roles keep
+        # reception/start, but cannot effect this fact change here.
+        if action in ("resolve", "close"):
+            normalized = {
+                "store_manager": "manager", "administrator": "executive",
+                "hq_staff": "hq_finance", "finance": "hq_finance",
+            }.get(actor.account_role, actor.account_role)
+            if normalized not in ("manager", "executive"):
+                with connect() as audit_db:
+                    audit(audit_db, actor.user_id,
+                          "rental.complaints.transition.rejected",
+                          "complaints", row_id,
+                          json.dumps({"result": "REJECTED",
+                                      "reason": "role gate: manager/executive required",
+                                      "action": action}, ensure_ascii=False),
+                          result="REJECTED",
+                          error_code="RENTAL_COMPLAINTS_TRANSITION_REJECTED")
+                raise HTTPException(403, "苦情の解決・終了は管理者権限が必要です")
 
         def operation(db):
             row = get(db, "complaints", row_id, lock=True)
@@ -6256,12 +7370,78 @@ def register_rental_routes(app, connect, require_actor, audit):
                     data.get("resolution_summary"), str) else ""
                 values = case_data("complaints", dict(data, resolution_summary=summary),
                                    "resolution_summary", "resolution_summary")
-                values["resolved_at"] = datetime.now(timezone.utc).replace(tzinfo=None)
-                if values["resolved_at"] < row["received_at"]:
+                resolved_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+                if resolved_dt < row["received_at"]:
                     invalid("解決日時は受付日時以後にしてください")
             else:
                 values = fields("complaints", data, ())
-            return change_case(db, actor, "complaints", row, action, dict(values, status=target))
+                resolved_dt = None
+            # S3-R3-05-A: a legacy row's recorded facts are
+            # materialised in this transaction before the first real
+            # action lands.
+            _materialize_legacy(db, actor, row)
+            # S3-R1-06: ONE write discipline for both paths -- the
+            # authoritative action fact is appended FIRST, the
+            # derived state is recomputed by the single core, and
+            # only the resulting projection (operational status per
+            # the explicit mapping + resolved_at from the same valid
+            # fact set) is written to the complaints row. The old
+            # order (direct status write, then an action append that
+            # nothing re-derived from) is gone.
+            act_id = None
+            act_d = None
+            if action == "start":
+                act_at = datetime.now(timezone.utc)
+                act_id = insert(db, actor, "complaint_actions", dict(
+                    complaint_id=row_id,
+                    action_type="INVESTIGATION",
+                    occurred_at=act_at.replace(tzinfo=None),
+                    occurred_unknown=0,
+                    actor=actor.user_id,
+                    summary="対応開始（旧画面）",
+                ))
+                act_d = act_at.astimezone(JST).date()
+            elif action == "resolve":
+                act_id = insert(db, actor, "complaint_actions", dict(
+                    complaint_id=row_id,
+                    action_type="RESOLVED",
+                    occurred_at=resolved_dt,
+                    occurred_unknown=0,
+                    actor=actor.user_id,
+                    summary=values.get("resolution_summary") or "解決（旧画面）",
+                ))
+                act_d = resolved_dt.replace(
+                    tzinfo=timezone.utc).astimezone(JST).date()
+            (derived_status, _latest, derived_resolved_at,
+             _state_change) = _rental_derive(db, row_id)
+            # S3-R2-05(1): the final projection is decided ONLY by
+            # the single derivation core over the appended facts.
+            # The operation target is no longer written directly:
+            # e.g. a RESOLVED appended while a later-dated REOPENED
+            # fact exists derives OPEN, and the projection must say
+            # so (status stays in-progress, resolved_at=None).
+            values["resolved_at"] = derived_resolved_at
+            # S3-R3-05-B: the final projection is decided ONLY by
+            # the unified mapping over the core's derived status --
+            # the former fallback to row["status"] (which kept a
+            # stale RESOLVED/CLOSED terminal state whenever the core
+            # derived OPEN) is removed.
+            projected = _workflow_projection(
+                derived_status, row["status"],
+                closing=(action == "close"))
+            result = change_case(db, actor, "complaints", row, action,
+                                 dict(values, status=projected))
+            if act_id is not None:
+                res_d = (derived_resolved_at.replace(
+                    tzinfo=timezone.utc).astimezone(JST).date()
+                    if derived_resolved_at is not None else None)
+                _record_rental_impacts(
+                    db, actor, row, impact_key=f"action:{act_id}",
+                    operation=("ACTION_RESOLVED" if action == "resolve"
+                               else "ACTION_INVESTIGATION"),
+                    spans=[(_rental_occ_date(row), res_d), (act_d, act_d)],
+                )
+            return result
 
         return write(operation)
 

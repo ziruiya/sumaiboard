@@ -37,6 +37,7 @@ from backend.pdf_export import PDF_TEMPLATE_VERSION, build_pdf_isolated
 from backend import rental
 from backend import domain_g102
 from backend import domain_g103
+from backend import domain_g104
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +55,7 @@ DB_CONFIG = {
 REFERRAL_STORAGE_DIR = Path(os.getenv(
     "REFERRAL_STORAGE_DIR", "/app/private_storage/referral-documents"
 ))
-APP_VERSION = os.getenv("APP_VERSION", "3.3.1").strip() or "3.3.1"
+APP_VERSION = os.getenv("APP_VERSION", "3.4.0").strip() or "3.4.0"
 MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
@@ -350,6 +351,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
   reason TEXT NOT NULL, event_at DATETIME NOT NULL, previous_hash CHAR(64) NOT NULL,
   event_hash CHAR(64) NOT NULL UNIQUE, event_type VARCHAR(80) NULL, before_hash CHAR(64) NULL,
   after_hash CHAR(64) NULL, request_id CHAR(36) NULL, result VARCHAR(40) NULL, error_code VARCHAR(80) NULL,
+  hash_version TINYINT NOT NULL DEFAULT 1,
   INDEX idx_audit_events_at(event_at), INDEX idx_audit_events_object(object_type, object_id)
 );
 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -402,6 +404,9 @@ CREATE TABLE IF NOT EXISTS company_settings (
   address VARCHAR(500) NULL, phone VARCHAR(40) NULL, fax VARCHAR(40) NULL,
   email VARCHAR(255) NULL, representative_name VARCHAR(120) NULL,
   registration_number VARCHAR(20) NULL,
+  management_license_authority VARCHAR(120) NULL,
+  management_license_number VARCHAR(32) NULL,
+  management_license_date DATE NULL,
   fiscal_year_start_month INT NULL, closing_day INT NULL, default_payout_day INT NULL,
   bank_name VARCHAR(120) NULL, bank_branch VARCHAR(120) NULL, account_type VARCHAR(40) NULL,
   account_number VARCHAR(7) NULL, account_holder VARCHAR(160) NULL,
@@ -1292,7 +1297,8 @@ class Database:
         self.connection.close()
 
 
-def audit(db, user_id, action, target_type, target_id, detail, actor_role_override=None):
+def audit(db, user_id, action, target_type, target_id, detail, actor_role_override=None, *,
+          result="SUCCEEDED", error_code=None, request_id=None, before_hash=None, after_hash=None):
     actor = db.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone() if user_id else None
     event_at = now_jst().isoformat(timespec="seconds")
     numeric_target_id = target_id if type(target_id) is int else None
@@ -1301,6 +1307,7 @@ def audit(db, user_id, action, target_type, target_id, detail, actor_role_overri
         "SELECT last_hash FROM audit_chain WHERE id=1 FOR UPDATE"
     ).fetchone()
     previous_hash = previous_hash["last_hash"] if previous_hash else "0" * 64
+    event_type = action.upper().replace(".", "_")
     event = {
         "actor_id": user_id,
         "actor_role": actor_role_override or (actor["role"] if actor else "system"),
@@ -1310,6 +1317,13 @@ def audit(db, user_id, action, target_type, target_id, detail, actor_role_overri
         "reason": detail,
         "event_at": event_at,
         "previous_hash": previous_hash,
+        "event_type": event_type,
+        "result": result,
+        "error_code": error_code,
+        "request_id": request_id,
+        "before_hash": before_hash,
+        "after_hash": after_hash,
+        "hash_version": 2,
     }
     if text_target_id is not None:
         event["object_id_text"] = text_target_id
@@ -1323,10 +1337,11 @@ def audit(db, user_id, action, target_type, target_id, detail, actor_role_overri
     )
     event_row = db.execute(
         """INSERT INTO audit_events(actor_id,actor_role,action,object_type,object_id,reason,event_at,
-           object_id_text,previous_hash,event_hash,event_type,result) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+           object_id_text,previous_hash,event_hash,event_type,result,error_code,request_id,before_hash,
+           after_hash,hash_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,2)""",
         (user_id, event["actor_role"], action, target_type, numeric_target_id, detail, event_at,
-         text_target_id,
-         previous_hash, event_hash, action.upper().replace(".", "_"), "SUCCEEDED"),
+         text_target_id, previous_hash, event_hash, event_type, result, error_code, request_id,
+         before_hash, after_hash),
     )
     db.execute("UPDATE audit_chain SET last_hash=? WHERE id=1", (event_hash,))
     aggregate_id = f"{target_type}:{target_id if target_id is not None else user_id or 'system'}"
@@ -1337,7 +1352,7 @@ def audit(db, user_id, action, target_type, target_id, detail, actor_role_overri
     db.execute(
         """INSERT INTO audit_outbox(id,event_type,aggregate_id,sequence_no,payload_hash,status,
            attempt_count,created_at) VALUES(?,?,?,?,?,'PENDING',0,?)""",
-        (str(uuid.uuid4()), action.upper().replace(".", "_"), aggregate_id, sequence, event_hash, event_at),
+        (str(uuid.uuid4()), event_type, aggregate_id, sequence, event_hash, event_at),
     )
     return event_row.lastrowid
 
@@ -1368,7 +1383,7 @@ def audit_event_list(limit: int = 50, before_id: Optional[int] = None,
     with connect() as db:
         rows = db.execute(
             f"""SELECT id,actor_id,actor_role,action,object_type,object_id,object_id_text,reason,event_at,
-                       event_type,result,error_code FROM audit_events
+                       event_type,result,error_code,hash_version FROM audit_events
                 WHERE {' AND '.join(conditions)} ORDER BY id DESC LIMIT ?""",
             (*args, limit),
         ).fetchall()
@@ -1381,7 +1396,7 @@ def audit_event_detail(event_id: int, actor: CurrentActor = Depends(require_acto
     with connect() as db:
         row = db.execute(
             f"""SELECT id,actor_id,actor_role,action,object_type,object_id,object_id_text,reason,event_at,
-                       event_type,before_hash,after_hash,previous_hash,event_hash,request_id,result,error_code
+                       event_type,before_hash,after_hash,previous_hash,event_hash,request_id,result,error_code,hash_version
                 FROM audit_events WHERE id=? AND {visibility}""",
             (event_id, *args),
         ).fetchone()
@@ -2914,6 +2929,31 @@ def verify_audit_chain(db, *, action=None):
         }
         if row["object_id_text"] is not None:
             event["object_id_text"] = row["object_id_text"]
+        hash_version = row.get("hash_version", 1)
+        if hash_version == 1:
+            try:
+                reason = json.loads(row["reason"])
+            except (ValueError, TypeError, RecursionError):
+                reason = None
+            stored_result = row.get("result")
+            if (isinstance(reason, dict) and "result" in reason
+                    and stored_result is not None and reason["result"] != stored_result):
+                LOGGER.warning(
+                    "Audit V1 result anomaly at event %s: reason result=%r, stored result=%r",
+                    row["id"], reason["result"], stored_result,
+                )
+        elif hash_version == 2:
+            event.update(
+                event_type=row["event_type"],
+                result=row["result"],
+                error_code=row["error_code"],
+                request_id=row["request_id"],
+                before_hash=row["before_hash"],
+                after_hash=row["after_hash"],
+                hash_version=2,
+            )
+        else:
+            raise RuntimeError(f"Unsupported audit hash version {hash_version} at event {row['id']}")
         expected_hash = hashlib.sha256(
             (previous_hash + json.dumps(event, ensure_ascii=False, sort_keys=True)).encode("utf-8")
         ).hexdigest()
@@ -2965,6 +3005,7 @@ def ensure_schema(db):
             "request_id": "CHAR(36) NULL",
             "result": "VARCHAR(40) NULL",
             "error_code": "VARCHAR(80) NULL",
+            "hash_version": "TINYINT NOT NULL DEFAULT 1",
         },
         "audit_logs": {"target_id_text": "VARCHAR(160) NULL"},
         "migration_mappings": {"old_user_id": "INT NULL"},
@@ -8172,6 +8213,9 @@ def operations_status(actor: CurrentActor = Depends(require_actor)):
         except RuntimeError:
             audit_chain_status = "DEGRADED"
             LOGGER.exception("Audit chain integrity check failed during operations status request.")
+        audit_chain_v1_rows = int(db.execute(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE hash_version=1"
+        ).fetchone()["count"])
         outbox = db.execute(
             """SELECT COUNT(*) AS pending FROM audit_outbox WHERE status IN ('PENDING','PROCESSING')"""
         ).fetchone()
@@ -8194,6 +8238,12 @@ def operations_status(actor: CurrentActor = Depends(require_actor)):
         "generated_at": now.isoformat(timespec="seconds"),
         "database": "OK",
         "audit_chain": audit_chain_status,
+        "audit_chain_v1_rows": audit_chain_v1_rows,
+        "audit_chain_coverage_note": (
+            "V1 records predate protocol V2: result/error_code are not covered by the V1 event hash"
+            if audit_chain_v1_rows > 0
+            else "All audit records use protocol V2: result/error_code are covered by the event hash"
+        ),
         "outbox_pending": outbox["pending"],
         "outbox_dead_letters": dead_letters["count"],
         "expired_exports_ready_for_cleanup": expired_exports["count"],
@@ -8322,6 +8372,8 @@ domain_g103.register_g103_routes(app, connect, require_actor, audit,
                                  normalize_role=_normalized_role,
                                  step_up_check=_g103_step_up_check,
                                  verify_audit_chain=verify_audit_chain)
+domain_g104.register_g104_routes(app, connect, require_actor, audit,
+                                 normalize_role=_normalized_role)
 
 
 @app.get("/api/rental/g102/fund-accounts/{account_id}/reveal")

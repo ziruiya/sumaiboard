@@ -11264,9 +11264,139 @@ def register_g103_routes(app, connect, require_actor, audit,
     # six-entity document platform.
     # ------------------------------------------------------------------
     def store_report_pdf(db, actor, *, report_type, entity_type,
-                         entity_id, title, headers, rows, meta):
+                         entity_id, title, headers, rows, meta, contract_id,
+                         template_version_id=None):
+        from backend.domain_g104 import template_version_content_hash
         from backend.pdf_export import build_pdf_isolated
+
+        document_type = "REMITTANCE_DETAIL" if report_type == "REMITTANCE_STATEMENT" else report_type
+        if template_version_id is not None:
+            if type(template_version_id) is not int:
+                invalid("template_version_id は整数で指定してください")
+            ver = get(db, "document_template_versions", template_version_id, lock=True)
+            template = get(db, "document_templates", ver["template_id"])
+            if template["document_type"] != document_type:
+                invalid("テンプレート版の document_type が一致しません")
+            if ver["status"] != "ACTIVE" or ver["actual_from"] is None:
+                invalid("実適用期間のある ACTIVE なテンプレート版が必要です")
+            if ver["layout_file_id"] is not None:
+                invalid("この 03 レンダラーは外部レイアウト付きのテンプレート版を使用できません")
+            definition = _json_of(ver["body_definition"], {})
+            legal_refs = _json_of(ver["legal_source_refs"], {})
+            if ver["content_hash"] != template_version_content_hash(definition, "", legal_refs):
+                conflict("テンプレート版の承認ハッシュが一致しません")
+            title = _check_str(definition.get("title"), "body_definition.title", 160)
         created = datetime.utcnow().isoformat() + "Z"
+        # R2-03/R2-04 (Stage2 R3 E1): bind the ACTUAL rendered content, the
+        # full source-reference set, the statistics cutoff, the fact date
+        # and the template participation (or the honest fixed style) into
+        # the generation provenance. The renderer applies only the
+        # template body_definition.title; headers/rows are the fixed
+        # renderer style -- rendered_scope says exactly that.
+        content_snapshot = {"title": title, "headers": headers, "rows": rows}
+        # R4-06 (R3-R2-03-01): derive the snapshot `items` map from the
+        # ACTUAL rendered content, so a real generated document can pass
+        # ISSUE Gate 2 under a NON-EMPTY FINANCIAL_STATEMENT baseline.
+        # A baseline item is covered only when a rendered row (label ->
+        # value pair rows) or a rendered totals column (wide rows whose
+        # first cell is the totals label, keyed by the header labels)
+        # carries the baseline item's label (or its item_key); the item
+        # value stored is that row's real rendered value, and the row
+        # label is recorded as source_row_label. A baseline item whose
+        # line the document does not render (or renders without a value)
+        # gets NO entry, so Gate 2 still blocks the issue -- coverage is
+        # never fabricated here and never supplied by the registration
+        # caller (registration stores this bound snapshot verbatim).
+        # R5-06-B (STAGE0-M07, GPT ruling
+        # SUMAIBOARD-G1-04-RW6-STAGE2-FIXAB-R4-20261208): the row ->
+        # item mapping is explicit about row structure, and a value
+        # counts as SET only when it carries a fact:
+        #   * label -> value pairs come ONLY from pair rows of
+        #     exactly two columns (the fixed renderer's label/value
+        #     form). A multi-column detail row (e.g. one month row of
+        #     the annual summary) is never read as label -> value
+        #     from its first two cells -- its first cell is a period,
+        #     not an item label, and which column would be "the
+        #     value" is ambiguous, so the row is refused, not guessed.
+        #   * wide totals rows keep their explicit structure (row
+        #     length == header length, totals label in the first
+        #     cell, columns keyed by the header labels).
+        #   * a value is SET only when it is not None and, for
+        #     strings, strip() is non-empty; empty / whitespace-only
+        #     rendered values never enter the item set.
+        def _value_is_set(v):
+            if v is None:
+                return False
+            if isinstance(v, str):
+                return v.strip() != ""
+            return True
+
+        _label_values = {}
+        for _row in rows or []:
+            if (isinstance(_row, (list, tuple)) and len(_row) == 2
+                    and isinstance(_row[0], str)
+                    and _row[0] not in _label_values
+                    and _value_is_set(_row[1])):
+                _label_values[_row[0]] = _row[1]
+        if headers and rows:
+            for _row in rows:
+                if (isinstance(_row, (list, tuple))
+                        and len(_row) == len(headers) and len(_row) > 2
+                        and _row[0] in ("年合計", "合計")):
+                    for _j, _hdr in enumerate(headers):
+                        if (isinstance(_hdr, str) and _j >= 1
+                                and _hdr not in _label_values
+                                and _value_is_set(_row[_j])):
+                            _label_values[_hdr] = _row[_j]
+        _derived_items = {}
+        try:
+            _base_row = db.execute(
+                """SELECT items FROM statutory_baselines
+                   WHERE tenant_id=? AND legal_class='FINANCIAL_STATEMENT'
+                     AND status='ACTIVE' AND confirmed_by IS NOT NULL
+                     AND confirmed_by<>registered_by
+                   ORDER BY version DESC, id DESC LIMIT 1""",
+                (TENANT_ID,)).fetchone()
+        except Exception:
+            _base_row = None
+        if _base_row is not None:
+            for _it in (_json_of(_base_row["items"], []) or []):
+                if not isinstance(_it, dict) or not _it.get("item_key"):
+                    continue
+                for _cand in (_it.get("label"), _it.get("item_key")):
+                    if (_cand in _label_values
+                            and _value_is_set(_label_values[_cand])):
+                        _derived_items[_it["item_key"]] = {
+                            "value_state": "SET",
+                            "value": _label_values[_cand],
+                            "source_row_label": _cand}
+                        break
+        if _derived_items:
+            content_snapshot["items"] = _derived_items
+        rendered_content_hash = hashlib.sha256(json.dumps(
+            content_snapshot, ensure_ascii=False, sort_keys=True,
+            default=str).encode("utf-8")).hexdigest()
+        if template_version_id is not None:
+            render_mode = "TEMPLATE_TITLE"
+            bound_template_hash = ver["content_hash"]
+            bound_template_title = title
+            rendered_scope = {"title": "template_version",
+                              "headers": "fixed_renderer",
+                              "rows": "fixed_renderer"}
+        else:
+            render_mode = "FIXED_STYLE"
+            bound_template_hash = None
+            bound_template_title = None
+            rendered_scope = {"title": "caller",
+                              "headers": "fixed_renderer",
+                              "rows": "fixed_renderer"}
+        source_refs = {"source_settlement_ids": meta.get("source_settlement_ids"),
+                       "entity_type": entity_type, "entity_id": entity_id}
+        for _k in ("statistics_as_of", "cutoff", "cash_basis", "settlement_basis"):
+            if meta.get(_k) is not None:
+                source_refs[_k] = meta[_k]
+        statistics_as_of = (meta.get("statistics_as_of") or meta.get("cutoff")
+                            or created)
         pdf = build_pdf_isolated(
             headers, rows, "management_report", created,
             f"user:{actor.user_id}", 30, context={"title": title})
@@ -11290,6 +11420,35 @@ def register_g103_routes(app, connect, require_actor, audit,
                 file_id=file_id, entity_type=entity_type,
                 entity_id=entity_id, link_role="REPORT",
                 visibility_class="INTERNAL", linked_by=actor.user_id))
+            # The generated file is the stable event identity. Only the renderer
+            # writes this provenance, in the same transaction as the file.
+            contract = get(db, "management_contracts", contract_id)
+            event_id = f"g103:{file_id}"
+            style_version_id = f"g103:{report_type.lower()}:v1"
+            generation = {
+                "event_id": event_id,
+                "document_type": document_type,
+                "source_fact_type": meta["report_kind"],
+                "template_version_id": template_version_id,
+                "style_version_id": style_version_id,
+                "file_id": file_id,
+                "file_sha256": digest,
+                "management_contract_id": contract_id,
+                "recipient_party_id": contract["payee_party_id"],
+                "content_snapshot": content_snapshot,
+                "rendered_content_hash": rendered_content_hash,
+                "source_refs": source_refs,
+                "statistics_as_of": statistics_as_of,
+                "fact_date": meta.get("fact_date"),
+                "render_mode": render_mode,
+                "template_content_hash": bound_template_hash,
+                "template_title": bound_template_title,
+                "rendered_scope": rendered_scope,
+            }
+            db.execute(
+                "UPDATE stored_files SET g104_generation_fact=? WHERE tenant_id=? AND id=?",
+                (json.dumps(generation, ensure_ascii=False), TENANT_ID, file_id),
+            )
             _os.replace(tmp_path, path)
         except Exception:
             for stale in (tmp_path, path):
@@ -11303,42 +11462,54 @@ def register_g103_routes(app, connect, require_actor, audit,
         return {"file_id": file_id, "storage_key": storage_key,
                 "sha256": digest, "size_bytes": len(pdf),
                 "report_type": report_type, "generated_at": created,
-                "metadata": meta}
+                "metadata": meta, "source_event_id": event_id,
+                "style_version_id": style_version_id, "template_version_id": template_version_id}
 
-    @router.post("/reports/remittance-statement/generate", status_code=201)
-    def generate_remittance_statement(payload: dict,
-                                      actor=Depends(finance)):
-        values = body_of(payload, ("settlement_id",),
+    def generate_settlement_report(payload, actor, *, remittance):
+        values = body_of(payload, ("settlement_id", "template_version_id"),
                          required=("settlement_id",))
         def operation(db):
             settlement = get(db, "owner_settlements",
                              int(values["settlement_id"]))
-            if settlement["status"] != "FINALIZED":
+            finalized = settlement["status"] == "FINALIZED"
+            if remittance and not finalized:
                 blocked(["送金明細書は FINALIZED 精算からのみ生成します"])
+            if not finalized and settlement["status"] != "DRAFT":
+                blocked(["精算書を生成できる状態ではありません"])
             facts = settlement_report_facts(db, settlement)
-            meta = {"report_kind": "確定",
+            meta = {"report_kind": "確定" if finalized else "案",
                     "source_settlement_ids": facts["source_settlement_ids"],
                     "cutoff": facts["cutoff"],
+                    "fact_date": facts["period_month"],
                     "generated_at": datetime.utcnow().isoformat() + "Z"}
             rows = [
                 ["収納", facts["collected_amount"]],
                 ["管理費", facts["management_fee_amount"]],
                 ["費用", facts["expense_amount"]],
                 ["調整", facts["adjustment_amount"]],
-                ["送金確定額", facts["payable_amount"]],
+                ["送金確定額" if finalized else "送金予定額", facts["payable_amount"]],
                 ["対象月", facts["period_month"]],
                 ["出典精算ID", facts["settlement_id"]],
                 ["取数カットオフ", facts["cutoff"]]]
             return store_report_pdf(
-                db, actor, report_type="REMITTANCE_STATEMENT",
+                db, actor, report_type="REMITTANCE_STATEMENT" if remittance else "SETTLEMENT_STATEMENT",
                 entity_type="SETTLEMENT", entity_id=int(settlement["id"]),
-                title="送金明細書", headers=["項目", "金額・内容"],
-                rows=rows, meta=meta)
+                contract_id=facts["management_contract_id"],
+                title="送金明細書" if remittance else "精算書",
+                headers=["項目", "金額・内容"], rows=rows, meta=meta, template_version_id=values.get("template_version_id"))
         return write(operation)
+
+    @router.post("/reports/remittance-statement/generate", status_code=201)
+    def generate_remittance_statement(payload: dict, actor=Depends(finance)):
+        return generate_settlement_report(payload, actor, remittance=True)
+
+    @router.post("/reports/settlement-statement/generate", status_code=201)
+    def generate_settlement_statement(payload: dict, actor=Depends(finance)):
+        return generate_settlement_report(payload, actor, remittance=False)
 
     @router.post("/reports/annual-summary/generate", status_code=201)
     def generate_annual_summary(payload: dict, actor=Depends(finance)):
-        values = body_of(payload, ("management_contract_id", "year"),
+        values = body_of(payload, ("management_contract_id", "year", "template_version_id"),
                          required=("management_contract_id", "year"))
         def operation(db):
             data = annual_summary_data(db, int(values["management_contract_id"]),
@@ -11346,6 +11517,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             meta = {"report_kind": "確定",
                     "source_settlement_ids": [
                         m["period_month"] for m in data["months"]],
+                    "fact_date": f"{int(values['year'])}-01-01",
                     "statistics_as_of": data["statistics_as_of"],
                     "generated_at": datetime.utcnow().isoformat() + "Z",
                     "cash_basis": "bank_value_date",
@@ -11365,11 +11537,12 @@ def register_g103_routes(app, connect, require_actor, audit,
                 db, actor, report_type="ANNUAL_SUMMARY",
                 entity_type="MANAGEMENT_CONTRACT",
                 entity_id=int(values["management_contract_id"]),
+                contract_id=data["management_contract_id"],
                 title="年間収支一覧",
                 headers=["月", "収納", "管理費", "費用", "精算確定額",
                          "銀行出帳額", "確認成功額", "実返金額",
                          "未送金残額"],
-                rows=rows, meta=meta)
+                rows=rows, meta=meta, template_version_id=values.get("template_version_id"))
         return write(operation)
 
     @router.get("/reports/files", dependencies=[Depends(account_read)])
