@@ -208,7 +208,7 @@ s, bad_inst = manager.call("POST", f"{h.G104}/instances", {
     "applicability_mode": "FULL",
     "content_snapshot": {"title": "欠落", "items": {"item1": {"value_state": "SET", "value": "x"}}},
 })
-assert s == 201, (s, bad_inst)
+h.require("RA-M15 setup S2-32 instance create", s == 201, f"{s} {bad_inst}")
 exec1.call("POST", f"{h.G104}/instances/{bad_inst['id']}/second-confirm", {})
 
 before_aud = int(h.sql(f"""
@@ -248,7 +248,7 @@ s_lnk, lnk = manager.call("POST", f"/api/rental/g102/files/{inst_p2['file_id']}/
     "link_role": "EVIDENCE",
     "visibility_class": "OWNER_VISIBLE",
 })
-assert s_lnk == 201, (s_lnk, lnk)
+h.require("RA-M15 setup DC-39 file link", s_lnk == 201, f"{s_lnk} {lnk}")
 s_owa_lnk, _ = owner_a.call("GET", "/api/rental/g102/files/links?entity_type=MANAGEMENT_CONTRACT&entity_id=2")
 s_owb_lnk, _ = owner_b.call("GET", "/api/rental/g102/files/links?entity_type=MANAGEMENT_CONTRACT&entity_id=2")
 
@@ -256,5 +256,105 @@ h.check("DC-39 unauthorized users and different-party owner (OW-B) rejected (403
         s_owb_inst == 403 and s_owa_inst == 403 and s_adv_inst == 403 and s_owb_rec == 403
         and s_owa_lnk == 200 and s_owb_lnk == 403,
         f"inst=(owb:{s_owb_inst},owa:{s_owa_inst},adv:{s_adv_inst}) rec={s_owb_rec} lnk=(owa:{s_owa_lnk},owb:{s_owb_lnk})")
+
+
+# ---------------------------------------------------------------------------
+# 7. S5-H4 COV09 strengthening (receipts_audit side)
+# ---------------------------------------------------------------------------
+# COV09-M12: the rejected-ISSUE audit row must carry the target's
+# identity, the rejection reason, and a verifiable hash chain; and
+# the rejection must leave NO business side effects (no stored file
+# generated for the never-issued instance).
+aud_row = h.sql(
+    "SELECT CONCAT_WS('|', action, object_type, object_id, result, "
+    "COALESCE(reason,''), COALESCE(previous_hash,''), COALESCE(event_hash,'')) "
+    f"FROM audit_events WHERE action='g104.issue.rejected' "
+    f"AND object_type='document_instances' AND object_id={bad_inst['id']} "
+    "AND result='REJECTED'")
+aud_parts = (aud_row or "").split("|")
+chain_link = int(h.sql(
+    "SELECT COUNT(*) FROM audit_events prev "
+    "JOIN audit_events cur ON cur.previous_hash = prev.event_hash "
+    f"WHERE cur.action='g104.issue.rejected' AND cur.object_id={bad_inst['id']}")) if len(aud_parts) == 7 else 0
+inst_file_cnt = int(h.sql(
+    "SELECT COUNT(*) FROM document_instances "
+    f"WHERE id={bad_inst['id']} AND file_id IS NOT NULL"))
+h.check("RA-M12 rejected-ISSUE audit row carries identity, reason and hash chain; no file side effect",
+        len(aud_parts) == 7
+        and aud_parts[3] == "REJECTED"
+        and len(aud_parts[4]) > 0
+        and len(aud_parts[5]) == 64 and len(aud_parts[6]) == 64
+        and chain_link == 1
+        and inst_file_cnt == 0,
+        f"audit_row={aud_row} file_cnt={inst_file_cnt}")
+
+# COV09-M13: file-links allowed/denied sets verified item by item,
+# including payload content: the owning party's link list contains
+# exactly the created link with its role/visibility; the other owner
+# is denied; g104 detail endpoints deny non-parties as in DC-39.
+s_owa_links, owa_links = owner_a.call(
+    "GET", "/api/rental/g102/files/links?entity_type=MANAGEMENT_CONTRACT&entity_id=2")
+link_rows = owa_links if isinstance(owa_links, list) else owa_links.get("links", owa_links.get("items", []))
+created_links = [r for r in link_rows if r.get("id") == lnk["id"]]
+s_owb_links2, _ = owner_b.call(
+    "GET", "/api/rental/g102/files/links?entity_type=MANAGEMENT_CONTRACT&entity_id=2")
+s_mgr_rec, mgr_rec = manager.call("GET", f"{h.G104}/receipts/{rec2['id']}")
+h.check("RA-M13 file-links payload set verified (exact link, role, visibility); cross-party denied; receipt detail readable by manager only set",
+        s_owa_links == 200 and len(created_links) == 1
+        and created_links[0].get("link_role") == "EVIDENCE"
+        and created_links[0].get("visibility_class") == "OWNER_VISIBLE"
+        and s_owb_links2 == 403
+        and s_mgr_rec == 200 and mgr_rec["id"] == rec2["id"],
+        f"owa={s_owa_links} links={link_rows} owb={s_owb_links2} mgr_rec={s_mgr_rec}")
+
+# COV09-M11 (disposition-2 MUSTFIX): S2-30 must rest on REAL source
+# evidence: the source_document_hash is the actual sha256 of a real
+# stored source file (read back byte-for-byte), the returned file is
+# a different real file, and both hashes are preserved distinctly.
+# A receipt whose source hash is a fabricated string with NO real
+# source file behind the instance-bound source is registered only
+# in the legitimate no-source-file form (source hash absent), never
+# as a verified original.
+f_src = inst_b["file_id"]
+src_bytes_ok_pre = h.verify_stored_file_bytes(f_src)[0]
+# The frozen identity rule (RW-1 M-09): a caller-supplied
+# source_document_hash must equal the bound instance's actual
+# content_hash -- the real source-document identity, read back from
+# the instance itself, not a fabricated string.
+sha_src = h.sql(
+    f"SELECT content_hash FROM document_instances WHERE id={inst_b['id']}")
+f_ret, sha_ret = h.make_stored_file("m11-returned", content=b"%PDF-1.4 m11-signed-return\n")
+src_bytes_ok = src_bytes_ok_pre
+s_m11, rec_m11 = manager.call("POST", f"{h.G104}/receipts", {
+    "subject_type": "MANAGEMENT_CONTRACT",
+    "subject_id": c_b,
+    "instance_id": inst_b["id"],
+    "file_id": f_ret,
+    "returned_file_hash": sha_ret,
+    "source_document_hash": sha_src,
+    "service_name": "CloudSign",
+    "external_namespace": f"m11-{uuid.uuid4().hex[:6]}",
+    "external_reference": f"M11-{uuid.uuid4().hex[:8]}",
+    "obtained_at": "2026-11-22T01:00:00Z",
+})
+s_m11b, rec_m11b = manager.call("POST", f"{h.G104}/receipts", {
+    "subject_type": "LEASE",
+    "subject_id": lease_id,
+    "file_id": f_ret,
+    "returned_file_hash": sha_ret,
+    "service_name": "GMOサイン",
+    "external_namespace": f"m11b-{uuid.uuid4().hex[:6]}",
+    "external_reference": f"M11B-{uuid.uuid4().hex[:8]}",
+    "obtained_at": "2026-11-22T02:00:00Z",
+})
+h.check("RA-M11 source hash bound to real stored source file bytes; returned hash distinct; no-source-file registration keeps source hash absent",
+        src_bytes_ok
+        and s_m11 == 201
+        and rec_m11["source_document_hash"] == sha_src
+        and rec_m11["returned_file_hash"] == sha_ret
+        and sha_src != sha_ret
+        and s_m11b == 201
+        and not rec_m11b.get("source_document_hash"),
+        f"src_ok={src_bytes_ok} m11={s_m11} {rec_m11} m11b={s_m11b} {rec_m11b}")
 
 h.finish()

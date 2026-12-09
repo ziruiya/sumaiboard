@@ -154,7 +154,22 @@ s, dstat = manager.call("GET", f"{h.G104}/instances/{inst_id}/delivery-status")
 h.check("DC-01f delivery-status reports delivered=true",
         s == 200 and dstat["delivered"] is True, f"{s} {dstat}")
 
-s, expl = manager.call("POST", f"{h.G104}/explanations", {
+# S5-H2 (COV08-M10): the explanation fixture must carry a real materials
+# binding. The equivalent-materials evidence recognised by the frozen
+# spec is a real stored file whose physical bytes are the canonical JSON
+# of the instance content snapshot, so its sha256 IS the instance
+# content_hash (same construction as the stage2c/stage2d fixtures).
+dc01_snapshot = dict(FULL_SNAPSHOT, explained_terms=dc01_terms)
+dc01_mat_bytes = json.dumps(dc01_snapshot, ensure_ascii=False,
+                            sort_keys=True).encode()
+dc01_mat_file, dc01_mat_sha = h.make_stored_file(
+    tag="dc01-materials", content=dc01_mat_bytes, mime="application/json")
+h.check("DC-01g0 materials evidence file is real and equivalent: "
+        "sha256(canonical snapshot bytes) == instance content_hash",
+        dc01_mat_sha == inst_iss.get("content_hash"),
+        f"file_sha={dc01_mat_sha} content_hash={inst_iss.get('content_hash')}")
+dc01_other_file, _ = h.make_stored_file(tag="dc01-other", content=b"unrelated")
+dc01_expl_base = {
     "instance_id": inst_id,
     "delivery_id": deliv["id"],
     "party_id": dc01_party,
@@ -163,10 +178,28 @@ s, expl = manager.call("POST", f"{h.G104}/explanations", {
     "ended_at": deliv["events"][0]["occurred_at"],
     "outcome": "COMPLETED",
     "understanding_confirmed": True,
-})
+}
+s_bad_mat, b_bad_mat = manager.call("POST", f"{h.G104}/explanations", dict(
+    dc01_expl_base, materials_content_hash="f" * 64,
+    materials_evidence_file_id=dc01_mat_file))
+h.check("DC-01g1 explanation with mismatched materials_content_hash rejected (422)",
+        s_bad_mat == 422, f"{s_bad_mat} {b_bad_mat}")
+s_bad_mat2, b_bad_mat2 = manager.call("POST", f"{h.G104}/explanations", dict(
+    dc01_expl_base, materials_content_hash=inst_iss["content_hash"],
+    materials_evidence_file_id=dc01_other_file))
+h.check("DC-01g2 explanation with non-equivalent materials evidence file rejected (422)",
+        s_bad_mat2 == 422, f"{s_bad_mat2} {b_bad_mat2}")
+s, expl = manager.call("POST", f"{h.G104}/explanations", dict(
+    dc01_expl_base, materials_content_hash=inst_iss["content_hash"],
+    materials_evidence_file_id=dc01_mat_file))
 h.check("DC-01g explanation COMPLETED (IN_PERSON)",
         s == 201 and expl["outcome"] == "COMPLETED" and expl["understanding_confirmed"] is True,
         f"{s} {expl}")
+h.check("DC-01g3 explanation record persists the materials binding "
+        "(materials_content_hash + materials_evidence_file_id)",
+        expl.get("materials_content_hash") == inst_iss["content_hash"]
+        and expl.get("materials_evidence_file_id") == dc01_mat_file,
+        f"{expl}")
 
 s, ce = manager.call("POST", f"{h.G104}/conclusion-events", {
     "contract_id": dc01_contract,
@@ -221,6 +254,24 @@ h.check("DC-09 missing baseline item rejected (4xx) & stays DRAFT",
         400 <= s_miss < 500 and m_after["status"] == "DRAFT",
         f"{s_miss} {b_miss} status={m_after.get('status')}")
 
+# S5-H2 (COV08-M08/M09): the negative must isolate its target blocker and
+# prove no erroneous issuance happened. All other preconditions hold
+# here (template ACTIVE, baseline ACTIVE, second-confirm done), so the
+# only possible blocker is the missing statutory item itself.
+bl_miss = h.blockers_of(b_miss)
+h.check("DC-09b blocker identifies the missing statutory item3 (DC-09/DC-13)",
+        any("item3" in b and "DC-09" in b for b in bl_miss),
+        f"blockers={bl_miss}")
+h.check("DC-09c rejected issue leaves no issuance facts "
+        "(file_id/package_hash/doc_number/deliveries all absent)",
+        m_after.get("file_id") is None
+        and not m_after.get("package_hash")
+        and not m_after.get("doc_number")
+        and int(h.sql(
+            "SELECT COUNT(*) FROM document_deliveries "
+            f"WHERE tenant_id=1 AND instance_id={m_inst['id']}")) == 0,
+        f"{m_after}")
+
 unknown_snap = {
     "title": "UNKNOWNテスト",
     "items": {
@@ -245,6 +296,20 @@ _, u_after = manager.call("GET", f"{h.G104}/instances/{u_inst['id']}")
 h.check("DC-13 item UNKNOWN rejected (4xx) & stays DRAFT",
         400 <= s_unk < 500 and u_after["status"] == "DRAFT",
         f"{s_unk} {b_unk} status={u_after.get('status')}")
+
+bl_unk = h.blockers_of(b_unk)
+h.check("DC-13b blocker identifies item3 as the UNKNOWN statutory item (DC-09/DC-13)",
+        any("item3" in b and "DC-09" in b for b in bl_unk),
+        f"blockers={bl_unk}")
+h.check("DC-13c rejected issue leaves no issuance facts "
+        "(file_id/package_hash/doc_number/deliveries all absent)",
+        u_after.get("file_id") is None
+        and not u_after.get("package_hash")
+        and not u_after.get("doc_number")
+        and int(h.sql(
+            "SELECT COUNT(*) FROM document_deliveries "
+            f"WHERE tenant_id=1 AND instance_id={u_inst['id']}")) == 0,
+        f"{u_after}")
 
 # ---------------------------------------------------------------------------
 # DC-36 / DC-37 / S2-07: register-03 (03 bridge)
@@ -330,6 +395,24 @@ exec1.call("POST", f"{h.G104}/instances/{r_draft2['id']}/second-confirm", {})
 s_iss_d, b_iss_d = manager.call("POST", f"{h.G104}/instances/{r_draft2['id']}/issue", {})
 h.check("DC-36a register-03 with source_fact_type=案 rejected at issue",
         s_iss_d == 422, f"{s_iss_d} {b_iss_d}")
+
+# S5-H2 (COV08-M09): isolate the DC-36 source-legality blocker and check
+# side effects beyond the status code (positive control: DC-36b below,
+# the same chain with source_fact_type=確定, issues cleanly).
+_, r_draft2_after = manager.call("GET", f"{h.G104}/instances/{r_draft2['id']}")
+bl_36 = h.blockers_of(b_iss_d)
+# Note: a register-03 instance legitimately carries the SOURCE file_id
+# bound at registration; the issuance side effects to exclude are a
+# package/doc_number/issued_at and any CHANGE of that file binding.
+h.check("DC-36c draft-source rejection isolated to the DC-36 blocker; "
+        "instance stays DRAFT, no package/doc_number, file binding unchanged",
+        any("DC-36" in b for b in bl_36)
+        and r_draft2_after["status"] == "DRAFT"
+        and r_draft2_after.get("file_id") == r_draft2.get("file_id")
+        and not r_draft2_after.get("package_hash")
+        and not r_draft2_after.get("doc_number")
+        and r_draft2_after.get("issued_at") is None,
+        f"blockers={bl_36} after={r_draft2_after}")
 
 ev_conf, fin_file_id, fin_sha = financial_generation("dc36-conf", "確定", fin_ver, snapshot={"title": "精算書(確定)", "amount": 100000})
 s, r_conf = h.service03_client().call("POST", f"{h.G104}/instances/register-03", {
@@ -433,6 +516,32 @@ s_15, b_15 = manager.call("POST", f"{h.G104}/instances/{inst15['id']}/issue", {}
 h.check("DC-15/S2-06 issue rejected after content_snapshot mutation post-second-confirm",
         s_15 == 422, f"{s_15} {b_15}")
 
+# S5-H2 (COV08-M11): the rejection reason must be the approval-hash
+# mismatch itself, and the post-rejection state/file/audit must be
+# mutually consistent (still DRAFT, nothing issued, exactly one REJECTED
+# audit row whose reason cites the same DC-15 cause).
+bl_15 = h.blockers_of(b_15)
+h.check("DC-15b rejection blocker is the approval-hash mismatch (DC-15/S2-06)",
+        any("DC-15" in b for b in bl_15), f"blockers={bl_15}")
+_, inst15_after = manager.call("GET", f"{h.G104}/instances/{inst15['id']}")
+aud15_count = int(h.sql(
+    "SELECT COUNT(*) FROM audit_events "
+    "WHERE action='g104.issue.rejected' AND object_type='document_instances' "
+    f"AND object_id={inst15['id']} AND result='REJECTED'"))
+aud15_reason = h.sql(
+    "SELECT reason FROM audit_events "
+    "WHERE action='g104.issue.rejected' AND object_type='document_instances' "
+    f"AND object_id={inst15['id']} AND result='REJECTED' "
+    "ORDER BY id DESC LIMIT 1")
+h.check("DC-15c post-rejection consistency: DRAFT, no file/package, "
+        "exactly one REJECTED audit row citing DC-15",
+        inst15_after["status"] == "DRAFT"
+        and inst15_after.get("file_id") is None
+        and not inst15_after.get("package_hash")
+        and not inst15_after.get("doc_number")
+        and aud15_count == 1 and "DC-15" in (aud15_reason or ""),
+        f"after={inst15_after} aud={aud15_count} reason={aud15_reason}")
+
 # ---------------------------------------------------------------------------
 # DC-05 / S2-04: version switch ACTIVE -> SUPERSEDED, old instance still readable
 # ---------------------------------------------------------------------------
@@ -457,6 +566,16 @@ s, inst05_iss = manager.call("POST", f"{h.G104}/instances/{inst05['id']}/issue",
 assert s == 200, (s, inst05_iss)
 orig_file_id = inst05_iss["file_id"]
 
+# S5-H2 (COV08-M12): capture the issued package's ACTUAL bytes before the
+# template switch; file_id stability alone is not content integrity.
+import hashlib as _hl05
+_ok05pre, _det05pre = h.verify_stored_file_bytes(orig_file_id)
+_, _bytes05pre = h.read_stored_file_bytes(orig_file_id)
+_sha05pre = (_hl05.sha256(_bytes05pre).hexdigest()
+             if _bytes05pre is not None else None)
+h.check("DC-05b0 issued package physical bytes verifiable before template switch",
+        _ok05pre and _bytes05pre is not None, _det05pre)
+
 s, v2 = manager.call("POST", f"{h.G104}/templates/{tpl05}/versions", {
     "body_definition": {"title": "v2", "items": BASE_ITEMS, "checklist": []},
     "legal_source_refs": {"baseline_id": base_id},
@@ -480,6 +599,16 @@ h.check("DC-05b/S2-04 v1 SUPERSEDED with actual_to set, v2 ACTIVE, old instance 
         and inst05_read["status"] == "ISSUED"
         and inst05_read["file_id"] == orig_file_id,
         f"v1={v1_after} v2={v2_act} inst={inst05_read}")
+
+_ok05post, _det05post = h.verify_stored_file_bytes(orig_file_id)
+_, _bytes05post = h.read_stored_file_bytes(orig_file_id)
+_sha05post = (_hl05.sha256(_bytes05post).hexdigest()
+              if _bytes05post is not None else None)
+h.check("DC-05b2 after template switch the old issued package bytes are "
+        "unchanged (physical sha readback, not file_id only)",
+        _ok05post and _bytes05post is not None
+        and _sha05post == _sha05pre and _bytes05post == _bytes05pre,
+        f"pre_sha={_sha05pre} post_sha={_sha05post} {_det05post}")
 
 # ---------------------------------------------------------------------------
 # DC-07: correction rev2 supersedes rev1 -> rev1 CORRECTED, new delivery rejected
@@ -548,22 +677,31 @@ assert s == 200, (s, p16_iss)
 
 barrier = threading.Barrier(2)
 results_16 = []
+created_16 = []
 
-def worker_16(rev_no):
+def worker_16(use_ex02):
+    # S5-H2 (COV08-M13): REAL same-version competition. Both threads race
+    # to create AND issue revision_no=2 of the SAME parent with identical
+    # content; the (tenant, business_root_key, revision_no) uniqueness
+    # plus the issue gate must leave exactly one correction row and one
+    # ISSUED chain head. (Previously the threads used revision_no 2 vs 3,
+    # which never actually competed for the same version slot.)
     m = h.demo(2)
-    ex = h.guest() if rev_no == 2 else exec2
-    barrier.wait()
+    ex = h.ex02_client()[0] if use_ex02 else h.guest()
+    barrier.wait(timeout=h.THREAD_JOIN_TIMEOUT)
     sc, inst_c = m.call("POST", f"{h.G104}/instances", {
         "document_type": "EXPLANATION_INITIAL",
         "template_version_id": ver_id,
         "management_contract_id": dc01_contract,
         "recipient_party_id": dc01_party,
         "business_root_key": dc16_rk,
-        "revision_no": rev_no,
+        "revision_no": 2,
         "supersedes_instance_id": p16["id"],
         "applicability_mode": "FULL",
-        "content_snapshot": dict(FULL_SNAPSHOT, title=f"競合訂正-{rev_no}"),
+        "content_snapshot": dict(FULL_SNAPSHOT, title="競合訂正-2"),
     })
+    if sc == 201:
+        created_16.append(inst_c["id"])
     if sc != 201:
         results_16.append(("create", sc, inst_c))
         return
@@ -574,12 +712,14 @@ def worker_16(rev_no):
     si, bi = m.call("POST", f"{h.G104}/instances/{inst_c['id']}/issue", {})
     results_16.append(("issue", si, bi))
 
-t1 = threading.Thread(target=worker_16, args=(2,))
-t2 = threading.Thread(target=worker_16, args=(3,))
+t1 = threading.Thread(target=worker_16, args=(False,))
+t2 = threading.Thread(target=worker_16, args=(True,))
 t1.start()
 t2.start()
-t1.join()
-t2.join()
+t1.join(timeout=h.THREAD_JOIN_TIMEOUT)
+t2.join(timeout=h.THREAD_JOIN_TIMEOUT)
+h.check("DC-16 threads finished within timeout (COV08-M04)",
+        not t1.is_alive() and not t2.is_alive())
 
 issued_heads = int(h.sql(
     f"SELECT COUNT(*) FROM document_instances WHERE tenant_id=1 AND business_root_key='{h.sql_escape(dc16_rk)}' AND status='ISSUED'"
@@ -588,6 +728,24 @@ statuses_16 = sorted(r[1] for r in results_16)
 h.check("DC-16 concurrent correction create+issue yields exactly 1 ISSUED chain head",
         issued_heads == 1 and 200 in statuses_16 and any(st in (409, 422) for st in statuses_16),
         f"issued_heads={issued_heads} results={[(r[0], r[1]) for r in results_16]}")
+
+# S5-H2 (COV08-M13) mutex invariants for the same-version race: both
+# threads really competed (two terminal outcomes, exactly one success),
+# and exactly one revision_no=2 row exists for the root key -- the loser
+# was turned away at create, confirm or issue, never duplicated.
+rev2_rows = int(h.sql(
+    f"SELECT COUNT(*) FROM document_instances WHERE tenant_id=1 AND business_root_key='{h.sql_escape(dc16_rk)}' AND revision_no=2"
+))
+h.check("DC-16a same-version competition actually happened: two terminal "
+        "outcomes, exactly one success (200) and one rejection (409/422)",
+        len(results_16) == 2
+        and sum(1 for st in statuses_16 if st == 200) == 1
+        and sum(1 for st in statuses_16 if st in (409, 422)) == 1,
+        f"results={[(r[0], r[1]) for r in results_16]}")
+h.check("DC-16b create/issue mutex invariant: exactly one revision_no=2 "
+        "correction row for the root key, all created ids identical",
+        rev2_rows == 1 and len(set(created_16)) <= 1 and len(created_16) >= 1,
+        f"rev2_rows={rev2_rows} created={created_16}")
 
 # ---------------------------------------------------------------------------
 # DC-14: template version whose baseline is superseded -> issue rejected
@@ -623,5 +781,32 @@ exec1.call("POST", f"{h.G104}/instances/{inst14['id']}/second-confirm", {})
 s_14, b_14 = manager.call("POST", f"{h.G104}/instances/{inst14['id']}/issue", {})
 h.check("DC-14 issue with version referencing SUPERSEDED baseline rejected (422)",
         s_14 == 422, f"{s_14} {b_14}")
+
+# S5-H2 (COV08-M09): isolate the SUPERSEDED-baseline blocker (positive
+# control: DC-01d, the same chain on an ACTIVE baseline, issues).
+_, inst14_after = manager.call("GET", f"{h.G104}/instances/{inst14['id']}")
+bl_14 = h.blockers_of(b_14)
+h.check("DC-14b blocker isolates the SUPERSEDED baseline (DC-14); "
+        "instance stays DRAFT with no issuance facts",
+        any("DC-14" in b for b in bl_14)
+        and inst14_after["status"] == "DRAFT"
+        and inst14_after.get("file_id") is None
+        and not inst14_after.get("package_hash"),
+        f"blockers={bl_14} after={inst14_after}")
+
+# S5-H1 (COV08-M03): physical stored-file byte integrity (see schema SC-M03).
+fid_m03, _sha_m03 = h.make_stored_file(tag="core-m03", content=b"CORE-M03-BYTES")
+ok_m03, det_m03 = h.verify_stored_file_bytes(
+    fid_m03, expected_content=b"CORE-M03-BYTES")
+h.check("CORE-M03a stored file physical bytes read back & verified", ok_m03, det_m03)
+key_m03 = h.sql(f"SELECT storage_key FROM stored_files WHERE id={fid_m03}")
+h.write_stored_file_physical(key_m03, b"TAMPERED-BYTES")
+ok_m03b, det_m03b = h.verify_stored_file_bytes(fid_m03)
+h.check("CORE-M03b tampered physical bytes detected (must not verify)",
+        not ok_m03b, det_m03b)
+h.delete_stored_file_physical(key_m03)
+ok_m03c, det_m03c = h.verify_stored_file_bytes(fid_m03)
+h.check("CORE-M03c deleted physical file detected (must not verify)",
+        not ok_m03c, det_m03c)
 
 h.finish()

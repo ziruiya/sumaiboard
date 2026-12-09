@@ -74,7 +74,7 @@ if 2025 not in existing_fy_nums:
         "start_date": "2025-04-01",
         "end_date": "2026-03-31",
     })
-    assert s25 == 201, (s25, fy25)
+    h.require("BR-M15 setup FY2025 create", s25 == 201, f"{s25} {fy25}")
 
 s_ov, b_ov = manager.call("POST", f"{h.G104}/fiscal-years", {
     "fiscal_year": 2098,
@@ -134,7 +134,7 @@ s, e28 = finance.call("POST", f"{h.G104}/book-entries", {
     "terms_version_id": terms_for_br(c28, p28),
     "source_event_ref": f"ORIG-DC28-{uuid.uuid4().hex[:8]}",
 })
-assert s == 201, (s, e28)
+h.require("BR-M15 setup DC-28 entry create", s == 201, f"{s} {e28}")
 
 # DC-28: carryover 2026 -> 2027
 s_co, b_co = finance.call("POST", f"{h.G104}/book/carryover", {
@@ -174,7 +174,7 @@ s_ps, cl_self = exec1.call("POST", f"{h.G104}/book-closures/prepare", {
     "branch_id": b_self,
     "fiscal_year": 2026,
 })
-assert s_ps == 201, (s_ps, cl_self)
+h.require("BR-M15 setup self-close prepare", s_ps == 201, f"{s_ps} {cl_self}")
 s_cs, b_cs = exec1.call("POST", f"{h.G104}/book-closures/{cl_self['id']}/close", {})
 h.check("BK-SELF-CLOSE preparer == closer rejected (422)", s_cs == 422, f"{s_cs} {b_cs}")
 
@@ -197,7 +197,7 @@ s_prep, cl26 = finance.call("POST", f"{h.G104}/book-closures/prepare", {
     "branch_id": b28,
     "fiscal_year": 2025,
 })
-assert s_prep == 201, (s_prep, cl26)
+h.require("BR-M15 setup DC-08 prepare", s_prep == 201, f"{s_prep} {cl26}")
 s_cl, cl26_closed = exec1.call("POST", f"{h.G104}/book-closures/{cl26['id']}/close", {})
 orig_hash = cl26_closed.get("original_set_hash")
 h.check("DC-08a close 2026 succeeds with original_set_hash and export",
@@ -333,7 +333,7 @@ s_p30, cl30 = finance.call("POST", f"{h.G104}/book-closures/prepare", {
     "branch_id": b30,
     "fiscal_year": 2025,
 })
-assert s_p30 == 201
+h.require("BR-M15 setup DC-30 prepare", s_p30 == 201, f"{s_p30} {cl30}")
 
 barrier30 = threading.Barrier(2)
 close_res30 = []
@@ -363,8 +363,10 @@ tc1 = threading.Thread(target=_closer_30)
 tc2 = threading.Thread(target=_inserter_30)
 tc1.start()
 tc2.start()
-tc1.join()
-tc2.join()
+tc1.join(timeout=h.THREAD_JOIN_TIMEOUT)
+tc2.join(timeout=h.THREAD_JOIN_TIMEOUT)
+h.check("DC-30 threads finished within timeout (COV08-M04)",
+        not tc1.is_alive() and not tc2.is_alive())
 
 s_after30, _ = finance.call("POST", f"{h.G104}/book-entries", {
     "recorded_branch_id": b30,
@@ -453,7 +455,7 @@ s_drep, d_rep = manager.call("POST", f"{h.G104}/deliveries/execute", {
     "destination_snapshot": {"party_id": p_rep, "address": "手交"},
     "execution_idempotency_key": f"dc03-hand-{uuid.uuid4().hex[:8]}",
 })
-assert s_drep == 201 and d_rep["completed"] is True, (s_drep, d_rep)
+h.require("BR-M15 setup DC-03 delivery", s_drep == 201 and d_rep["completed"] is True, f"{s_drep} {d_rep}")
 # RW-3 fixture alignment: completion is the executor's receipt-bound
 # event at execute time; no caller append is possible or needed.
 
@@ -474,7 +476,7 @@ s_exrep, _ = manager.call("POST", f"{h.G104}/explanations", {
     "outcome": "COMPLETED",
     "understanding_confirmed": True,
 })
-assert s_exrep == 201
+h.require("BR-M15 setup DC-03 explanation", s_exrep == 201, f"{s_exrep}")
 _, rv_ok = manager.call("GET", f"{h.G104}/criteria/report-valid?instance_id={rep_ok['id']}")
 _, rc_ok = manager.call(
     "GET", f"{h.G104}/criteria/report-complete?contract_id={c_rep}&period_start={p0_s}&period_end={p0_e}",
@@ -491,7 +493,7 @@ s_c1, cmp1 = manager.call("POST", "/api/rental/complaints", {
     "assigned_user_id": 2,
     "received_at": "2026-06-01T01:00:00Z",
 })
-assert s_c1 == 201, (s_c1, cmp1)
+h.require("BR-M15 setup DC-34 complaint", s_c1 == 201, f"{s_c1} {cmp1}")
 manager.call("POST", f"{h.G104}/complaints/{cmp1['id']}/classify", {
     "statutory_class": "UNCLASSIFIED",
     "classification_note": "契約紐付けのみ",
@@ -675,9 +677,9 @@ s_cd, cd = manager.call("POST", f"{h.G104}/change-determinations", {
     "changed_items": ["item2"],
     "basis": "管理報酬率の変更",
 })
-assert s_cd == 201, (s_cd, cd)
+h.require("BR-M15 setup DC-24 change-determination", s_cd == 201, f"{s_cd} {cd}")
 s_cdc, cd_conf = exec1.call("POST", f"{h.G104}/change-determinations/{cd['id']}/confirm", {})
-assert s_cdc == 200 and cd_conf["basis"]["confirmed_by_executive"] is True
+h.require("BR-M15 setup DC-24 confirm", s_cdc == 200 and cd_conf["basis"]["confirmed_by_executive"] is True, f"{s_cdc} {cd_conf}")
 
 snap_chg = {
     "title": "変更重要事項説明書",
@@ -800,5 +802,313 @@ h.check("DC-04 (S4B aligned) renewal exemption NOT_EXEMPT when reports missing -
         and rc04_full["complete"] is True
         and rv_fin["valid"] is True,
         f"miss={det04_miss['determination']} ok={det04_ok['determination']} rc={rc04_full} fin={rv_fin}")
+
+
+# ---------------------------------------------------------------------------
+# 7. S5-H4 COV09 strengthening (book_report side)
+# ---------------------------------------------------------------------------
+import hashlib as _hashlib
+
+def _canon_sha(value):
+    return _hashlib.sha256(json.dumps(
+        value, ensure_ascii=False, sort_keys=True, default=str,
+    ).encode("utf-8")).hexdigest()
+
+# COV09-M01: fiscal years that already exist are verified for their
+# COMPLETE start/end dates (baseline FY-01a/b passed unconditionally
+# on the pre-existing branch).
+_, fys_now = finance.call("GET", f"{h.G104}/fiscal-years")
+fy_map = {int(f["fiscal_year"]): f for f in fys_now}
+h.check("BR-M01 pre-existing fiscal years carry complete start/end dates",
+        fy_map.get(2026, {}).get("start_date") == "2026-04-01"
+        and fy_map.get(2026, {}).get("end_date") == "2027-03-31"
+        and fy_map.get(2027, {}).get("start_date") == "2027-04-01"
+        and fy_map.get(2027, {}).get("end_date") == "2028-03-31",
+        f"fy2026={fy_map.get(2026)} fy2027={fy_map.get(2027)}")
+
+# COV09-M02 (disposition-2 MUSTFIX): DC-29 must rest on a REAL branch
+# transfer fact (spec 9.1 M-80): a G1-02 BRANCH amendment on the
+# contract, confirmed, changes the contract branch; the receiving
+# branch then records a TRANSFER_IN:<amendment_id> book row citing the
+# origin branch/row, and the origin branch rows remain.
+bx_old = h.clone_branch("M02OLD")
+bx_new = h.clone_branch("M02NEW")
+px = h.clone_party("M02")
+cx = h.clone_contract("M02", owner_party_id=px,
+                      extra_overrides={"branch_id": str(bx_old),
+                                       "start_date": "'2025-10-01'"})
+s_eo, e_old = finance.call("POST", f"{h.G104}/book-entries", {
+    "recorded_branch_id": bx_old,
+    "recorded_fiscal_year": 2026,
+    "entry_kind": "ORIGINAL",
+    "management_contract_id": cx,
+    "owner_party_id": px,
+    "statutory_items": dict(FULL_ITEMS),
+    "terms_version_id": terms_for_br(cx, px),
+    "source_event_ref": f"ORIG-M02-{uuid.uuid4().hex[:8]}",
+})
+h.require("BR-M02 setup origin entry", s_eo == 201, f"{s_eo} {e_old}")
+s_amd, amd = manager.call(
+    "POST", f"/api/rental/g102/management-contracts/{cx}/amendments", {
+        "change_type": "BRANCH", "changes": {"branch_id": bx_new},
+        "reason": "営業所移管", "effective_date": "2026-10-01"})
+h.require("BR-M02 setup BRANCH amendment", s_amd == 201, f"{s_amd} {amd}")
+s_amc, amd_conf = exec1.call(
+    "POST", f"/api/rental/g102/management-contract-amendments/{amd['id']}/confirm", {})
+branch_after = int(h.sql(
+    f"SELECT branch_id FROM management_contracts WHERE id={cx}"))
+ti_terms_id = int(h.sql(
+    f"SELECT id FROM contract_terms_versions WHERE contract_id={cx} "
+    "ORDER BY terms_version DESC LIMIT 1"))
+s_ti, e_ti = finance.call("POST", f"{h.G104}/book-entries", {
+    "recorded_branch_id": bx_new,
+    "recorded_fiscal_year": 2026,
+    "entry_kind": "ORIGINAL",
+    "management_contract_id": cx,
+    "owner_party_id": px,
+    "statutory_items": dict(FULL_ITEMS, transferred_from=bx_old),
+    "terms_version_id": ti_terms_id,
+    "source_event_ref": f"TRANSFER_IN:{amd['id']}",
+})
+_, rows_old_after = finance.call(
+    "GET", f"{h.G104}/book-entries?branch_id={bx_old}&fiscal_year=2026&management_contract_id={cx}")
+_, rows_new_after = finance.call(
+    "GET", f"{h.G104}/book-entries?branch_id={bx_new}&fiscal_year=2026&management_contract_id={cx}")
+h.check("BR-M02 real BRANCH amendment (M-80) drives TRANSFER_IN row; origin rows preserved",
+        s_amc == 200 and branch_after == bx_new
+        and s_ti == 201
+        and any(r["id"] == e_old["id"] for r in rows_old_after)
+        and any(r["source_event_ref"] == f"TRANSFER_IN:{amd['id']}" for r in rows_new_after),
+        f"confirm={s_amc} branch={branch_after}->{bx_new} ti={s_ti} {e_ti} "
+        f"old_rows={[r['id'] for r in rows_old_after]} new_refs={[r['source_event_ref'] for r in rows_new_after]}")
+
+# COV09-M03: correction/book confirmations must come from the
+# executive's own authenticated session. A finance creation attempt
+# without any confirm is rejected; a manager-session confirm attempt
+# does NOT enable creation; a payload-carried self-declared
+# confirmed_by does not substitute for the executive session either.
+pm03 = h.clone_party("M03")
+cm03 = h.clone_contract("M03", owner_party_id=pm03)
+bm03 = h.clone_branch("M03")
+h.sql(
+    "INSERT INTO statutory_book_entries (tenant_id, recorded_branch_id, "
+    "recorded_fiscal_year, origin_branch_id, origin_fiscal_year, entry_kind, "
+    "management_contract_id, owner_party_id, statutory_items, "
+    "source_event_ref, recorded_by) VALUES "
+    f"(1, {bm03}, 2026, {bm03}, 2026, 'ORIGINAL', {cm03}, {pm03}, "
+    f"'{h.sql_escape(json.dumps(FULL_ITEMS, ensure_ascii=False))}', "
+    f"'SEED-M03-{uuid.uuid4().hex[:8]}', 3)")
+m03_target = int(h.sql(
+    "SELECT id FROM statutory_book_entries WHERE tenant_id=1 "
+    f"AND management_contract_id={cm03} ORDER BY id DESC LIMIT 1"))
+m03_payload = {
+    "recorded_branch_id": bm03,
+    "recorded_fiscal_year": 2026,
+    "entry_kind": "CORRECTION",
+    "corrects_entry_id": m03_target,
+    "management_contract_id": cm03,
+    "owner_party_id": pm03,
+    "terms_version_id": fee_doc(cm03, pm03, 96, 51000),
+    "statutory_items": dict(FULL_ITEMS, 報酬の額=51000),
+    "source_event_ref": f"CORR-M03-{uuid.uuid4().hex[:8]}",
+    "correction_reason": "M03訂正",
+    "correction_event_ref": f"CEV-M03-{uuid.uuid4().hex[:8]}",
+}
+s_no_conf, b_no_conf = finance.call("POST", f"{h.G104}/book-entries", m03_payload)
+manager.call("POST", f"{h.G104}/book-entries/confirm", m03_payload)
+s_mgr_conf, b_mgr_conf = finance.call("POST", f"{h.G104}/book-entries", m03_payload)
+exec1.call("POST", f"{h.G104}/book-entries/confirm", m03_payload)
+s_conf_ok, e_conf_ok = finance.call("POST", f"{h.G104}/book-entries", m03_payload)
+# A confirm whose payload carries a self-declared confirmed_by binds
+# DIFFERENT content, so it cannot enable creation of the clean
+# payload: the confirmation is bound to the exact confirmed content
+# and to the executive session, never to a caller-declared name.
+m03_payload2 = dict(m03_payload,
+                    statutory_items=dict(FULL_ITEMS, 報酬の額=52000),
+                    terms_version_id=fee_doc(cm03, pm03, 97, 52000),
+                    source_event_ref=f"CORR-M03B-{uuid.uuid4().hex[:8]}",
+                    correction_event_ref=f"CEV-M03B-{uuid.uuid4().hex[:8]}")
+exec1.call("POST", f"{h.G104}/book-entries/confirm",
+           dict(m03_payload2, confirmed_by=999999))
+s_spoof, b_spoof = finance.call("POST", f"{h.G104}/book-entries", m03_payload2)
+h.check("BR-M03 correction confirm requires executive session; no-confirm and manager confirm rejected, self-declared confirmed_by does not enable creation",
+        s_no_conf in (409, 422) and s_mgr_conf in (409, 422)
+        and s_conf_ok == 201 and s_spoof in (409, 422),
+        f"no_confirm={s_no_conf} after_manager_confirm={s_mgr_conf} after_exec_confirm={s_conf_ok} spoof_confirm_create={s_spoof} {b_spoof}")
+
+# COV09-M04 (from COV03-M06): final closure of a fiscal year that has
+# not ended yet is rejected and the closure stays PREPARED.
+bm04 = h.clone_branch("M04")
+s_p04, cl04 = finance.call("POST", f"{h.G104}/book-closures/prepare", {
+    "branch_id": bm04, "fiscal_year": 2026})
+h.require("BR-M04 setup prepare FY2026", s_p04 == 201, f"{s_p04} {cl04}")
+s_c04, b_c04 = exec1.call("POST", f"{h.G104}/book-closures/{cl04['id']}/close", {})
+_, cl04_after = finance.call("GET", f"{h.G104}/book-closures/{cl04['id']}")
+h.check("BR-M04 early final closure of un-ended FY2026 rejected; closure stays PREPARED",
+        s_c04 in (409, 422) and cl04_after["status"] == "PREPARED",
+        f"close={s_c04} {b_c04} after={cl04_after.get('status')}")
+
+# COV09-M05: independently recompute the FY2025 closure's
+# original_set_hash from the recorded rows and verify the actual
+# export file bytes against the stored export_hash.
+_, rows_c26 = finance.call(
+    "GET", f"{h.G104}/book-entries?branch_id={b28}&fiscal_year=2025")
+orig_canon = [
+    [int(r["id"]), r["source_event_ref"], r["entry_kind"], r["statutory_items"]]
+    for r in sorted(rows_c26, key=lambda x: int(x["id"]))
+    if r["entry_kind"] in ("ORIGINAL", "CHANGE")
+]
+recomputed_hash = _canon_sha(orig_canon)
+export_ok = h.verify_stored_file_bytes(cl26_closed["export_file_id"])[0]
+_, export_bytes = h.read_stored_file_bytes(cl26_closed["export_file_id"])
+export_digest = _hashlib.sha256(export_bytes).hexdigest() if export_bytes else None
+h.check("BR-M05 original_set_hash independently recomputed; export file bytes match export_hash",
+        recomputed_hash == orig_hash
+        and export_ok
+        and export_digest == cl26_closed.get("export_hash"),
+        f"recomputed={recomputed_hash} stored={orig_hash} export_ok={export_ok} "
+        f"digest={export_digest} export_hash={cl26_closed.get('export_hash')}")
+
+# COV09-M06: DC-30 closure set consistency -- recompute the raced
+# closure's original_set_hash from its committed rows; the committed
+# set must equal the recomputation (no late ORIGINAL slipped in).
+_, cl30_now = finance.call("GET", f"{h.G104}/book-closures/{cl30['id']}")
+_, rows_c30 = finance.call(
+    "GET", f"{h.G104}/book-entries?branch_id={b30}&fiscal_year=2025")
+canon30 = [
+    [int(r["id"]), r["source_event_ref"], r["entry_kind"], r["statutory_items"]]
+    for r in sorted(rows_c30, key=lambda x: int(x["id"]))
+    if r["entry_kind"] in ("ORIGINAL", "CHANGE")
+]
+h.check("BR-M06 DC-30 closure set hash recomputes exactly from committed rows; all 10 race attempts individually rejected",
+        cl30_now["status"] == "CLOSED"
+        and _canon_sha(canon30) == cl30_now["original_set_hash"]
+        and len(ins_res30) == 10
+        and all(st in (409, 422) for st, _ in ins_res30),
+        f"closure_hash={cl30_now.get('original_set_hash')} recomputed={_canon_sha(canon30)} attempts={[r[0] for r in ins_res30]}")
+
+# COV09-M07: UNRECORDED isolated -- a twin report identical to a
+# fully valid one except ONE implementation item flipped to
+# UNRECORDED (delivered + explained the same way) must be invalid
+# with a reason naming that item.
+p_m07 = h.clone_party("M07")
+c_m07 = h.clone_contract("M07", owner_party_id=p_m07,
+                         extra_overrides={"start_date": "'2026-04-01'"})
+good07 = _issue_deliver_explain_report(
+    "PERIODIC_REPORT", rep_ver_id, c_m07, p_m07, "2026-04-01", "2027-03-31")
+_, rv_good07 = manager.call(
+    "GET", f"{h.G104}/criteria/report-valid?instance_id={good07['id']}")
+snap_unrec07 = h.build_snapshot_for_baseline(
+    manager, "STATUTORY_REPORT", title="M07 未記録分離",
+    extra={"implementation_items": [
+        {"item": "item1", "status": "UNRECORDED"},
+        {"item": "item2", "status": "DONE", "evidence_ref": S4A_EV_REF},
+        {"item": "item3", "status": "DONE", "evidence_ref": S4A_EV_REF},
+    ]})
+bad07 = h.create_and_issue_doc(
+    manager, exec1, "PERIODIC_REPORT", rep_ver_id, c_m07, p_m07,
+    content_snapshot=snap_unrec07,
+    subject_refs={"period_start": "2026-04-01", "period_end": "2027-03-31"})
+s_d07, d07 = manager.call("POST", f"{h.G104}/deliveries/execute", {
+    "instance_id": bad07["id"], "method": "HAND",
+    "destination_snapshot": {"party_id": p_m07, "address": "手交"},
+    "execution_idempotency_key": f"m07-{uuid.uuid4().hex[:8]}"})
+h.require("BR-M07 setup twin delivery", s_d07 == 201 and d07["completed"] is True,
+          f"{s_d07} {d07}")
+manager.call("POST", f"{h.G104}/explanations", {
+    "instance_id": bad07["id"], "delivery_id": d07["id"], "party_id": p_m07,
+    "method": "IN_PERSON",
+    "started_at": d07["events"][0]["occurred_at"],
+    "ended_at": d07["events"][0]["occurred_at"],
+    "outcome": "COMPLETED", "understanding_confirmed": True})
+_, rv_bad07 = manager.call(
+    "GET", f"{h.G104}/criteria/report-valid?instance_id={bad07['id']}")
+reasons07 = " ".join(rv_bad07.get("reasons", []))
+h.check("BR-M07 UNRECORDED isolated: valid twin passes, UNRECORDED twin invalid with item-named reason",
+        rv_good07["valid"] is True
+        and rv_bad07["valid"] is False
+        and ("item1" in reasons07 or "UNRECORDED" in reasons07 or "未記録" in reasons07),
+        f"good={rv_good07} bad={rv_bad07}")
+
+# COV09-M08: half-year stage -- after only the first half report,
+# complete=false with the gap EXACTLY the second half and the first
+# report the sole contributor; after the second half, complete=true
+# with both contributing.
+p_m08 = h.clone_party("M08")
+c_m08 = h.clone_contract("M08", owner_party_id=p_m08,
+                         extra_overrides={"start_date": "'2026-04-01'"})
+h1_m08 = _issue_deliver_explain_report(
+    "PERIODIC_REPORT", rep_ver_id, c_m08, p_m08, "2026-04-01", "2026-09-30")
+_, rc_m08_half = manager.call(
+    "GET", f"{h.G104}/criteria/report-complete?contract_id={c_m08}&period_start=2026-04-01&period_end=2027-03-31")
+h2_m08 = _issue_deliver_explain_report(
+    "PERIODIC_REPORT", rep_ver_id, c_m08, p_m08, "2026-10-01", "2027-03-31")
+_, rc_m08_full = manager.call(
+    "GET", f"{h.G104}/criteria/report-complete?contract_id={c_m08}&period_start=2026-04-01&period_end=2027-03-31")
+h.check("BR-M08 half-year stage: exact second-half gap and sole contributor, then full coverage",
+        rc_m08_half["complete"] is False
+        and rc_m08_half["gaps"] == [{"start": "2026-10-01", "end": "2027-03-31"}]
+        and rc_m08_half["contributing_report_ids"] == [h1_m08["id"]]
+        and rc_m08_full["complete"] is True
+        and rc_m08_full["contributing_report_ids"] == [h1_m08["id"], h2_m08["id"]],
+        f"half={rc_m08_half} full={rc_m08_full}")
+
+# COV09-M10: the final-report obligation is DERIVED from the actual
+# termination fact (contract ENDED with end_date): reconcile first
+# shows MISSING_FINAL_REPORT; a valid FINAL_REPORT covering the final
+# period discharges it.
+p_m10 = h.clone_party("M10")
+c_m10 = h.clone_contract("M10", owner_party_id=p_m10, extra_overrides={
+    "start_date": "'2025-10-01'", "status": "'ENDED'",
+    "end_date": "'2026-09-30'"})
+s_rec10, rec10_before = manager.call(
+    "POST", f"{h.G104}/reconcile/obligations", {"contract_id": c_m10})
+gaps10_before = [g for g in rec10_before.get("gaps", [])
+                 if g.get("contract_id") == c_m10
+                 and g.get("kind") == "MISSING_FINAL_REPORT"]
+fin10 = _issue_deliver_explain_report(
+    "FINAL_REPORT", fin_rep_ver_id, c_m10, p_m10, "2025-10-01", "2026-09-30")
+_, rv_fin10 = manager.call(
+    "GET", f"{h.G104}/criteria/report-valid?instance_id={fin10['id']}")
+s_rec10b, rec10_after = manager.call(
+    "POST", f"{h.G104}/reconcile/obligations", {"contract_id": c_m10})
+gaps10_after = [g for g in rec10_after.get("gaps", [])
+                if g.get("contract_id") == c_m10
+                and g.get("kind") == "MISSING_FINAL_REPORT"]
+h.check("BR-M10 termination fact derives MISSING_FINAL_REPORT; valid FINAL_REPORT discharges it",
+        s_rec10 == 200 and len(gaps10_before) == 1
+        and gaps10_before[0].get("termination_date") == "2026-09-30"
+        and rv_fin10["valid"] is True
+        and s_rec10b == 200 and gaps10_after == [],
+        f"before={gaps10_before} fin_valid={rv_fin10} after={gaps10_after}")
+
+# COV09-M16: the one-year contribution cap isolated -- a single
+# report whose own period spans THREE years is itself Valid, yet it
+# contributes nothing to report-complete; a one-year report on the
+# same contract then completes exactly its year.
+p_m16 = h.clone_party("M16")
+c_m16 = h.clone_contract("M16", owner_party_id=p_m16,
+                         extra_overrides={"start_date": "'2026-04-01'"})
+long16 = _issue_deliver_explain_report(
+    "PERIODIC_REPORT", rep_ver_id, c_m16, p_m16, "2026-04-01", "2029-03-31")
+_, rv_long16 = manager.call(
+    "GET", f"{h.G104}/criteria/report-valid?instance_id={long16['id']}")
+_, rc_m16_long = manager.call(
+    "GET", f"{h.G104}/criteria/report-complete?contract_id={c_m16}&period_start=2026-04-01&period_end=2027-03-31")
+yr16 = _issue_deliver_explain_report(
+    "PERIODIC_REPORT", rep_ver_id, c_m16, p_m16, "2026-04-01", "2027-03-31")
+_, rc_m16_yr = manager.call(
+    "GET", f"{h.G104}/criteria/report-complete?contract_id={c_m16}&period_start=2026-04-01&period_end=2027-03-31")
+h.check("BR-M16 over-long report is Valid itself but contributes nothing (1-year cap); one-year report completes",
+        rv_long16["valid"] is True
+        and rc_m16_long["complete"] is False
+        and rc_m16_long["contributing_report_ids"] == []
+        and long16["id"] in rc_m16_long["all_valid_report_ids"]
+        and rc_m16_yr["complete"] is True
+        and rc_m16_yr["contributing_report_ids"] == [yr16["id"]],
+        f"rv_long={rv_long16} rc_long={rc_m16_long} rc_yr={rc_m16_yr}")
+
+# COV09-M09: already aligned in Stage 4 (Q1=B) -- regression kept by
+# DC-04 above; no new case in this package (see verify file).
 
 h.finish()

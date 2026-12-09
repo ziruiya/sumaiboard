@@ -176,6 +176,14 @@ def delivery_completed_flag(instance):
     return status == 200 and body.get("delivered") is True
 
 
+def delivery_not_completed_strict(instance):
+    """COV09-M14: 'not completed' is proven ONLY by HTTP 200 with an
+    explicit delivered is False.  A 403/500 or a missing field is a
+    failed check, never a pass."""
+    status, body = get(f"/instances/{instance['id']}/delivery-status")
+    return status == 200 and body.get("delivered") is False
+
+
 def delivery_event_provenance():
     party, contract = clone_pair("RW2-D")
     instance = issue_explanation(contract, party)
@@ -194,7 +202,7 @@ def delivery_event_provenance():
         return
     status, body = append_event(delivery, "RECORD_COMPLETED")
     h.check("RW2-M02 caller-appended RECORD_COMPLETED without execution receipt does not complete",
-            not delivery_completed_flag(instance),
+            delivery_not_completed_strict(instance),
             f"append={status} {body}")
 
     status, body = execute(instance, "EMAIL_SEND", email)
@@ -211,7 +219,7 @@ def delivery_event_provenance():
         return
     append_event(delivery2, "DELIVERED_BASIS")
     h.check("RW2-M02 caller-appended DELIVERED_BASIS without receipt does not complete HAND",
-            not delivery_completed_flag(instance2), "")
+            delivery_not_completed_strict(instance2), "")
     status, body = execute(instance2, "HAND", {"party_id": party})
     h.check("RW2-M02 DELIVERED_BASIS with receipt evidence completes HAND",
             status == 201 and body.get("completed") is True

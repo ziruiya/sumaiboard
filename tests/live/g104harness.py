@@ -10,13 +10,28 @@ import urllib.error
 import urllib.request
 import uuid
 
-BASE = "http://127.0.0.1:18299"
+import os
+
+# S5-H1 (COV08-M01): stack bindings are parameterised via env so a suite
+# can be rebound to an isolated stack; guard_environment() then proves
+# that the HTTP target, the app container and the SQL fixture target all
+# belong to that one stack. Defaults are the canonical g104test stack.
+BASE = os.environ.get("G104_BASE", "http://127.0.0.1:18299")
 G104 = "/api/rental/g104"
-APP_CONTAINER = "g104test-app"
-MYSQL_CONTAINER = "g104test-mysql"
-DB_NAME = "sb_g104"
-DB_USER = "sb_g104"
-DB_PASS = "g104test-password"
+APP_CONTAINER = os.environ.get("G104_APP_CONTAINER", "g104test-app")
+MYSQL_CONTAINER = os.environ.get("G104_MYSQL_CONTAINER", "g104test-mysql")
+DB_NAME = os.environ.get("G104_DB_NAME", "sb_g104")
+DB_USER = os.environ.get("G104_DB_USER", "sb_g104")
+DB_PASS = os.environ.get("G104_DB_PASS", "g104test-password")
+EXPECTED_DEPLOYMENT_ID = os.environ.get(
+    "G104_DEPLOYMENT_ID", "sumaiboard-g104test")
+
+# S5-H1 (COV08-M04): explicit timeouts. A call that does not finish in
+# time raises and the suite exits non-zero; it is never counted PASS.
+HTTP_TIMEOUT = 30
+SQL_TIMEOUT = 120
+DOCKER_TIMEOUT = 120
+THREAD_JOIN_TIMEOUT = 180
 
 FAILURES = []
 PASS_COUNT = 0
@@ -33,11 +48,15 @@ def check(name, condition, detail=""):
 
 
 def sql(statement, db=DB_NAME):
-    out = subprocess.run(
-        ["docker", "exec", MYSQL_CONTAINER, "mysql",
-         "--default-character-set=utf8mb4", f"-u{DB_USER}",
-         f"-p{DB_PASS}", db, "-N", "-e", statement],
-        capture_output=True, text=True)
+    try:
+        out = subprocess.run(
+            ["docker", "exec", MYSQL_CONTAINER, "mysql",
+             "--default-character-set=utf8mb4", f"-u{DB_USER}",
+             f"-p{DB_PASS}", db, "-N", "-e", statement],
+            capture_output=True, text=True, timeout=SQL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"sql timeout after {SQL_TIMEOUT}s :: {statement[:160]}")
     if out.returncode != 0:
         raise RuntimeError(f"sql failed: {out.stderr[:300]} :: {statement[:160]}")
     return out.stdout.strip()
@@ -47,21 +66,94 @@ def sql_escape(text):
     return str(text).replace("\\", "\\\\").replace("'", "\\'")
 
 
+def _run_timed(argv, timeout):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"command timed out after {timeout}s: {argv[:3]}")
+
+
+def _base_port():
+    m = re.search(r":(\d+)(?:/|$)", BASE)
+    assert m, f"cannot parse port from BASE={BASE!r}"
+    return int(m.group(1))
+
+
+def _container_http_binding(container, port):
+    """Evidence that `container` is the process serving HTTP on `port`:
+    a published port mapping, a --port in its command (host networking),
+    or its PUBLIC_ORIGIN pointing at that port."""
+    insp = _run_timed(["docker", "inspect", container], DOCKER_TIMEOUT)
+    assert insp.returncode == 0, f"docker inspect {container}: {insp.stderr[:200]}"
+    info = json.loads(insp.stdout)[0]
+    ports = (info.get("NetworkSettings") or {}).get("Ports") or {}
+    for _cport, bindings in ports.items():
+        for b in bindings or []:
+            if str(b.get("HostPort")) == str(port):
+                return f"published port {_cport} -> {port}"
+    cmd = info.get("Config") or {}
+    cmdline = " ".join(cmd.get("Cmd") or [])
+    args = info.get("Args")
+    if isinstance(args, list):
+        cmdline += " " + " ".join(str(a) for a in args)
+    elif isinstance(args, str):
+        cmdline += " " + args
+    if re.search(r"--port[= ]%d(\D|$)" % port, cmdline):
+        return "container command --port %d" % port
+    for e in cmd.get("Env") or []:
+        if e.startswith("PUBLIC_ORIGIN=") and e.split("=", 1)[1].rstrip("/").rsplit(":", 1)[-1] == str(port):
+            return "container PUBLIC_ORIGIN port %d" % port
+    return None
+
+
+def _compose_project(container):
+    insp = _run_timed(["docker", "inspect", container], DOCKER_TIMEOUT)
+    if insp.returncode != 0:
+        return None
+    labels = (json.loads(insp.stdout)[0].get("Config") or {}).get("Labels") or {}
+    return labels.get("com.docker.compose.project")
+
+
 def guard_environment():
-    out = subprocess.run(["docker", "exec", APP_CONTAINER, "printenv",
-                          "DEPLOYMENT_ID"], capture_output=True, text=True)
-    assert out.stdout.strip() == "sumaiboard-g104test", out.stdout
+    # S5-H1 (COV08-M01): the guard must prove that the HTTP target (BASE),
+    # the application container and the SQL fixture target are ONE stack.
+    # Any mismatch aborts the suite before a single check runs.
+    out = _run_timed(["docker", "exec", APP_CONTAINER, "printenv",
+                      "DEPLOYMENT_ID"], DOCKER_TIMEOUT)
+    assert out.stdout.strip() == EXPECTED_DEPLOYMENT_ID, (
+        f"app container DEPLOYMENT_ID={out.stdout.strip()!r} "
+        f"!= expected {EXPECTED_DEPLOYMENT_ID!r}")
     assert sql("SELECT DATABASE()") == DB_NAME
-    fake_env = subprocess.run(
+    port = _base_port()
+    binding = _container_http_binding(APP_CONTAINER, port)
+    assert binding, (
+        f"HTTP target {BASE} is not bound to app container "
+        f"{APP_CONTAINER}: no published port, --port command or "
+        f"PUBLIC_ORIGIN evidence for port {port}")
+    proj_app = _compose_project(APP_CONTAINER)
+    proj_sql = _compose_project(MYSQL_CONTAINER)
+    assert not (proj_app and proj_sql and proj_app != proj_sql), (
+        f"app container project {proj_app!r} != mysql container "
+        f"project {proj_sql!r}: HTTP and SQL targets are different stacks")
+    try:
+        with urllib.request.urlopen(BASE + "/api/health",
+                                    timeout=HTTP_TIMEOUT) as resp:
+            health = json.loads(resp.read().decode() or "{}")
+    except Exception as exc:
+        raise AssertionError(f"HTTP target {BASE} health check failed: {exc}")
+    assert health.get("db") == "ok", f"HTTP target {BASE} health: {health}"
+    fake_env = _run_timed(
         ["docker", "exec", APP_CONTAINER, "printenv", "FAKETIME"],
-        capture_output=True, text=True).stdout.strip()
-    app_date = subprocess.run(
+        DOCKER_TIMEOUT).stdout.strip()
+    app_date = _run_timed(
         ["docker", "exec", APP_CONTAINER, "date", "-u", "+%Y-%m-%d"],
-        capture_output=True, text=True).stdout.strip()
+        DOCKER_TIMEOUT).stdout.strip()
     assert fake_env and fake_env.startswith(app_date), (
         f"faketime NOT in effect: FAKETIME={fake_env!r} "
         f"app date={app_date!r}")
-    print(f"environment guard OK (DEPLOYMENT_ID=sumaiboard-g104test, faketime={fake_env})")
+    print(f"environment guard OK (DEPLOYMENT_ID={EXPECTED_DEPLOYMENT_ID}, "
+          f"http binding: {binding}, faketime={fake_env})")
 
 
 def wait_health(port=18299, seconds=180):
@@ -110,7 +202,7 @@ class Client:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with self.opener.open(req) as resp:
+            with self.opener.open(req, timeout=HTTP_TIMEOUT) as resp:
                 return resp.status, json.loads(resp.read().decode() or "null")
         except urllib.error.HTTPError as error:
             raw = error.read().decode()
@@ -171,6 +263,17 @@ def ex02_client():
     return client, user_id
 
 
+def require(name, condition, detail=""):
+    """COV09-M15: a failed fixture prerequisite is recorded as an
+    explicit FAIL (via check) and terminates the suite through
+    finish(), so the remaining checklist is never silently skipped
+    behind a bare assert traceback."""
+    if not condition:
+        check(name, False, detail)
+        finish()
+    return condition
+
+
 def blockers_of(body):
     detail = body.get("detail") if isinstance(body, dict) else None
     if isinstance(detail, dict):
@@ -205,7 +308,7 @@ def write_stored_file_physical(storage_key, content):
               "os.makedirs(os.path.dirname(p),exist_ok=True);"
               "open(p,'wb').write(base64.b64decode(%r))") % (storage_key, b64)
     out = subprocess.run(["docker", "exec", APP_CONTAINER, "python3", "-c", script],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
     assert out.returncode == 0, out.stderr[:300]
 
 
@@ -221,6 +324,61 @@ def make_stored_file(tag="file", content=b"%PDF-1.4 dummy\n", mime="application/
                     4, 'ACTIVE', 4, 4)""")
     write_stored_file_physical(key, content)
     return int(sql(f"SELECT id FROM stored_files WHERE storage_key='{sql_escape(key)}' LIMIT 1")), digest
+
+
+def read_stored_file_bytes(file_id):
+    """S5-H1 (COV08-M03): read back the ACTUAL physical bytes of a stored
+    file from the app container attachment storage. Returns
+    (storage_key, content_bytes) or (storage_key, None) when the physical
+    file is missing. This is deliberately distinct from metadata-only
+    fixtures (a stored_files row inserted by SQL without physical bytes):
+    those fail verification here, they do not pass it."""
+    import base64 as _b64
+    row = sql(f"SELECT storage_key FROM stored_files WHERE id={int(file_id)}")
+    assert row, f"stored_files row {file_id} not found"
+    key = row.split("\t")[0]
+    script = ("import base64,os,sys;"
+              "p=os.path.join('/app/attachments', %r);"
+              "sys.stdout.write(base64.b64encode(open(p,'rb').read()).decode())"
+              " if os.path.exists(p) else sys.exit(3)") % (key,)
+    out = subprocess.run(["docker", "exec", APP_CONTAINER, "python3", "-c", script],
+                         capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+    if out.returncode == 3:
+        return key, None
+    assert out.returncode == 0, out.stderr[:300]
+    return key, _b64.b64decode(out.stdout.strip())
+
+
+def verify_stored_file_bytes(file_id, expected_content=None):
+    """S5-H1 (COV08-M03): verify physical bytes against the stored_files
+    row (sha256 + size) and, when given, against expected content.
+    Returns (ok, detail). Deleted or tampered physical bytes -> ok=False."""
+    row = sql("SELECT sha256, size_bytes FROM stored_files "
+              f"WHERE id={int(file_id)}")
+    if not row:
+        return False, f"stored_files row {file_id} not found"
+    parts = row.split("\t")
+    want_sha, want_size = parts[0], int(parts[1])
+    _key, content = read_stored_file_bytes(file_id)
+    if content is None:
+        return False, f"file {file_id}: physical bytes missing in container storage"
+    got_sha = hashlib.sha256(content).hexdigest()
+    if got_sha != want_sha or len(content) != want_size:
+        return False, (f"file {file_id}: physical sha256={got_sha} size={len(content)} "
+                       f"!= stored row sha256={want_sha} size={want_size}")
+    if expected_content is not None and content != expected_content:
+        return False, f"file {file_id}: physical bytes differ from expected content"
+    return True, f"file {file_id}: physical bytes match stored sha256/size"
+
+
+def delete_stored_file_physical(storage_key):
+    """Test helper (COV08-M03 counter-example): remove the physical bytes
+    of a stored file inside the app container, leaving the DB row."""
+    script = ("import os;p=os.path.join('/app/attachments', %r);"
+              "os.path.exists(p) and os.remove(p)") % (storage_key,)
+    out = subprocess.run(["docker", "exec", APP_CONTAINER, "python3", "-c", script],
+                         capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+    assert out.returncode == 0, out.stderr[:300]
 
 
 def clone_row(table, template_id, overrides, where_clause):
@@ -294,6 +452,46 @@ def next_baseline_version(legal_class):
     return int(v) + 1
 
 
+def _items_signature(items):
+    sig = []
+    for it in items or []:
+        if isinstance(it, dict):
+            sig.append((str(it.get("item_key")),
+                        str(it.get("label")),
+                        str(it.get("item_kind") or "")))
+    return sorted(sig)
+
+
+def _baseline_equivalent(base_row, items, planned_from):
+    """COV08-M02 baseline equivalence: items, validity period."""
+    if _items_signature(base_row.get("items")) != _items_signature(items):
+        return False
+    if str(base_row.get("effective_from") or "")[:10] != str(planned_from)[:10]:
+        return False
+    eto = base_row.get("effective_to")
+    if eto and str(eto)[:10] < str(planned_from)[:10]:
+        return False
+    return True
+
+
+def _template_version_equivalent(vrow, base_id, items, planned_from):
+    """COV08-M02 template-binding equivalence: baseline binding, body
+    items and planned validity must all match the caller's request."""
+    lrefs = vrow.get("legal_source_refs") or {}
+    bid = lrefs.get("baseline_id") if isinstance(lrefs, dict) else None
+    if bid is None or int(bid) != int(base_id):
+        return False
+    body = vrow.get("body_definition") or {}
+    if _items_signature(body.get("items")) != _items_signature(items):
+        return False
+    if str(vrow.get("planned_from") or "")[:10] != str(planned_from)[:10]:
+        return False
+    pto = vrow.get("planned_to")
+    if pto and str(pto)[:10] < str(planned_from)[:10]:
+        return False
+    return True
+
+
 def ensure_active_template(manager, exec_c, doc_type, items=None, planned_from="2026-01-01"):
     """Ensure an active baseline + template + active template version for doc_type."""
     legal_class = LEGAL_CLASS_BY_DOC_TYPE[doc_type]
@@ -312,8 +510,14 @@ def ensure_active_template(manager, exec_c, doc_type, items=None, planned_from="
         ]
     s, bases = manager.call("GET", f"{G104}/baselines?legal_class={legal_class}&status=ACTIVE")
     assert s == 200, (s, bases)
-    if bases:
-        base_id = sorted(bases, key=lambda r: (r["version"], r["id"]))[-1]["id"]
+    # S5-H1 (COV08-M02): an ACTIVE baseline may be reused ONLY when it is
+    # equivalent to what the caller asked for: same baseline items
+    # (key/label/kind), same effective_from (validity start) and not
+    # expired at planned_from. A non-equivalent ACTIVE baseline is never
+    # silently reused; a fresh baseline is created instead.
+    equivalent = [b for b in bases if _baseline_equivalent(b, items, planned_from)]
+    if equivalent:
+        base_id = sorted(equivalent, key=lambda r: (r["version"], r["id"]))[-1]["id"]
     else:
         ver_num = next_baseline_version(legal_class)
         sb, base = manager.call("POST", f"{G104}/baselines", {
@@ -333,11 +537,14 @@ def ensure_active_template(manager, exec_c, doc_type, items=None, planned_from="
     for t in tpls:
         if t.get("default_version_id"):
             sv, vrow = manager.call("GET", f"{G104}/template-versions/{t['default_version_id']}")
-            if sv == 200 and vrow["status"] == "ACTIVE":
-                lrefs = vrow.get("legal_source_refs") or {}
-                bid = lrefs.get("baseline_id") if isinstance(lrefs, dict) else None
-                if bid is None or int(bid) == int(base_id):
-                    return base_id, t["id"], vrow["id"]
+            # S5-H1 (COV08-M02): template reuse requires strict equivalence:
+            # ACTIVE version, legal_source_refs.baseline_id present AND equal
+            # to the (equivalent) baseline, body items equal to the caller's
+            # items, and planned validity covering planned_from. A missing
+            # baseline binding (None) no longer passes.
+            if sv == 200 and vrow["status"] == "ACTIVE" and \
+                    _template_version_equivalent(vrow, base_id, items, planned_from):
+                return base_id, t["id"], vrow["id"]
 
     st, tmpl = manager.call("POST", f"{G104}/templates", {
         "document_type": doc_type,
