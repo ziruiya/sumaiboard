@@ -4,9 +4,15 @@ Covers RW3-M01 (contract-specific recipient role mapping), RW3-M02
 (trusted execution receipts), RW3-M03 (manual delivery verification),
 RW3-M04 (independent report required-item set).
 
-The isolated g104test stack registers a simulated executor for HAND and
-EMAIL_SEND only (env-gated, test deployment id only). PAPER_MAIL and
-MEDIA have no executor even in the test stack, which is what T01 uses.
+The simulated executor is a standalone test plugin
+(tests/live/g104_test_executor.py) for HAND and EMAIL_SEND only: the
+application loads it and calls its register_executors only when the
+dedicated env G104_TEST_EXECUTOR_PLUGIN points at that file (injection
+point in backend/domain_g104.py, near _register_startup_executors).
+Only the isolated g104test stack sets that env and mounts the plugin
+file read-only; the production image does not contain the tests tree.
+PAPER_MAIL and MEDIA have no executor even in the test stack, which is
+what T01 uses.
 """
 
 import json as _json
