@@ -449,8 +449,9 @@ print(f"stage3r7_book N05: PASS={h.PASS_COUNT} FAIL={len(h.FAILURES)}")
 
 # ===========================================================================
 # R7-N06 (S3-R6-02 / R6-M21-01-B part 2): a historical name with a
-# credible basis -- the root row verifiably records the contract's
-# real INITIAL conclusion event and states the pre-rename name --
+# credible basis -- the bound terms document explicitly states
+# the pre-rename name (R8 alignment; the event record alone is
+# not a name basis since the R7 adjudication) --
 # is judged CONSISTENTLY at registration, closure and gap
 # revalidation (the R6 candidate accepted it at registration only).
 # ===========================================================================
@@ -461,9 +462,16 @@ c6 = h.clone_contract("R7N06", owner_party_id=p6)
 h.sql(f"UPDATE management_contracts SET branch_id={b6}, "
       f"start_date='2025-04-01', end_date=NULL WHERE id={c6}")
 add_housing(b6, c6, p6, "2025-04-01", "6")
+# R8 fixture alignment (S3-R7-02): the R7 candidate proved this
+# name through the event-record leg, which the R7 signoff
+# adjudication REJECTED as name proof.  The proposition is
+# unchanged (a PROVEN historical name passes all three faces);
+# the proof basis is now a real one from the frozen source list:
+# the bound terms document explicitly states owner_name.
 tv6 = make_terms(c6, {"fee_amount": 50000, "business": "維持管理",
                       "special": "特約A", "conclusion_date": "2025-05-01",
-                      "owner_party_id": p6},
+                      "owner_party_id": p6,
+                      "owner_name": "R7N06旧名称"},
                  effective_from="2025-04-01", version=1)
 s_ev, ev6 = manager.call("POST", f"{G}/conclusion-events", {
     "contract_id": c6, "event_kind": "INITIAL", "source": "MANUAL",

@@ -1125,50 +1125,57 @@ def _verified_source_ref(db, row):
             return ref
         return None
     if ref.startswith(("HISTORICAL:", "MIGRATION:")):
-        return ref if _row_provenance_trusted(db, row) else None
+        # S3-R7-01 (R8; R7-01-A): the verified identity is the
+        # ACTUAL source record behind the ref, never the display
+        # ref string itself.  Two different migration records that
+        # merely share a label (e.g. both tagged HISTORICAL) are
+        # different facts; only rows tracing to one and the same
+        # legacy source record (its source identity key, falling
+        # back to the migration item itself) share an identity.
+        if not _row_provenance_trusted(db, row):
+            return None
+        item = _migration_item_for_row(db, row)
+        if item is None:
+            return None
+        ident = item["source_identity_key"] or item["source_record_key"]
+        if ident:
+            return (f"MIGSRC:{item['source_system']}:"
+                    f"{item['source_namespace']}:{ident}")
+        return f"MIGITEM:{int(item['id'])}"
     carry = re.fullmatch(r"CARRYOVER:([1-9][0-9]*):([1-9][0-9]*)", ref)
     if carry is not None:
-        if _row_provenance_trusted(db, row) \
-                and _carryover_source_row(db, row) is not None:
-            return ref
+        if _row_provenance_trusted(db, row):
+            src = _carryover_source_row(db, row)
+            if src is not None:
+                # The actual common source is the bound previous-
+                # year source ROW, not the ref label.
+                return f"CARRYOVER_SRC:{int(src['id'])}"
         return None
     return None
 
 
 def _entry_common_source_identity(db, entry, target_row):
-    """S3-R6-01 (R7; COV03-M07 residual R6-02-B): the common
+    """S3-R7-01 (R8; COV03-M07 residual R7-01-A): the common
     source identity criterion of the ENTRY non-lineage fallback,
-    in its two lawful forms:
+    in its ONE lawful form: both rows VERIFY against one and the
+    same ACTUAL source -- the same real conclusion event,
+    contract fact, migration source record or carryover source
+    row, resolved by _verified_source_ref to the source record's
+    own identity (never a shared display ref string).
 
-    * both rows VERIFY against one and the same actual source --
-      the same real conclusion event, contract fact, migration
-      record or carryover record, resolved by
-      _verified_source_ref (one-sided proof never suffices: the
-      target must prove the same source as the supplement); or
-    * the S3-R2-02 basis retained since R3: the supplement is a
-      registration-validated record -- the creation audit bound
-      to this very row id (the registration branch of
-      _row_provenance_trusted) proves it entered through the
-      validated registration path -- while the caller's
-      conjunction has already established that it matches the
-      target on ref string, contract, terms version, origin
-      attribution and original fact date.
-
-    A directly stored row with no registration audit and no
-    verifiable source satisfies neither form, whatever its
-    dates look like.
+    The R7 second form -- a SUCCEEDED g104.book_entries.create
+    audit on the supplement -- is DELETED per the R7 signoff
+    adjudication (REJECTED_AS_STANDALONE_PROOF): a successful
+    registration audit proves the operation happened; it does not
+    prove the supplement and the target denote one and the same
+    actual fact.  Field equality plus registration is a bypass,
+    not a source.  One-sided proof never suffices either: the
+    target must prove the same source as the supplement.
     """
     verified = _verified_source_ref(db, entry)
-    if verified is not None:
-        return verified == _verified_source_ref(db, target_row)
-    hit = db.execute(
-        """SELECT 1 FROM audit_events
-           WHERE action='g104.book_entries.create'
-             AND object_type='statutory_book_entries'
-             AND object_id=? AND result='SUCCEEDED' LIMIT 1""",
-        (int(entry["id"]),),
-    ).fetchone()
-    return hit is not None
+    if verified is None:
+        return False
+    return verified == _verified_source_ref(db, target_row)
 
 
 def _entry_lineage_rows(db, entry):
@@ -8394,10 +8401,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         entrustor name only when that name is itself PROVEN by
         the sources that prove an independent row's name: the
         bound terms document, a verified source confirmation,
-        the provenance-trusted inherited record, the point-in-
-        time party record, or the root row's own verified fact
-        record (a real conclusion event the row verifiably
-        records, per _row_records_verified_event).  Lineage
+        the provenance-trusted inherited record, or the point-
+        in-time party record.  (The root's own verified fact
+        record -- a real conclusion event -- is NOT a name
+        source: S3-R7-02 / R8 deleted that leg.)  Lineage
         membership proves the RELATIONSHIP only, never the
         root's content: a self-stated name with no such proof
         gains no authority by sitting at a lineage root, a name
@@ -8466,18 +8473,19 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         if _inheritance_proves(
                 root_sources, "\u59d4\u8a17\u8005\u540d", raw_name):
             return name
-        if _row_records_verified_event(db, root):
-            if root_sources.get("owner_name_stale"):
-                party_now = db.execute(
-                    "SELECT display_name FROM parties "
-                    "WHERE tenant_id=? AND id=?",
-                    (TENANT_ID, int(root["owner_party_id"])),
-                ).fetchone()
-                if party_now is not None and isinstance(
-                        party_now["display_name"], str) \
-                        and party_now["display_name"].strip() == name:
-                    return None
-            return name
+        # S3-R7-02 (R8; COV03-M08 residual R7-M21-01): the former
+        # event-record leg is DELETED per the R7 signoff
+        # adjudication (EVENT_RECORD_PRONG:
+        # REJECTED_AS_NAME_PROOF).  conclusion_events carries no
+        # frozen entrustor-name fact (verified against the actual
+        # schema: contract_id / event_kind / fact_at /
+        # fact_precision / terms_version_id / source / source_ref /
+        # equivalence_evidence / recorded_by -- no name field), so
+        # a real event's existence can prove the event's identity
+        # and time but never a name the event does not record.
+        # A root self-statement with no document, no verified
+        # confirmation, no trusted inheritance and no point-in-
+        # time party proof inherits nothing.
         return None
 
     def _expected_book_facts(db, branch_id, fy_row):

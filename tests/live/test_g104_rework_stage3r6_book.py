@@ -409,10 +409,18 @@ c4x = h.clone_contract("R6N04X", owner_party_id=p4x)
 h.sql(f"UPDATE management_contracts SET branch_id={b4x}, "
       f"start_date='2025-04-01', end_date=NULL WHERE id={c4x}")
 add_housing(b4x, c4x, p4x, "2025-04-01", "4x")
+# R8 fixture alignment (S3-R7-02): the positive half of this case
+# rested on the event-record leg (the row records a real CONCL
+# event, therefore its stated name is proven), which the R7
+# signoff adjudication REJECTED as name proof.  The stated name
+# IS the true historical name; the fixture now constructs the
+# real proof from the frozen source list -- the bound terms
+# document explicitly states owner_name.  Propositions unchanged.
 tv4x = make_terms(c4x, {"fee_amount": 50000, "business": "維持管理",
                         "special": "特約A",
                         "conclusion_date": "2025-05-01",
-                        "owner_party_id": p4x},
+                        "owner_party_id": p4x,
+                        "owner_name": "R6N04旧名称"},
                   effective_from="2025-04-01", version=1)
 s_ev, ev4x = manager.call("POST", f"{G}/conclusion-events", {
     "contract_id": c4x, "event_kind": "INITIAL", "source": "MANUAL",

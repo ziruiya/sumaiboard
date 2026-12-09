@@ -694,7 +694,7 @@ h.check("S3-R2-02 closure succeeds once the covered event's row is "
 # S3-R2-02 / 3b: mark_gap_supplemented ENTRY fallback -- the same ref
 # string is not enough; contract + terms + origin must all verify.
 # ===========================================================================
-def entry_gap_case(suffix, supp_snapshot, supp_items):
+def entry_gap_case(suffix, supp_snapshot, supp_items, lineage=False):
     bb = h.clone_branch(f"R3A02{suffix}")
     pp = h.clone_party(f"R3A02{suffix}")
     cc = h.clone_contract(f"R3A02{suffix}", owner_party_id=pp)
@@ -720,6 +720,18 @@ def entry_gap_case(suffix, supp_snapshot, supp_items):
             "terms_version_id": tv_s,
             "correction_reason": "R3検証用補記",
             "original_fact_date": "2025-06-01"}
+    if lineage:
+        # R8 fixture alignment (S3-R7-01): the unbound form of this
+        # GOOD case rested on field equality plus registration,
+        # which the R7 signoff adjudication ruled is a bypass, not
+        # a common source.  The proposition is unchanged (a
+        # supplement provably bound to the target's fact discharges
+        # the gap); the binding is now the product's genuine
+        # correction lineage -- an explicit target binding.
+        supp["entry_kind"] = "CORRECTION"
+        supp.pop("supplement_kind", None)
+        supp["corrects_entry_id"] = tid
+        supp["correction_event_ref"] = f"R3A-GAPEV{suffix}-{tag}"
     exec1.call("POST", f"{G}/book-entries/confirm", supp)
     s_s, entry = post_book(supp)
     assert s_s == 201, (s_s, entry)
@@ -739,7 +751,7 @@ h.check("S3-R2-02 mark-supplemented rejects a supplement whose ref "
         "target fact", s_m >= 400, f"{s_m} {m}")
 
 # GOOD: same ref string AND same contract, terms version and origin.
-s_m, m = entry_gap_case("Y", None, dict(FULL))
+s_m, m = entry_gap_case("Y", None, dict(FULL), lineage=True)
 h.check("S3-R2-02 mark-supplemented accepts a supplement provably "
         "bound to the same authoritative fact (same contract, terms "
         "version and origin)", s_m == 200
