@@ -414,9 +414,16 @@ REPORT_BASE_ITEMS = [
     {"item_key": "report.period", "label": "対象期間",
      "item_kind": "DOCUMENT_ITEM"},
 ]
+# S4A fixture alignment (Q5 / COV03-M13, propositions unchanged):
+# implemented items carry a fact reference to a real ACTIVE stored
+# evidence file; the NOT_IMPLEMENTED item carries its explanation.
+_RW3_EV_FILE_ID, _ = h.make_stored_file("rw3-report-evidence")
+RW3_EV_REF = f"stored_file:{_RW3_EV_FILE_ID}"
 IMPL_FULL = [
-    {"item": "management.inspection", "status": "IMPLEMENTED"},
-    {"item": "management.cleaning", "status": "NOT_IMPLEMENTED"},
+    {"item": "management.inspection", "status": "IMPLEMENTED",
+     "evidence_ref": RW3_EV_REF},
+    {"item": "management.cleaning", "status": "NOT_IMPLEMENTED",
+     "note": "対象設備なしのため未実施"},
 ]
 
 
@@ -448,8 +455,11 @@ def make_report(contract, party, impl_items, *, money=False, complaint=False):
             " approved_expenses, adjustment_amount, payable_amount,"
             " closing_available_balance, outstanding_expense_balance,"
             " calculation_snapshot, status)"
+            # S4A fixture alignment (M23-F1 / GPT Q6, proposition
+            # unchanged -- a real money fact derives the money item):
+            # the fact must now be a DETERMINED (FINALIZED) settlement.
             f" VALUES (1, '{code}', {contract}, '2026-06-01', 'REGULAR',"
-            " '2026-06-30', 0, 0, 0, 0, 0, 0, 0, 0, '{}', 'DRAFT')"
+            " '2026-06-30', 0, 0, 0, 0, 0, 0, 0, 0, '{}', 'FINALIZED')"
         )
     if complaint:
         s_c, cmp_row = manager.call("POST", "/api/rental/complaints", {
@@ -530,10 +540,14 @@ def report_required_set():
     # DONE alias and NOT_IMPLEMENTED.
     party, contract = clone_pair("RW3-R14", start_date="'2026-04-01'")
     inst = make_report(contract, party, [
-        {"item": "management.inspection", "status": "DONE"},
-        {"item": "management.cleaning", "status": "NOT_IMPLEMENTED"},
-        {"item": "management.money", "status": "IMPLEMENTED"},
-        {"item": "management.complaints", "status": "IMPLEMENTED"},
+        {"item": "management.inspection", "status": "DONE",
+         "evidence_ref": RW3_EV_REF},
+        {"item": "management.cleaning", "status": "NOT_IMPLEMENTED",
+         "note": "対象設備なしのため未実施"},
+        {"item": "management.money", "status": "IMPLEMENTED",
+         "evidence_ref": RW3_EV_REF},
+        {"item": "management.complaints", "status": "IMPLEMENTED",
+         "evidence_ref": RW3_EV_REF},
     ], money=True, complaint=True)
     body = report_valid(inst)
     h.check("T14 complete report with derived items is valid",

@@ -349,10 +349,16 @@ def required_item_set_validation():
     ]})
     h.check("RW2-M04 duplicated item cannot impersonate coverage",
             valid is False, f"valid={valid}")
+    # S4A fixture alignment (Q5 / COV03-M13, proposition unchanged):
+    # implemented items carry a fact reference to a real ACTIVE stored
+    # evidence file; the NOT_IMPLEMENTED item carries its explanation.
+    ev_id, _ = h.make_stored_file("rw2-report-evidence")
+    ev_ref = f"stored_file:{ev_id}"
     valid = report_validity({"implementation_items": [
-        {"item": "item1", "status": "IMPLEMENTED"},
-        {"item": "item2", "status": "NOT_IMPLEMENTED"},
-        {"item": "item3", "status": "DONE"},
+        {"item": "item1", "status": "IMPLEMENTED", "evidence_ref": ev_ref},
+        {"item": "item2", "status": "NOT_IMPLEMENTED",
+         "note": "対象設備なしのため未実施"},
+        {"item": "item3", "status": "DONE", "evidence_ref": ev_ref},
     ]})
     h.check("RW2-M04 identified items with allowed statuses validate report",
             valid is True, f"valid={valid}")

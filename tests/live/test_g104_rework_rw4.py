@@ -300,9 +300,16 @@ REPORT_BASE_ITEMS = [
     {"item_key": "report.period", "label": "対象期間",
      "item_kind": "DOCUMENT_ITEM"},
 ]
+# S4A fixture alignment (Q5 / COV03-M13, propositions unchanged):
+# implemented items carry a fact reference to a real ACTIVE stored
+# evidence file; the NOT_IMPLEMENTED item carries its explanation.
+_RW4_EV_FILE_ID, _ = h.make_stored_file("rw4-report-evidence")
+RW4_EV_REF = f"stored_file:{_RW4_EV_FILE_ID}"
 IMPL_FULL = [
-    {"item": "management.inspection", "status": "IMPLEMENTED"},
-    {"item": "management.cleaning", "status": "NOT_IMPLEMENTED"},
+    {"item": "management.inspection", "status": "IMPLEMENTED",
+     "evidence_ref": RW4_EV_REF},
+    {"item": "management.cleaning", "status": "NOT_IMPLEMENTED",
+     "note": "対象設備なしのため未実施"},
 ]
 
 

@@ -34,6 +34,12 @@ _, _, fin_rep_ver_id = h.ensure_active_template(manager, exec1, "FINAL_REPORT")
 _, _, expl_chg_ver_id = h.ensure_active_template(manager, exec1, "EXPLANATION_CHANGE")
 _, _, concl_chg_ver_id = h.ensure_active_template(manager, exec1, "CONCLUSION_CHANGE")
 
+# S4A fixture alignment (Q5, propositions unchanged): IMPLEMENTED/DONE
+# report items now require a valid fact reference; the suite's valid
+# reports reference one real ACTIVE stored evidence file.
+S4A_EV_FILE_ID, _ = h.make_stored_file("book-report-evidence")
+S4A_EV_REF = f"stored_file:{S4A_EV_FILE_ID}"
+
 # ---------------------------------------------------------------------------
 # 1. Fiscal years: create 2026 & 2027; overlapping/gap year rejected
 # ---------------------------------------------------------------------------
@@ -431,9 +437,9 @@ snap_ok = h.build_snapshot_for_baseline(
     # RW-3 fixture alignment: implementation_items now cover the
     # independently resolved required set (classified baseline items).
     extra={"implementation_items": [
-        {"item": "item1", "status": "DONE"},
-        {"item": "item2", "status": "DONE"},
-        {"item": "item3", "status": "DONE"},
+        {"item": "item1", "status": "DONE", "evidence_ref": S4A_EV_REF},
+        {"item": "item2", "status": "DONE", "evidence_ref": S4A_EV_REF},
+        {"item": "item3", "status": "DONE", "evidence_ref": S4A_EV_REF},
     ]},
 )
 rep_ok = h.create_and_issue_doc(
@@ -581,9 +587,9 @@ def _issue_deliver_explain_report(doc_type, v_id, cid, pid, ps, pe):
         manager, "STATUTORY_REPORT", title=f"{doc_type} ({ps}..{pe})",
         # RW-3 fixture alignment: cover the classified required set.
         extra={"implementation_items": [
-            {"item": "item1", "status": "DONE"},
-            {"item": "item2", "status": "DONE"},
-            {"item": "item3", "status": "DONE"},
+            {"item": "item1", "status": "DONE", "evidence_ref": S4A_EV_REF},
+            {"item": "item2", "status": "DONE", "evidence_ref": S4A_EV_REF},
+            {"item": "item3", "status": "DONE", "evidence_ref": S4A_EV_REF},
         ]},
     )
     inst = h.create_and_issue_doc(
@@ -780,10 +786,19 @@ _, det04_ok = exec1.call("POST", f"{h.G104}/report-exemptions/determine", {
 })
 fin_rep = _issue_deliver_explain_report("FINAL_REPORT", fin_rep_ver_id, c04, p04, "2026-11-01", "2026-11-30")
 _, rv_fin = manager.call("GET", f"{h.G104}/criteria/report-valid?instance_id={fin_rep['id']}")
-h.check("DC-04 renewal exemption NOT_EXEMPT when reports missing -> EXEMPT when continuous; FINAL_REPORT valid",
+# S4B alignment (Q1 ruling B, DC04_ALIGNMENT: AUTHORIZED): the report below
+# is issued/delivered/explained only AFTER the 2026-11-01 renewal (at the
+# 2026-11-30 faketime), so the frozen proposition is: late fulfillment
+# completes the existing report obligation (report-complete=true) but does
+# NOT retroactively create the exemption; the pre-renewal half
+# (NOT_EXEMPT when reports missing) is unchanged.
+_, rc04_full = manager.call(
+    "GET", f"{h.G104}/criteria/report-complete?contract_id={c04}&period_start=2025-11-01&period_end=2026-10-31")
+h.check("DC-04 (S4B aligned) renewal exemption NOT_EXEMPT when reports missing -> still NOT_EXEMPT when the report is completed only after renewal (late fulfillment completes the obligation, exemption not retroactively created); FINAL_REPORT valid",
         det04_miss["determination"] == "NOT_EXEMPT"
-        and det04_ok["determination"] == "EXEMPT"
+        and det04_ok["determination"] == "NOT_EXEMPT"
+        and rc04_full["complete"] is True
         and rv_fin["valid"] is True,
-        f"miss={det04_miss['determination']} ok={det04_ok['determination']} fin={rv_fin}")
+        f"miss={det04_miss['determination']} ok={det04_ok['determination']} rc={rc04_full} fin={rv_fin}")
 
 h.finish()

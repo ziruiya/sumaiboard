@@ -20,6 +20,15 @@ DONE_ITEMS = {"implementation_items": [
 ]}
 
 
+def _s4a_inject_done_refs():
+    # S4A fixture alignment (Q5, propositions unchanged): DONE items in
+    # the suite's valid reports carry a reference to a real ACTIVE
+    # stored evidence file.
+    ev_id, _ = h.make_stored_file("rw1-report-evidence")
+    for _it in DONE_ITEMS["implementation_items"]:
+        _it["evidence_ref"] = f"stored_file:{ev_id}"
+
+
 def unique_key(tag):
     return f"rw1-{tag}-{uuid.uuid4().hex}"
 
@@ -491,6 +500,7 @@ def receipt_source_hash_binding():
 
 if __name__ == "__main__":
     h.guard_environment()
+    _s4a_inject_done_refs()
     exec1 = h.guest()
     manager = h.demo(2)
 

@@ -4185,9 +4185,16 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if inst["document_type"] in ("PERIODIC_REPORT", "FINAL_REPORT"):
                 req, base_id, base_ver, derived, req_basis, req_err = \
                     _report_required_set(db, inst)
-                if req_err is not None:
+                if req_err is not None and "COV03-M12" not in req_err:
                     fail_issue(req_err)
-                required_set_payload = {
+                # COV03-M12 / D-BASE-N06 (S4A): a report whose period
+                # cannot be determined is issued WITHOUT a persisted
+                # required set and WITHOUT a required_set_hash binding
+                # (a rejected derivation must not be written into
+                # report_required_sets); _report_valid_check then
+                # resolves live, fails closed with the period reason,
+                # and the report can never be Valid.
+                required_set_payload = None if req_err is not None else {
                     "instance_id": int(instance_id),
                     "baseline_id": base_id,
                     "baseline_version": base_ver,
@@ -4195,8 +4202,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     "derived": sorted(derived),
                     "basis": req_basis,
                 }
-                required_set_payload["set_hash"] = _required_set_hash(
-                    instance_id, base_id, base_ver, req, derived, req_basis)
+                if required_set_payload is not None:
+                    required_set_payload["set_hash"] = _required_set_hash(
+                        instance_id, base_id, base_ver, req, derived,
+                        req_basis)
 
             package_manifest = {
                 "doc_number": doc_number,
@@ -10927,6 +10936,134 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     # ------------------------------------------------------------------
     # S10: Report periods, validity/completeness criteria, exemptions
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # S4A (Stage 4 package A): report-period / fact-reference predicates
+    # ------------------------------------------------------------------
+    def _report_period(srefs):
+        """COV03-M12: resolve subject_refs period_start/period_end.
+
+        Returns (p_start, p_end, error). The period must be present,
+        parseable as dates and non-inverted; anything else is an error
+        and no valid required set may be derived from it."""
+        if not isinstance(srefs, dict):
+            return None, None, (
+                "報告書の対象期間（subject_refs）が記録されていないため"
+                "必須項目集合を確定できません（COV03-M12）")
+        raw_s = srefs.get("period_start")
+        raw_e = srefs.get("period_end")
+        if (
+            raw_s is None or raw_e is None
+            or (isinstance(raw_s, str) and not raw_s.strip())
+            or (isinstance(raw_e, str) and not raw_e.strip())
+        ):
+            return None, None, (
+                "報告書の対象期間（period_start / period_end）が不足して"
+                "いるため必須項目集合を確定できません（COV03-M12）")
+        try:
+            p_start = _as_date(raw_s)
+            p_end = _as_date(raw_e)
+        except (ValueError, TypeError):
+            return None, None, (
+                "報告書の対象期間が解釈できないため必須項目集合を"
+                "確定できません（COV03-M12）")
+        if p_start is None or p_end is None:
+            return None, None, (
+                "報告書の対象期間が不足しているため必須項目集合を"
+                "確定できません（COV03-M12）")
+        if p_end < p_start:
+            return None, None, (
+                "報告書の対象期間が逆転しているため（period_end < "
+                "period_start）必須項目集合を確定できません（COV03-M12）")
+        return p_start, p_end, None
+
+    def _fee_accrual_effective(row):
+        """M23-F1 (Q6-B): the G1-03 fee_family A-counting rule in
+        predicate form (domain_g103.fee_family): a row counts unless
+        it is an as-yet-unapproved manual correction (accrual_kind
+        != ORIGINAL, approved_by NULL, idempotency_key 'manual:'
+        prefix). System-generated ORIGINAL / DIFFERENCE rows count
+        with approved_by=None; approved manual corrections count."""
+        return not (
+            row["accrual_kind"] != "ORIGINAL"
+            and row["approved_by"] is None
+            and str(row["idempotency_key"] or "").startswith("manual:")
+        )
+
+    _REPORT_REF_TOKEN = re.compile(
+        r"(stored_file|settlement|fee_accrual|complaint|"
+        r"document_instance|contract):(\d+)")
+
+    def _report_fact_ref_valid(db, inst, value, *, allow_contract=False):
+        """COV03-M13 / Q5: a basis / evidence reference is credible
+        only as a typed reference (<kind>:<id>) resolving to an
+        existing fact bound to THIS report's contract (or, for
+        stored_file, an ACTIVE stored evidence file of the tenant).
+        Free text alone never resolves (source-proof discipline: a
+        matching string is not an identity). Returns True on the
+        first token that resolves."""
+        if not isinstance(value, str) or not value.strip():
+            return False
+        contract_id = int(inst["management_contract_id"])
+        for kind, raw_id in _REPORT_REF_TOKEN.findall(value):
+            rid = int(raw_id)
+            if kind == "stored_file":
+                row = db.execute(
+                    """SELECT status FROM stored_files
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, rid),
+                ).fetchone()
+                if row is not None and row["status"] == "ACTIVE":
+                    return True
+            elif kind == "settlement":
+                row = db.execute(
+                    """SELECT management_contract_id FROM owner_settlements
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, rid),
+                ).fetchone()
+                if row is not None and \
+                        int(row["management_contract_id"]) == contract_id:
+                    return True
+            elif kind == "fee_accrual":
+                row = db.execute(
+                    """SELECT * FROM management_fee_accruals
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, rid),
+                ).fetchone()
+                if (
+                    row is not None
+                    and int(row["management_contract_id"]) == contract_id
+                    and _fee_accrual_effective(row)
+                ):
+                    return True
+            elif kind == "complaint":
+                row = db.execute(
+                    """SELECT management_contract_id FROM complaints
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, rid),
+                ).fetchone()
+                if (
+                    row is not None
+                    and row["management_contract_id"] is not None
+                    and int(row["management_contract_id"]) == contract_id
+                ):
+                    return True
+            elif kind == "document_instance":
+                row = db.execute(
+                    """SELECT management_contract_id FROM document_instances
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, rid),
+                ).fetchone()
+                if (
+                    row is not None
+                    and rid != int(inst["id"])
+                    and int(row["management_contract_id"]) == contract_id
+                ):
+                    return True
+            elif kind == "contract":
+                if allow_contract and rid == contract_id:
+                    return True
+        return False
+
     def _required_set_hash(instance_id, baseline_id, baseline_version,
                            required, derived, basis):
         """RW4-M03: integrity hash over the persisted required-set
@@ -10962,8 +11099,14 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         all judged NOT_APPLICABLE on known values yields a LEGAL empty
         set, with the determinations recorded in basis."""
         srefs = _parse_json(inst["subject_refs"], {})
-        p_start = _as_date(srefs.get("period_start")) if isinstance(srefs, dict) else None
-        p_end = _as_date(srefs.get("period_end")) if isinstance(srefs, dict) else None
+        # COV03-M12 (S4A): the report period must be present, parseable
+        # and non-inverted before ANY required set is derived; an
+        # undeterminable period fails closed with an error (and, per
+        # D-BASE-N06, no report_required_sets row may be persisted
+        # for such a report -- see the issuance path).
+        p_start, p_end, period_err = _report_period(srefs)
+        if period_err is not None:
+            return (set(), None, None, set(), {}, period_err)
         base = db.execute(
             """SELECT * FROM statutory_baselines
                WHERE tenant_id=? AND legal_class=? AND status='ACTIVE'
@@ -11033,19 +11176,33 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     "ため有効な必須項目集合を形成できません（RW4-M04）")
         derived = set()
         if p_start is not None and p_end is not None:
+            # M23-F1 (S4A, GPT Q6): only DETERMINED G1-03 money facts
+            # derive management.money. Settlements count only in
+            # status FINALIZED (DRAFT / SUBMITTED / APPROVED are not
+            # determined facts; FINALIZED is the terminal determined
+            # state of the G1-03 state machine). Fee accruals count
+            # under the G1-03 fee_family validity rule
+            # (_fee_accrual_effective): system-generated rows count
+            # with approved_by=None, unapproved manual corrections
+            # do not, approved manual corrections do.
             money = db.execute(
                 """SELECT 1 FROM owner_settlements
                    WHERE tenant_id=? AND management_contract_id=?
                      AND settlement_month>=? AND settlement_month<=?
-                   LIMIT 1""",
-                (TENANT_ID, inst["management_contract_id"], p_start, p_end),
-            ).fetchone() or db.execute(
-                """SELECT 1 FROM management_fee_accruals
-                   WHERE tenant_id=? AND management_contract_id=?
-                     AND period_month>=? AND period_month<=?
+                     AND status='FINALIZED'
                    LIMIT 1""",
                 (TENANT_ID, inst["management_contract_id"], p_start, p_end),
             ).fetchone()
+            if money is None:
+                fee_rows = db.execute(
+                    """SELECT * FROM management_fee_accruals
+                       WHERE tenant_id=? AND management_contract_id=?
+                         AND period_month>=? AND period_month<=?""",
+                    (TENANT_ID, inst["management_contract_id"],
+                     p_start, p_end),
+                ).fetchall()
+                if any(_fee_accrual_effective(r) for r in fee_rows):
+                    money = fee_rows[0]
             if money is not None:
                 derived.add(REPORT_DERIVED_MONEY_KEY)
             complaint_found = False
@@ -11233,7 +11390,37 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 )
             for key in sorted(required & set(submitted)):
                 item = submitted[key]
-                if item.get("status") == "NOT_APPLICABLE":
+                item_status = item.get("status")
+                if item_status == "NOT_IMPLEMENTED":
+                    # COV03-M13 (S4A): NOT_IMPLEMENTED requires a
+                    # non-blank explanation of the non-implementation.
+                    ni_note = (
+                        item.get("note")
+                        or item.get("ni_note")
+                        or item.get("explanation")
+                        or item.get("reason")
+                    )
+                    if not (isinstance(ni_note, str) and ni_note.strip()):
+                        reasons.append(
+                            f"項目 {key} の NOT_IMPLEMENTED に未実施の"
+                            "説明がありません（COV03-M13）"
+                        )
+                elif item_status in ("IMPLEMENTED", "DONE"):
+                    # Q5 (S4A): an implemented status needs a valid
+                    # reference to the corresponding implementation
+                    # fact; the display status alone is not evidence.
+                    impl_ref = (
+                        item.get("evidence_ref")
+                        or item.get("fact_ref")
+                        or item.get("basis_ref")
+                        or item.get("evidence")
+                    )
+                    if not _report_fact_ref_valid(db, inst, impl_ref):
+                        reasons.append(
+                            f"項目 {key} の {item_status} に実施事実への"
+                            "有効な根拠引用がありません（COV03-M13/Q5）"
+                        )
+                elif item_status == "NOT_APPLICABLE":
                     basis = (
                         item.get("na_basis")
                         or item.get("applicability_basis")
@@ -11250,13 +11437,35 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             f"項目 {key} は実在する業務事実と矛盾するため"
                             "NOT_APPLICABLE にできません（RW3-M04）"
                         )
+                    elif not _report_fact_ref_valid(
+                        db, inst, basis, allow_contract=True
+                    ):
+                        # COV03-M13 (S4A): the basis must point at a
+                        # verifiable applicability fact of this
+                        # contract/report; free text alone is not a
+                        # credible basis.
+                        reasons.append(
+                            f"項目 {key} の NOT_APPLICABLE の根拠が検証"
+                            "可能な適用性事実を指していません（COV03-M13）"
+                        )
 
         srefs = _parse_json(inst["subject_refs"], {})
-        p_start = srefs.get("period_start") if isinstance(srefs, dict) else None
-        p_end = srefs.get("period_end") if isinstance(srefs, dict) else None
-        gate_blockers = complaint_gate(
-            db, inst["management_contract_id"], p_start, p_end,
-        )
+        _p_start, _p_end, period_err = _report_period(srefs)
+        if period_err is not None:
+            # COV03-M12 (S4A): an undeterminable report period can
+            # never be Valid. The complaint gate is evaluated with
+            # its no-period semantics instead of raising on the
+            # unparseable raw values.
+            if period_err not in reasons:
+                reasons.append(period_err)
+            gate_blockers = complaint_gate(
+                db, inst["management_contract_id"], None, None,
+            )
+        else:
+            gate_blockers = complaint_gate(
+                db, inst["management_contract_id"],
+                srefs.get("period_start"), srefs.get("period_end"),
+            )
         reasons.extend(gate_blockers)
         return len(reasons) == 0, reasons
 
@@ -11275,6 +11484,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ).fetchall()
         intervals = []
         valid_ids = []
+        contributions = []
         for inst in rows:
             ok, _ = _report_valid_check(db, inst)
             if not ok:
@@ -11294,7 +11504,129 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             # never contributes coverage to the Complete predicate.
             if re_ > _add_years_date(rs, 1) - timedelta(days=1):
                 continue
+            c_start = max(rs, p_start)
+            c_end = min(re_, p_end)
+            intervals.append((c_start, c_end))
+            # COV03-M17 (S4A): record WHICH report contributed WHICH
+            # clipped interval, so consumers can distinguish the
+            # all-valid set from the actually-contributing set.
+            contributions.append({
+                "report_id": int(inst["id"]),
+                "period_start": rs.isoformat(),
+                "period_end": re_.isoformat(),
+                "contribution_start": c_start.isoformat(),
+                "contribution_end": c_end.isoformat(),
+            })
+        intervals.sort(key=lambda pair: (pair[0], pair[1]))
+        gaps = []
+        cursor = p_start
+        for iv_s, iv_e in intervals:
+            if iv_s > cursor:
+                gaps.append((cursor, iv_s - timedelta(days=1)))
+            if iv_e + timedelta(days=1) > cursor:
+                cursor = iv_e + timedelta(days=1)
+        if cursor <= p_end:
+            gaps.append((cursor, p_end))
+        covered = []
+        for iv_s, iv_e in intervals:
+            if covered and iv_s <= covered[-1][1] + timedelta(days=1):
+                if iv_e > covered[-1][1]:
+                    covered[-1] = (covered[-1][0], iv_e)
+            else:
+                covered.append((iv_s, iv_e))
+        return {
+            "complete": len(gaps) == 0,
+            "gaps": [
+                {"start": g[0].isoformat(), "end": g[1].isoformat()}
+                for g in gaps
+            ],
+            "valid_report_ids": valid_ids,
+            # COV03-M17 (S4A): the four-way distinction for consumers:
+            # all valid reports of the contract / the reports that
+            # actually contribute coverage to THIS period / their
+            # contribution intervals (per-report mapping + merged
+            # union) / the uncovered gap intervals (gaps, above).
+            "all_valid_report_ids": list(valid_ids),
+            "contributing_report_ids": [
+                c["report_id"] for c in contributions
+            ],
+            "contributions": contributions,
+            "covered_intervals": [
+                {"start": c[0].isoformat(), "end": c[1].isoformat()}
+                for c in covered
+            ],
+        }
+
+
+    # ------------------------------------------------------------------
+    # S4B (FIX-D-B, COV03-M14/M15/M16): report-exemption lifecycle.
+    # Q1 ruling B: eligibility is judged at the REAL renewal fact time,
+    # not at determination-record time and not at evaluation time.
+    # Q3 ruling B: zero-schema structured binding in basis_evidence.
+    # Q7: three-way invalidation, revalidated at consumption time.
+    # These helpers only CONSUME the Valid/Complete predicates
+    # (_report_valid_check / _explanation_and_delivery_at); they do
+    # not redefine them (package A owns those predicates).
+    # ------------------------------------------------------------------
+    def _s4b_parse_fact(value):
+        if value is None or isinstance(value, (datetime, date)):
+            return value
+        if isinstance(value, tuple):
+            return value
+        if isinstance(value, str):
+            try:
+                return _check_fact_time(value, "fact")
+            except Exception:
+                return None
+        return None
+
+    def _s4b_not_after(fact, cutoff):
+        parsed = _s4b_parse_fact(fact)
+        if parsed is None or cutoff is None:
+            return False
+        return _fact_not_after(parsed, cutoff)
+
+    def _s4b_valid_at_cutoff(db, inst, cutoff):
+        ok, _reasons = _report_valid_check(db, inst)
+        if not ok:
+            return False
+        return _explanation_and_delivery_at(
+            db, inst,
+            lambda fact: fact is not None and _s4b_not_after(fact, cutoff))
+
+    def _s4b_complete_at_cutoff(db, contract_id, period_start, period_end, cutoff):
+        p_start = _as_date(period_start)
+        p_end = _as_date(period_end)
+        rows = db.execute(
+            """SELECT * FROM document_instances
+               WHERE tenant_id=? AND management_contract_id=?
+                 AND document_type IN ('PERIODIC_REPORT', 'FINAL_REPORT')
+                 AND status='ISSUED'
+               ORDER BY id""",
+            (TENANT_ID, contract_id),
+        ).fetchall()
+        intervals = []
+        contributing = []
+        for inst in rows:
+            if not _s4b_valid_at_cutoff(db, inst, cutoff):
+                continue
+            srefs = _parse_json(inst["subject_refs"], {})
+            if not isinstance(srefs, dict):
+                continue
+            rs = _as_date(srefs.get("period_start"))
+            re_ = _as_date(srefs.get("period_end"))
+            if rs is None or re_ is None or re_ < rs:
+                continue
+            if re_ < p_start or rs > p_end:
+                continue
+            if re_ > _add_years_date(rs, 1) - timedelta(days=1):
+                continue
             intervals.append((max(rs, p_start), min(re_, p_end)))
+            contributing.append({
+                "instance_id": int(inst["id"]),
+                "period_start": rs.isoformat(),
+                "period_end": re_.isoformat(),
+            })
         intervals.sort(key=lambda pair: (pair[0], pair[1]))
         gaps = []
         cursor = p_start
@@ -11307,12 +11639,122 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             gaps.append((cursor, p_end))
         return {
             "complete": len(gaps) == 0,
-            "gaps": [
-                {"start": g[0].isoformat(), "end": g[1].isoformat()}
-                for g in gaps
-            ],
-            "valid_report_ids": valid_ids,
+            "gaps": [{"start": g[0].isoformat(), "end": g[1].isoformat()} for g in gaps],
+            "contributing_reports": contributing,
         }
+
+    def _s4b_renewal_cutoff(ce):
+        """The credible cutoff fact of a renewal event, or None when
+        its time cannot be determined at the recorded precision
+        (never fabricate a time-of-day)."""
+        prec = ce["fact_precision"]
+        if prec == "DATETIME":
+            parsed = _s4b_parse_fact(ce["fact_at"])
+            return parsed if isinstance(parsed, datetime) else None
+        if prec == "DATE":
+            return _event_fact_date(ce["fact_at"], prec)
+        return None
+
+    def _s4b_renewal_snapshot(ce):
+        prec = ce["fact_precision"]
+        if prec == "DATETIME":
+            parsed = _s4b_parse_fact(ce["fact_at"])
+            return parsed.isoformat() if isinstance(parsed, datetime) else None
+        if prec == "DATE":
+            d = _event_fact_date(ce["fact_at"], prec)
+            return d.isoformat() if d is not None else None
+        return None
+
+    def _s4b_binding_of(row):
+        raw = row["basis_evidence"]
+        if isinstance(raw, str) and raw.lstrip().startswith("{"):
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                return None
+            if isinstance(obj, dict) and obj.get("binding_kind") == "S4B_REPORT_EXEMPTION_V1":
+                return obj
+        return None
+
+    def _s4b_invalidation_of(row):
+        raw = row["invalidation_reason"]
+        if isinstance(raw, str) and raw.lstrip().startswith("{"):
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                return None
+            if isinstance(obj, dict) and isinstance(obj.get("s4b_invalidation"), dict):
+                return obj["s4b_invalidation"]
+        return None
+
+    def _s4b_exemption_covers(db, row, period_start, period_end):
+        """Consumption-time revalidation (M15/M16): an EXEMPT row
+        eliminates ONLY the specific obligation period fully inside
+        its system-derived applicable period, and only while its
+        bound facts still hold NOW: same real RENEWAL event (same
+        contract, kind, precision and fact time), and the bound
+        contributing reports still complete the window AT the
+        renewal cutoff. Manual invalidation is honoured by kind:
+        ORIGINAL_ERROR erases retroactively; EXPIRY_NATURAL /
+        FUTURE_REVOCATION only for periods ending before the
+        effective date; an unstructured legacy invalidation fails
+        closed. The original row is never mutated here."""
+        if row["determination"] != "EXEMPT":
+            return False
+        binding = _s4b_binding_of(row)
+        if binding is None:
+            return False
+        if row["invalidated_at"] is not None:
+            inv = _s4b_invalidation_of(row)
+            if inv is None:
+                return False
+            kind = inv.get("kind")
+            if kind == "ORIGINAL_ERROR":
+                return False
+            if kind in ("EXPIRY_NATURAL", "FUTURE_REVOCATION"):
+                eff = _s4b_parse_fact(inv.get("effective_at"))
+                if isinstance(eff, datetime):
+                    eff_date = _jst_date(eff)
+                elif type(eff) is date:
+                    eff_date = eff
+                else:
+                    return False
+                if not (period_end < eff_date):
+                    return False
+            else:
+                return False
+        win = binding.get("window") or {}
+        ws = _as_date(win.get("start"))
+        we = _as_date(win.get("end"))
+        if ws is None or we is None:
+            return False
+        if not (ws <= period_start and period_end <= we):
+            return False
+        ce_id = binding.get("renewal_event_id")
+        if not _is_int(ce_id):
+            return False
+        ce = db.execute(
+            "SELECT * FROM conclusion_events WHERE tenant_id=? AND id=?",
+            (TENANT_ID, ce_id),
+        ).fetchone()
+        if ce is None or int(ce["contract_id"]) != int(row["contract_id"]) \
+                or ce["event_kind"] != "RENEWAL":
+            return False
+        if binding.get("renewal_fact_precision") != ce["fact_precision"]:
+            return False
+        if binding.get("renewal_fact_at") != _s4b_renewal_snapshot(ce):
+            return False
+        cutoff = _s4b_renewal_cutoff(ce)
+        if cutoff is None:
+            return False
+        cov = _s4b_complete_at_cutoff(db, int(row["contract_id"]), ws, we, cutoff)
+        if not cov["complete"]:
+            return False
+        bound_ids = {c.get("instance_id") for c in (binding.get("contributing_reports") or [])}
+        cur_ids = {c["instance_id"] for c in cov["contributing_reports"]}
+        if not bound_ids.issubset(cur_ids):
+            return False
+        return True
 
     @router.get("/reports/periods", dependencies=[Depends(g104_read)])
     def get_report_periods(contract_id: Optional[int] = None,
@@ -11401,7 +11843,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     @router.post("/report-exemptions/determine", status_code=201)
     def determine_report_exemption(payload: dict, actor=Depends(executive)):
         values = body_of(
-            payload, ("contract_id", "applicable_period", "basis_evidence"),
+            payload, ("contract_id", "applicable_period", "basis_evidence",
+                      "corrects_exemption_id"),
             required=("contract_id", "basis_evidence"),
         )
         if not _is_int(values["contract_id"]):
@@ -11409,11 +11852,42 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         _check_str(values["basis_evidence"], "basis_evidence", 10000)
         if values.get("applicable_period") is not None:
             _check_str(values["applicable_period"], "applicable_period", 64)
+        if values.get("corrects_exemption_id") is not None and not _is_int(
+                values["corrects_exemption_id"]):
+            invalid("corrects_exemption_id は整数で指定してください")
 
         def operation(db):
             cid = values["contract_id"]
             get(db, "management_contracts", cid)
             fail_reasons = []
+            # S4B (Q3 ruling B): structured binding, zero schema. The
+            # stored basis_evidence is a machine-parseable JSON binding
+            # (real same-contract RENEWAL event id, the reports that
+            # actually participated, the conditions applied); the
+            # caller's free text is preserved inside it, never parsed
+            # back out of natural language.
+            binding = {
+                "binding_kind": "S4B_REPORT_EXEMPTION_V1",
+                "caller_basis_evidence": values["basis_evidence"],
+                "renewal_event_id": None,
+                "renewal_fact_precision": None,
+                "renewal_fact_at": None,
+                "renewal_fact_date": None,
+                "window": None,
+                "contributing_reports": [],
+                "conditions": {},
+                "corrects_exemption_id": values.get("corrects_exemption_id"),
+            }
+            derived_period = None
+
+            if values.get("corrects_exemption_id") is not None:
+                orig = db.execute(
+                    """SELECT * FROM report_exemption_determinations
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, values["corrects_exemption_id"]),
+                ).fetchone()
+                if orig is None or int(orig["contract_id"]) != int(cid):
+                    invalid("corrects_exemption_id が対象契約の判定を指していません")
 
             renewal_ce = db.execute(
                 """SELECT * FROM conclusion_events
@@ -11424,14 +11898,37 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             if renewal_ce is None:
                 fail_reasons.append("更新締結事実（RENEWAL conclusion_event）が存在しません")
             else:
+                binding["renewal_event_id"] = int(renewal_ce["id"])
+                binding["renewal_fact_precision"] = renewal_ce["fact_precision"]
+                binding["renewal_fact_at"] = _s4b_renewal_snapshot(renewal_ce)
                 renewal_date = _event_fact_date(renewal_ce["fact_at"], renewal_ce["fact_precision"])
+                binding["renewal_fact_date"] = renewal_date.isoformat() if renewal_date else None
                 win_start = _add_years_date(renewal_date, -1)
                 win_end = renewal_date - timedelta(days=1)
-                cov = _report_complete_check(db, cid, win_start, win_end)
-                if not cov["complete"]:
+                derived_period = f"{win_start.isoformat()}..{win_end.isoformat()}"
+                binding["window"] = {"start": win_start.isoformat(), "end": win_end.isoformat()}
+                # S4B (Q1 ruling B): eligibility is judged at the REAL
+                # renewal fact time. A report counts only if its
+                # delivery+explanation actually completed no later
+                # than the renewal fact (precision-aware: a DATE
+                # renewal cannot prove same-day order). Late
+                # fulfillment may complete the report obligation
+                # itself, but never retroactively creates eligibility.
+                cutoff = _s4b_renewal_cutoff(renewal_ce)
+                if cutoff is None:
                     fail_reasons.append(
-                        f"更新前1年間（{win_start}〜{win_end}）の連続報告書が未完了です"
-                    )
+                        "更新事実の時刻精度が不明のため、更新時点の免除資格を証明できません（S4B-M14）")
+                    binding["conditions"]["coverage_complete_at_renewal"] = False
+                else:
+                    cov = _s4b_complete_at_cutoff(db, cid, win_start, win_end, cutoff)
+                    binding["contributing_reports"] = cov["contributing_reports"]
+                    binding["conditions"]["coverage_complete_at_renewal"] = cov["complete"]
+                    binding["conditions"]["coverage_gaps_at_renewal"] = cov["gaps"]
+                    if not cov["complete"]:
+                        fail_reasons.append(
+                            f"更新時点までに交付＋説明が完了した報告書で"
+                            f"更新前1年間（{win_start}〜{win_end}）を連続カバーできていません"
+                        )
 
             pending_reports = db.execute(
                 """SELECT id, status FROM document_instances
@@ -11456,24 +11953,32 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         fail_reasons.append(
                             f"訂正中（CORRECTED）の報告書（id={pr['id']}）の後続発行が未完了です"
                         )
+            binding["conditions"]["no_pending_reports"] = not any(
+                "未発行" in r or "訂正中" in r for r in fail_reasons)
 
-            if fail_reasons:
-                determination = "NOT_EXEMPT"
-                stored_basis = (
-                    f"{values['basis_evidence']} "
-                    f"[NOT_EXEMPT: {'; '.join(fail_reasons)}]"
-                )
-            else:
-                determination = "EXEMPT"
-                stored_basis = values["basis_evidence"]
+            determination = "NOT_EXEMPT" if fail_reasons else "EXEMPT"
+            binding["determination"] = determination
+            binding["fail_reasons"] = fail_reasons
+            # S4B (Q3): applicable_period is DERIVED from the renewal
+            # fact by the system. A caller-supplied period that
+            # disagrees is overridden by the derived value and the
+            # override is left on record in the binding.
+            binding["caller_applicable_period"] = values.get("applicable_period")
+            binding["applicable_period"] = derived_period
+            binding["applicable_period_overridden"] = bool(
+                derived_period is not None
+                and values.get("applicable_period") is not None
+                and values.get("applicable_period") != derived_period)
+            stored_period = derived_period if derived_period is not None \
+                else values.get("applicable_period")
 
             row_id = insert(db, actor, "report_exemption_determinations", dict(
                 contract_id=cid,
                 determination=determination,
-                basis_evidence=stored_basis,
+                basis_evidence=canonical_json(binding),
                 determined_by=actor.user_id,
                 determined_at=_now_utc(),
-                applicable_period=values.get("applicable_period"),
+                applicable_period=stored_period,
             ))
             audit104(
                 db, actor, "g104.report_exemptions.determine",
@@ -11488,18 +11993,59 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def invalidate_report_exemption(exemption_id: int, payload: dict,
                                     actor=Depends(manager)):
         values = body_of(
-            payload, ("invalidation_reason", "reason"),
+            payload, ("invalidation_reason", "reason", "invalidation_kind",
+                      "end_kind", "classification", "effective_at"),
         )
         reason = values.get("invalidation_reason") or values.get("reason")
         _check_str(reason, "invalidation_reason", 10000)
+        # S4B (Q7 three-way classification): ORIGINAL_ERROR /
+        # EXPIRY_NATURAL / FUTURE_REVOCATION. Default when the caller
+        # does not classify: FUTURE_REVOCATION effective at the
+        # invalidation instant (never retroactive by default).
+        kind = (values.get("invalidation_kind") or values.get("end_kind")
+                or values.get("classification") or "FUTURE_REVOCATION")
+        if kind not in ("ORIGINAL_ERROR", "EXPIRY_NATURAL", "FUTURE_REVOCATION"):
+            invalid("invalidation_kind が正しくありません（ORIGINAL_ERROR / EXPIRY_NATURAL / FUTURE_REVOCATION）")
+        eff_raw = values.get("effective_at")
 
         def operation(db):
             row = get(db, "report_exemption_determinations", exemption_id, lock=True)
             if row["invalidated_at"] is not None:
                 conflict("この報告書免除判定は既に失効しています")
+            now = _now_utc()
+            if eff_raw is not None:
+                eff = _check_fact_time(eff_raw, "effective_at")
+                eff_iso = eff.isoformat() if eff is not None else None
+            elif kind == "EXPIRY_NATURAL":
+                # Natural expiry takes effect the day after the
+                # derived applicable period ends.
+                eff_iso = None
+                ap = row["applicable_period"] or ""
+                m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})", ap.strip())
+                if m:
+                    eff_iso = (_as_date(m.group(2)) + timedelta(days=1)).isoformat()
+                else:
+                    eff_iso = now.date().isoformat()
+            elif kind == "ORIGINAL_ERROR":
+                binding = _s4b_binding_of(row)
+                eff_iso = (binding or {}).get("renewal_fact_at") or now.isoformat()
+            else:
+                eff_iso = now.isoformat()
+            # The original determination row and its basis are kept;
+            # only invalidated_at / invalidation_reason are written,
+            # the latter as a structured, parseable record.
+            stored_reason = canonical_json({
+                "s4b_invalidation": {
+                    "kind": kind,
+                    "reason": reason,
+                    "effective_at": eff_iso,
+                    "invalidated_at": now.isoformat(),
+                },
+                "reason_text": reason,
+            })
             update(db, actor, "report_exemption_determinations", row, dict(
-                invalidated_at=_now_utc(),
-                invalidation_reason=reason,
+                invalidated_at=now,
+                invalidation_reason=stored_reason,
             ))
             audit104(
                 db, actor, "g104.report_exemptions.invalidate",
@@ -13206,6 +13752,50 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("contract_id は整数で指定してください")
 
         def operation(db):
+            today = _today_jst()
+
+            # --- COV04-M14: a filtered contract that does not exist is an
+            # explicit NOT_FOUND, never a silent no-gap result.
+            filter_contract = None
+            if filter_cid is not None:
+                filter_contract = db.execute(
+                    """SELECT * FROM management_contracts
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, filter_cid),
+                ).fetchone()
+                if filter_contract is None:
+                    audit104(
+                        db, actor, "g104.reconcile.obligations",
+                        "conclusion_events", filter_cid,
+                        ref="checked=0:gaps=0:not_found=1",
+                    )
+                    return {
+                        "checked": 0,
+                        "contracts_checked": 0,
+                        "gaps": [],
+                        "status": "NOT_FOUND",
+                        "contract_id": filter_cid,
+                        "contract_results": [{
+                            "contract_id": filter_cid,
+                            "status": "NOT_FOUND",
+                            "gaps": 0,
+                        }],
+                    }
+
+            # --- COV04-M11: the reconciliation population is enumerated
+            # independently from management_contracts (plus applicability
+            # facts below), NOT from conclusion_events alone.  A contract
+            # with no events at all is therefore still reconciled.
+            if filter_cid is not None:
+                contract_rows = [filter_contract]
+            else:
+                contract_rows = db.execute(
+                    """SELECT * FROM management_contracts
+                       WHERE tenant_id=? ORDER BY id""",
+                    (TENANT_ID,),
+                ).fetchall()
+            contracts_by_id = {int(r["id"]): r for r in contract_rows}
+
             clauses = ["tenant_id=?"]
             args = [TENANT_ID]
             if filter_cid is not None:
@@ -13217,76 +13807,273 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     ORDER BY contract_id, fact_at, id""",
                 tuple(args),
             ).fetchall()
+            events_by_contract = {}
+            for ce in events:
+                events_by_contract.setdefault(int(ce["contract_id"]), []).append(ce)
+            # Orphan events (contract row gone) keep their previous
+            # event-level checks; they cannot derive contract facts.
+            population = sorted(set(contracts_by_id) | set(events_by_contract))
 
             gaps = []
+            applicable_by_contract = {cid: False for cid in population}
+            gap_count_by_contract = {cid: 0 for cid in population}
+
+            def add_gap(cid, gap):
+                gaps.append(gap)
+                gap_count_by_contract[cid] += 1
+                applicable_by_contract[cid] = True
+
             earliest_by_contract = {}
-            for ce in events:
-                cid = int(ce["contract_id"])
-                ce_id = int(ce["id"])
-                ce_date = _event_fact_date(ce["fact_at"], ce["fact_precision"])
-                if cid not in earliest_by_contract or ce_date < earliest_by_contract[cid]:
-                    earliest_by_contract[cid] = ce_date
+            for cid in population:
+                contract = contracts_by_id.get(cid)
+                c_events = events_by_contract.get(cid, [])
+                if c_events:
+                    applicable_by_contract[cid] = True
+                for ce in c_events:
+                    ce_date = _event_fact_date(ce["fact_at"], ce["fact_precision"])
+                    if cid not in earliest_by_contract or ce_date < earliest_by_contract[cid]:
+                        earliest_by_contract[cid] = ce_date
 
-                duty = _check_conclusion_duty(db, ce_id)
-                if not duty["exists"]:
-                    gaps.append({
-                        "kind": "MISSING_CONCLUSION_INSTANCE",
-                        "contract_id": cid,
-                        "conclusion_event_id": ce_id,
-                        "event_kind": ce["event_kind"],
-                    })
-                elif not duty["issued"]:
-                    gaps.append({
-                        "kind": "UNISSUED_CONCLUSION_INSTANCE",
-                        "contract_id": cid,
-                        "conclusion_event_id": ce_id,
-                        "event_kind": ce["event_kind"],
-                    })
-                elif not duty["delivered"]:
-                    gaps.append({
-                        "kind": "UNDELIVERED_CONCLUSION_INSTANCE",
-                        "contract_id": cid,
-                        "conclusion_event_id": ce_id,
-                        "event_kind": ce["event_kind"],
-                    })
+                # COV04-M11: a commenced contract with no INITIAL event of
+                # its own has an explicit, identifiable gap.  Events of
+                # other contracts are never counted here (events are
+                # grouped strictly by their own contract_id above).
+                if contract is not None and not any(
+                        ce["event_kind"] == "INITIAL" for ce in c_events):
+                    c_start = _as_date(contract["start_date"])
+                    if c_start is None or c_start <= today:
+                        add_gap(cid, {
+                            "kind": "MISSING_INITIAL_CONCLUSION",
+                            "contract_id": cid,
+                            "event_kind": "INITIAL",
+                        })
 
-                if ce["event_kind"] == "INITIAL":
-                    expl_res = _check_expl_compliant(db, cid, ce_id)
-                    if not expl_res["compliant"]:
-                        gaps.append({
-                            "kind": "EXPLANATION_NON_COMPLIANT",
+                for ce in c_events:
+                    ce_id = int(ce["id"])
+                    duty = _check_conclusion_duty(db, ce_id)
+                    if not duty["exists"]:
+                        add_gap(cid, {
+                            "kind": "MISSING_CONCLUSION_INSTANCE",
+                            "contract_id": cid,
+                            "conclusion_event_id": ce_id,
+                            "event_kind": ce["event_kind"],
+                        })
+                    elif not duty["issued"]:
+                        add_gap(cid, {
+                            "kind": "UNISSUED_CONCLUSION_INSTANCE",
+                            "contract_id": cid,
+                            "conclusion_event_id": ce_id,
+                            "event_kind": ce["event_kind"],
+                        })
+                    elif not duty["delivered"]:
+                        add_gap(cid, {
+                            "kind": "UNDELIVERED_CONCLUSION_INSTANCE",
                             "contract_id": cid,
                             "conclusion_event_id": ce_id,
                             "event_kind": ce["event_kind"],
                         })
 
-            today = _today_jst()
-            for cid, start_d in sorted(earliest_by_contract.items()):
-                if _add_years_date(start_d, 1) > today:
+                    if ce["event_kind"] == "INITIAL":
+                        expl_res = _check_expl_compliant(db, cid, ce_id)
+                        if not expl_res["compliant"]:
+                            add_gap(cid, {
+                                "kind": "EXPLANATION_NON_COMPLIANT",
+                                "contract_id": cid,
+                                "conclusion_event_id": ce_id,
+                                "event_kind": ce["event_kind"],
+                            })
+                    elif ce["event_kind"] == "CHANGE" and contract is not None:
+                        # COV04-M12: CHANGE events are checked for the
+                        # change-explanation duty through the SAME
+                        # _check_expl_compliant predicate used for INITIAL
+                        # (its branch C already consumes a lawful NONE:
+                        # same amendment_ref, executive-confirmed chain).
+                        # No separate Valid/EXEMPT predicate is written here.
+                        expl_res = _check_expl_compliant(db, cid, ce_id)
+                        if not expl_res["compliant"]:
+                            det_rows = db.execute(
+                                """SELECT * FROM applicability_determinations
+                                   WHERE tenant_id=? AND contract_id=?
+                                     AND duty_kind='EXPLANATION_CHANGE'
+                                     AND status='ACTIVE'
+                                   ORDER BY id DESC""",
+                                (TENANT_ID, cid),
+                            ).fetchall()
+                            matching = []
+                            for det in det_rows:
+                                try:
+                                    basis_obj = _parse_json(det["basis"], {})
+                                except ValueError:
+                                    continue
+                                if (isinstance(basis_obj, dict)
+                                        and ce["source_ref"]
+                                        and basis_obj.get("amendment_ref") == ce["source_ref"]):
+                                    matching.append((det, basis_obj))
+                            if not matching:
+                                add_gap(cid, {
+                                    "kind": "CHANGE_DETERMINATION_MISSING",
+                                    "contract_id": cid,
+                                    "conclusion_event_id": ce_id,
+                                    "event_kind": ce["event_kind"],
+                                })
+                            elif any(det["conclusion"] == "NONE"
+                                     for det, _ in matching):
+                                add_gap(cid, {
+                                    "kind": "EXPLANATION_NON_COMPLIANT",
+                                    "contract_id": cid,
+                                    "conclusion_event_id": ce_id,
+                                    "event_kind": ce["event_kind"],
+                                    "reason_code": "NONE_NOT_CONFIRMED_OR_UNTRUSTED",
+                                })
+                            else:
+                                add_gap(cid, {
+                                    "kind": "EXPLANATION_NON_COMPLIANT",
+                                    "contract_id": cid,
+                                    "conclusion_event_id": ce_id,
+                                    "event_kind": ce["event_kind"],
+                                })
+
+            # --- COV04-M13: annual + final-report obligations derived from
+            # the contract's own start (earliest conclusion fact, else the
+            # contract start_date) using report_periods (spec 10.7
+            # anniversary algorithm) and the contract lifecycle facts.
+            for cid in population:
+                contract = contracts_by_id.get(cid)
+                if cid in earliest_by_contract:
+                    start_d = earliest_by_contract[cid]
+                elif contract is not None:
+                    start_d = _as_date(contract["start_date"])
+                else:
+                    start_d = None
+                if start_d is None:
                     continue
-                exempt_row = db.execute(
-                    """SELECT id FROM report_exemption_determinations
-                       WHERE tenant_id=? AND contract_id=?
-                         AND determination='EXEMPT'
-                         AND invalidated_at IS NULL
-                       ORDER BY id DESC LIMIT 1""",
-                    (TENANT_ID, cid),
-                ).fetchone()
-                if exempt_row is not None:
+
+                # Termination facts (Q4): carrier is management_contracts
+                # end_date/status.  A scheduled end_date on an ACTIVE
+                # contract is NOT a termination; ENDED/CANCELLED with a
+                # past end_date is a confirmed termination; ENDED/CANCELLED
+                # without an end_date is uncertain and must not be presumed.
+                term_d = None
+                uncertain_term = False
+                if contract is not None:
+                    c_status = contract["status"]
+                    c_end = _as_date(contract["end_date"])
+                    if c_status in ("ENDED", "CANCELLED"):
+                        if c_end is not None and c_end <= today:
+                            term_d = c_end
+                        elif c_end is None:
+                            uncertain_term = True
+                if uncertain_term:
+                    add_gap(cid, {
+                        "kind": "TERMINATION_DATE_UNCERTAIN",
+                        "contract_id": cid,
+                    })
                     continue
-                years_elapsed = max(1, (today.year - start_d.year) + 1)
-                for p_s, p_e in report_periods(start_d, years_elapsed):
-                    if p_e >= today:
-                        break
-                    cov = _report_complete_check(db, cid, p_s, p_e)
-                    if not cov["complete"]:
-                        gaps.append({
-                            "kind": "REPORT_COVERAGE_GAP",
+
+                if _add_years_date(start_d, 1) <= today or term_d is not None:
+                    # S4B (M15/M16): exemption consumption is per-period
+                    # and revalidated at consumption time via
+                    # _s4b_exemption_covers -- an EXEMPT determination
+                    # eliminates ONLY the specific obligation period
+                    # inside its own derived applicable period whose
+                    # bound facts still hold; it never skips the whole
+                    # contract (integration resolution: package C loop
+                    # structure with package B consumption semantics).
+                    exempt_rows = db.execute(
+                        """SELECT * FROM report_exemption_determinations
+                           WHERE tenant_id=? AND contract_id=?
+                             AND determination='EXEMPT'
+                           ORDER BY id""",
+                        (TENANT_ID, cid),
+                    ).fetchall()
+                    idx = 1
+                    while idx <= 100:
+                        p_s, p_e = report_periods(start_d, idx)[-1]
+                        if p_e >= today:
+                            break
+                        if term_d is not None and (p_s > term_d or p_e > term_d):
+                            break
+                        applicable_by_contract[cid] = True
+                        cov = _report_complete_check(db, cid, p_s, p_e)
+                        if not cov["complete"]:
+                            if any(_s4b_exemption_covers(db, r, p_s, p_e)
+                                   for r in exempt_rows):
+                                idx += 1
+                                continue
+                            add_gap(cid, {
+                                "kind": "REPORT_COVERAGE_GAP",
+                                "contract_id": cid,
+                                "period_start": p_s.isoformat(),
+                                "period_end": p_e.isoformat(),
+                                "gaps": cov["gaps"],
+                            })
+                        idx += 1
+
+                if term_d is not None:
+                    # Final-report obligation, derived here as an
+                    # identifiable gap (Q4: no separate generator, no new
+                    # event kind).  The final period is the anniversary
+                    # period containing the termination date.
+                    applicable_by_contract[cid] = True
+                    f_start = start_d
+                    idx = 1
+                    while idx <= 100:
+                        p_s, p_e = report_periods(start_d, idx)[-1]
+                        if p_s <= term_d <= p_e or p_s > term_d:
+                            f_start = p_s
+                            break
+                        idx += 1
+                    if f_start > term_d:
+                        f_start = start_d
+                    covered = False
+                    fin_rows = db.execute(
+                        """SELECT * FROM document_instances
+                           WHERE tenant_id=? AND management_contract_id=?
+                             AND document_type='FINAL_REPORT'
+                             AND status='ISSUED'
+                           ORDER BY id""",
+                        (TENANT_ID, cid),
+                    ).fetchall()
+                    for inst in fin_rows:
+                        ok, _ = _report_valid_check(db, inst)
+                        if not ok:
+                            continue
+                        srefs = _parse_json(inst["subject_refs"], {})
+                        if not isinstance(srefs, dict):
+                            continue
+                        rs = _as_date(srefs.get("period_start"))
+                        re_ = _as_date(srefs.get("period_end"))
+                        if rs is None or re_ is None:
+                            continue
+                        if rs <= f_start and re_ >= term_d:
+                            covered = True
+                            break
+                    if not covered:
+                        add_gap(cid, {
+                            "kind": "MISSING_FINAL_REPORT",
                             "contract_id": cid,
-                            "period_start": p_s.isoformat(),
-                            "period_end": p_e.isoformat(),
-                            "gaps": cov["gaps"],
+                            "period_start": f_start.isoformat(),
+                            "period_end": term_d.isoformat(),
+                            "termination_date": term_d.isoformat(),
                         })
+
+            contract_results = []
+            for cid in population:
+                if gap_count_by_contract[cid] > 0:
+                    c_status = "GAPS_FOUND"
+                elif not applicable_by_contract[cid]:
+                    c_status = "NOT_APPLICABLE"
+                else:
+                    c_status = "OK"
+                contract_results.append({
+                    "contract_id": cid,
+                    "status": c_status,
+                    "gaps": gap_count_by_contract[cid],
+                })
+            if filter_cid is not None:
+                overall = contract_results[0]["status"] if contract_results else "NOT_FOUND"
+            else:
+                overall = "GAPS_FOUND" if gaps else "OK"
 
             audit104(
                 db, actor, "g104.reconcile.obligations",
@@ -13295,8 +14082,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
             return {
                 "checked": len(events),
-                "contracts_checked": len(earliest_by_contract),
+                "contracts_checked": len(contract_results),
                 "gaps": gaps,
+                "status": overall,
+                "contract_results": contract_results,
             }
 
         return write(operation)

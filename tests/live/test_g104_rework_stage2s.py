@@ -346,12 +346,20 @@ def report_future_facts():
 
     def make_report():
         contract, party = fixtures.contract_fixture()
+        # S4A fixture alignment (Q5, propositions unchanged): DONE
+        # items carry a fact reference to a real ACTIVE stored
+        # evidence file.
+        ev_id, _ = h.make_stored_file("stage2s-report-evidence")
+        ev_ref = f"stored_file:{ev_id}"
         snap = h.build_snapshot_for_baseline(
             fixtures.manager, "STATUTORY_REPORT", title="定期報告書",
             extra={"implementation_items": [
-                {"item": "item1", "status": "DONE"},
-                {"item": "item2", "status": "DONE"},
-                {"item": "item3", "status": "DONE"},
+                {"item": "item1", "status": "DONE",
+                 "evidence_ref": ev_ref},
+                {"item": "item2", "status": "DONE",
+                 "evidence_ref": ev_ref},
+                {"item": "item3", "status": "DONE",
+                 "evidence_ref": ev_ref},
             ]})
         inst = h.create_and_issue_doc(
             fixtures.manager, fixtures.executive, "PERIODIC_REPORT",
