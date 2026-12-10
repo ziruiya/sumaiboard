@@ -3937,6 +3937,21 @@ def g105_version_blocked(db, version_id):
            AND target_type='VERSION' AND target_id=? AND is_blocked=1""",
         (TENANT_ID, version_id)).fetchone()
 
+
+def g105_active_execution_blocks(db, obligation_id):
+    """G1-05 PATCH-03-02 (M-2 wiring): every ACTIVE execution_blocks
+    row for one remittance obligation, in id order (possibly empty).
+    Consumed by the g103 remittance entrances -- batch draft
+    (INSTRUCT), file generation / first file delivery / submit
+    registration (EXECUTE) and resend (RESUBMIT) refuse while any row
+    is ACTIVE; result registration (RESULT_PROCESS) only discloses
+    them, because an already-occurred bank result is recorded as a
+    fact and is never blocked (PATCH-03-08)."""
+    return db.execute(
+        """SELECT * FROM execution_blocks WHERE tenant_id=?
+           AND obligation_id=? AND status='ACTIVE' ORDER BY id""",
+        (TENANT_ID, obligation_id)).fetchall()
+
 def add_g105_b2_schema(db):
     """G1-05 B2 migration v21: seven lifecycle tables (spec 18.4),
     T-3 agreement-triple named CHECK on lifecycle_events (pre-checked:

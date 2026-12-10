@@ -2366,8 +2366,15 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         (1) the successor destination is prevented from becoming ACTIVE
         (status stays PENDING_CONFIRMATION, audit-noted), and (2) every
         unfinished obligation of the contract gets an ACTIVE execution
-        block. Gates (INSTRUCT/EXECUTE/RESUBMIT/RESULT_PROCESS) are
-        enforced by check_execution_gate below."""
+        block. The gate itself is enforced at the real g103 entrances:
+        backend.rental.g105_active_execution_blocks is consulted by
+        the remittance batch draft, file generation, first file
+        delivery, submit registration and resend paths, which refuse
+        while a block is ACTIVE. Result registration is not blocked
+        (an already-occurred bank result is recorded as a fact,
+        PATCH-03-08); the import response only discloses active
+        blocks. This module's endpoints are the read-only gate
+        inquiry surface (execution-gate / block release)."""
         values = body_of(payload, ("contract_id", "mapping_id", "basis_ref"),
                          required=("contract_id", "basis_ref"))
         _check_refs(values, {"basis_ref": "RECORD_REF"})

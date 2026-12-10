@@ -59,6 +59,24 @@ def blocked(blockers):
     raise HTTPException(422, {"blockers": list(blockers)})
 
 
+def execution_gate_or_409(db, obligation_id):
+    """G1-05 PATCH-03-02 / section 3.5 execution gate (M-2 wiring):
+    while a remittance obligation carries any ACTIVE execution_blocks
+    row, no new execution may be authorised for it. Following the
+    layer-1 precedent (g105_version_blocked), a hit refuses with 409
+    and names the spec clause. Result registration does NOT call
+    this: an already-occurred bank result is recorded as a fact
+    (PATCH-03-08) and only disclosed in the import response."""
+    from backend.rental import g105_active_execution_blocks
+    rows = g105_active_execution_blocks(db, obligation_id)
+    if rows:
+        reasons = ", ".join(str(r["reason"]) for r in rows)
+        raise HTTPException(
+            409, f"義務 {obligation_id} には ACTIVE な実行阻断"
+                 f"（{reasons}）があるため実行できません"
+                 "（G1-05 PATCH-03-02／§3.5）")
+
+
 def period_locked(message):
     raise HTTPException(423, message)
 
@@ -9830,6 +9848,12 @@ def register_g103_routes(app, connect, require_actor, audit,
                              "一致しません（複数口座混在バッチ不可）"])
                 if obligation.get("frozen_at"):
                     blocked([f"義務 {oid} は重複検知で凍結されています"])
+                # G1-05 PATCH-03-02 / §3.5 (M-2): the execution gate
+                # binds at INSTRUCT, alongside the other per-obligation
+                # refusals. Deliberate口径 difference: the gate follows
+                # the layer-1 precedent and refuses with 409, not with
+                # the blocked() 422 used by the neighbouring checks.
+                execution_gate_or_409(db, int(oid))
                 if obligation["status"] not in ("OPEN", "FAILED"):
                     blocked([f"義務 {oid} は状態 {obligation['status']} のため"
                              "バッチに組み入れできません"])
@@ -10057,6 +10081,11 @@ def register_g103_routes(app, connect, require_actor, audit,
             if batch["version_hash"] != batch_content_hash(db, batch):
                 conflict("承認内容ハッシュと現在の明細が一致しません"
                          "（承認拘束違反・§8.3）")
+            # G1-05 PATCH-03-02 / §3.5 (M-2): EXECUTE gate -- every
+            # obligation on the batch is consulted before the bank
+            # file is built.
+            for _line in batch_lines(db, row_id):
+                execution_gate_or_409(db, int(_line["obligation_id"]))
             content, errs = build_zengin_file(db, batch)
             if errs:
                 blocked(errs)
@@ -10195,6 +10224,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                 blocked(["ファイルの実ハッシュがバッチ記録と一致し"
                          "ません（交付を中止します）"])
             if not batch["exposed_at"]:
+                # G1-05 PATCH-03-02 / §3.5 (M-2): EXECUTE gate -- the
+                # first delivery is an execution authorization point,
+                # so every obligation on the batch is consulted before
+                # anything is recorded. Re-downloads after exposure
+                # are not gated here.
+                for _line in batch_lines(db, row_id):
+                    execution_gate_or_409(db, int(_line["obligation_id"]))
                 # RW-8 (M-38): the FIRST exposure is an execution
                 # authorization point -- the sufficiency guard binds
                 # before the exposure is recorded.
@@ -10299,6 +10335,10 @@ def register_g103_routes(app, connect, require_actor, audit,
             if batch["version_hash"] != batch_content_hash(db, batch):
                 conflict("承認内容ハッシュと現在の明細が一致しません"
                          "（承認拘束違反・§8.3）")
+            # G1-05 PATCH-03-02 / §3.5 (M-2): EXECUTE gate -- submit
+            # registration consults every obligation on the batch.
+            for _line in batch_lines(db, row_id):
+                execution_gate_or_409(db, int(_line["obligation_id"]))
             # RW-8 (M-38): submit IS the execution authorization --
             # the account sufficiency guard binds here.
             check_batch_account_sufficiency(db, batch)
@@ -10886,7 +10926,22 @@ def register_g103_routes(app, connect, require_actor, audit,
             audit103(db, actor, "g103.remittance_results.import",
                      "bank_evidences", evidence_id,
                      note=f"lines:{len(applied)}")
+            # G1-05 PATCH-03-02 / PATCH-03-08 (M-2): RESULT_PROCESS
+            # consults the gate only to DISCLOSE it. Registration of
+            # an already-occurred bank result is never blocked (the
+            # fact is recorded as-is, exactly like the frozen_at
+            # precedent); later execution is refused at the
+            # INSTRUCT / EXECUTE / RESUBMIT entrances above.
+            from backend.rental import g105_active_execution_blocks
+            blocks_active = []
+            for _oid in sorted(touched):
+                _rows = g105_active_execution_blocks(db, _oid)
+                if _rows:
+                    blocks_active.append({
+                        "obligation_id": _oid,
+                        "reasons": [r["reason"] for r in _rows]})
             return {"evidence_id": evidence_id, "applied": applied,
+                    "execution_blocks_active": blocks_active,
                     "note": "UNKNOWN は確定扱いにせず再送も自動では"
                             "行いません（照合異常キュー）"}
         return write(operation)
@@ -11061,6 +11116,10 @@ def register_g103_routes(app, connect, require_actor, audit,
             obligation = get(db, "remittance_obligations", row_id, lock=True)
             if obligation.get("frozen_at"):
                 blocked(["凍結中の義務は再送できません"])
+            # G1-05 PATCH-03-02 / §3.5 (M-2): RESUBMIT gate -- the
+            # obligation itself is consulted right after the frozen
+            # check (409, layer-1 precedent口径).
+            execution_gate_or_409(db, row_id)
             if obligation["status"] == "UNKNOWN":
                 blocked(["結果不明（UNKNOWN）の義務は再送できません"
                          "（最終証拠による定性が必要です）"])
