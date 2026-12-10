@@ -111,6 +111,37 @@ def check_column_tamper(table, column, definition, expected):
             h.sql("ALTER TABLE conclusion_events ADD CONSTRAINT "
                   "ck_conclusion_events_fact_precision "
                   f"CHECK {_CE_CHECK}")
+            # T-4(b): self-assert the re-added CHECK -- read its clause
+            # back from information_schema instead of trusting the ALTER
+            # succeeded. The readback is MySQL-normalized (charset
+            # introducers like _utf8mb4, escaped quotes, full
+            # parenthesization, lowercase connectives), so a verbatim
+            # string compare is invalid (acceptance ledger T-4(a)
+            # correction); compare existence + the canonical token
+            # sequence, which is invariant under that normalization and
+            # still changes if any literal, column, nullness or
+            # connective of the clause changes.
+            clause = h.sql("""
+                SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS
+                WHERE CONSTRAINT_SCHEMA=DATABASE()
+                  AND CONSTRAINT_NAME='ck_conclusion_events_fact_precision'
+            """)
+            import re as _re
+
+            def _canon_check(text):
+                # Backslashes in the readback are pure escape
+                # artifacts (the clause body contains none); drop
+                # them all, then the charset introducers.
+                s = (text or "").replace("\\", "")
+                s = _re.sub(r"_[a-z0-9]+(?=')", "", s)
+                s = s.replace("`", "")
+                return _re.sub(r"[\s()]+", "", s).lower()
+
+            h.check("T-4b re-added fact CHECK readback: exists and "
+                    "logically equivalent (normalized compare)",
+                    bool(clause)
+                    and _canon_check(clause) == _canon_check(_CE_CHECK),
+                    f"readback={clause!r}")
 
 
 def schema_checks():

@@ -5558,6 +5558,20 @@ def register_g103_routes(app, connect, require_actor, audit,
         rewrite the price of an already-frozen segment. The tiling is
         validated to be complete and non-overlapping."""
         next_month = (month.replace(day=28) + _timedelta(days=4)).replace(day=1)
+        # G1-05 spec 3.4 layer-1: a terms version under
+        # VERSION_UNDER_REVIEW must not feed fee calculation
+        # (consumption block at the 02/03 calculation entries).
+        from backend.rental import g105_version_blocked
+        for _seg_version in db.execute(
+                """SELECT id FROM contract_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                     AND version_status<>'SUPERSEDED'
+                     AND effective_from < ? AND (effective_to IS NULL OR effective_to > ?)""",
+                (TENANT_ID, contract_id, next_month, month)).fetchall():
+            if g105_version_blocked(db, _seg_version["id"]) is not None:
+                raise HTTPException(
+                    409, "VERSION_UNDER_REVIEW の条項版本は管理費計算に"
+                         "消費できません（G1-05 §3.4 層1）")
         versions = db.execute(
             """SELECT * FROM contract_terms_versions WHERE tenant_id=?
                AND contract_id=? AND version_status<>'SUPERSEDED'
@@ -9186,6 +9200,24 @@ def register_g103_routes(app, connect, require_actor, audit,
         facts (ACTIVE destination / payout account) are missing the
         result carries blockers and the finalize caller rolls the
         whole transaction back (B5 strict section 7.2 semantics)."""
+        # G1-05 spec 3.4 layer-1: the terms version applicable to the
+        # settlement month must not be under VERSION_UNDER_REVIEW when
+        # a remittance obligation is derived from the settlement.
+        from backend.rental import g105_version_blocked
+        _obl_month = settlement["settlement_month"]
+        if isinstance(_obl_month, str):
+            _obl_month = _check_month(_obl_month, "settlement_month")
+        _obl_version = db.execute(
+            """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+               AND contract_id=? AND version_status<>'SUPERSEDED'
+               AND effective_from<=? AND (effective_to IS NULL OR effective_to>?)
+               ORDER BY effective_from DESC, terms_version DESC LIMIT 1""",
+            (TENANT_ID, contract["id"], _obl_month, _obl_month)).fetchone()
+        if _obl_version is not None and g105_version_blocked(
+                db, _obl_version["id"]) is not None:
+            raise HTTPException(
+                409, "VERSION_UNDER_REVIEW の条項版本から送金義務は"
+                     "派生できません（G1-05 §3.4 層1）")
         payable = int(settlement["payable_amount"])
         key = f"remit-obligation:{settlement['id']}"
         existing = db.execute(

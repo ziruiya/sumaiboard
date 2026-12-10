@@ -1150,10 +1150,128 @@ TABLE_DEFINITIONS = {
         UNIQUE (tenant_id, recon_key),
         INDEX (tenant_id, status)
     """,
+    # ---- G1-05 B2 management-contract lifecycle (migration v21) ----
+    "succession_mappings": """
+        mapping_id BIGINT NOT NULL, contract_id BIGINT NOT NULL,
+        predecessor_party_id BIGINT NOT NULL, successor_party_id BIGINT NULL,
+        effective_from DATE NULL, effective_precision VARCHAR(8) NULL,
+        rights_scope JSON NULL, basis_ref VARCHAR(191) NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'PENDING_SUCCESSOR',
+        confirmed_by INT NULL, confirmed_at DATETIME(6) NULL,
+        new_destination_id BIGINT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, mapping_id),
+        UNIQUE (tenant_id, contract_id, predecessor_party_id, effective_from),
+        INDEX (tenant_id, contract_id)
+    """,
+    "amendment_proposals": """
+        proposal_id BIGINT NOT NULL, contract_id BIGINT NOT NULL,
+        change_type VARCHAR(32) NOT NULL,
+        before_snapshot JSON NOT NULL, after_snapshot JSON NOT NULL,
+        reason TEXT NOT NULL, planned_effective_date DATE NOT NULL,
+        proposal_status VARCHAR(24) NOT NULL DEFAULT 'DRAFT',
+        reviewed_by INT NULL, reviewed_at DATETIME(6) NULL,
+        amendment_id BIGINT NULL, agreement_event_id BIGINT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, proposal_id),
+        INDEX (tenant_id, contract_id, planned_effective_date)
+    """,
+    "renewal_cases": """
+        case_id BIGINT NOT NULL,
+        subject_type VARCHAR(24) NOT NULL DEFAULT 'MANAGEMENT_CONTRACT',
+        subject_id BIGINT NOT NULL, contract_id BIGINT NOT NULL,
+        term_identity VARCHAR(191) NOT NULL,
+        term_start DATE NOT NULL, term_end DATE NOT NULL,
+        case_status VARCHAR(24) NOT NULL DEFAULT 'OPEN',
+        superseded_by_case_id BIGINT NULL,
+        escalated TINYINT(1) NOT NULL DEFAULT 0,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, case_id),
+        UNIQUE (tenant_id, subject_type, term_identity),
+        INDEX (tenant_id, contract_id)
+    """,
+    "notice_generations": """
+        case_id BIGINT NOT NULL, generation_seq INT NOT NULL,
+        generation_kind VARCHAR(24) NOT NULL, instance_ref VARCHAR(120) NULL,
+        delivery_status VARCHAR(24) NULL,
+        business_root_key VARCHAR(191) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, case_id, generation_seq),
+        UNIQUE (tenant_id, business_root_key),
+        INDEX (tenant_id, case_id)
+    """,
+    "owner_nonperiodic_receivables": """
+        contract_id BIGINT NOT NULL, receivable_kind VARCHAR(32) NOT NULL,
+        basis_terms_version_id BIGINT NOT NULL,
+        basis_clause_ref VARCHAR(120) NOT NULL,
+        amount BIGINT NOT NULL, amount_derivation JSON NOT NULL,
+        debtor_party_id BIGINT NOT NULL,
+        creditor VARCHAR(16) NOT NULL DEFAULT 'COMPANY',
+        due_date DATE NULL, source_event_id BIGINT NOT NULL,
+        idempotency_key VARCHAR(120) NOT NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'ACCRUED',
+        recovered_amount BIGINT NOT NULL DEFAULT 0,
+        settlement_ref BIGINT NULL, basis_ref VARCHAR(191) NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key),
+        INDEX (tenant_id, contract_id, status)
+    """,
+    "execution_blocks": """
+        block_id BIGINT NOT NULL, obligation_id BIGINT NOT NULL,
+        reason VARCHAR(40) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        basis_ref VARCHAR(191) NULL,
+        set_by INT NULL, set_at DATETIME(6) NULL,
+        released_by INT NULL, released_at DATETIME(6) NULL,
+        release_reason TEXT NULL, successor_obligation_id BIGINT NULL,
+        active_reason_key VARCHAR(80) GENERATED ALWAYS AS
+            (CASE WHEN status = 'ACTIVE'
+             THEN CONCAT(obligation_id, ':', reason) END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, block_id),
+        UNIQUE (tenant_id, active_reason_key),
+        INDEX (tenant_id, obligation_id, status)
+    """,
+    "reversal_records": """
+        reversal_id BIGINT NOT NULL, reversal_of BIGINT NOT NULL,
+        reversal_kind VARCHAR(40) NOT NULL, amount BIGINT NOT NULL,
+        receivable_id BIGINT NULL, idempotency_key VARCHAR(160) NOT NULL,
+        bank_evidence_ref VARCHAR(191) NULL, basis_ref VARCHAR(191) NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, reversal_id),
+        UNIQUE (tenant_id, idempotency_key),
+        INDEX (tenant_id, reversal_of)
+    """,
 }
 
 RELATIONSHIPS = {
     "lifecycle_events": {"evidence_file_id": "stored_files"},
+    "succession_mappings": {
+        "contract_id": "management_contracts",
+        "predecessor_party_id": "parties", "successor_party_id": "parties",
+        "new_destination_id": "remittance_destinations",
+    },
+    "amendment_proposals": {
+        "contract_id": "management_contracts",
+        "amendment_id": "management_contract_amendments",
+        "agreement_event_id": "lifecycle_events",
+    },
+    "renewal_cases": {
+        "contract_id": "management_contracts",
+        "superseded_by_case_id": "renewal_cases",
+    },
+    "notice_generations": {"case_id": "renewal_cases"},
+    "owner_nonperiodic_receivables": {
+        "contract_id": "management_contracts",
+        "basis_terms_version_id": "contract_terms_versions",
+        "debtor_party_id": "parties", "source_event_id": "lifecycle_events",
+        "settlement_ref": "owner_settlements",
+    },
+    "execution_blocks": {
+        "obligation_id": "remittance_obligations",
+        "successor_obligation_id": "remittance_obligations",
+    },
+    "reversal_records": {"receivable_id": "owner_nonperiodic_receivables"},
     "event_evidence_links": {"evidence_file_id": "stored_files"},
     "conclusion_current_mappings": {"conclusion_event_id": "conclusion_events"},
     "fund_account_holds": {"account_id": "fund_accounts"},
@@ -1881,7 +1999,7 @@ G102_CHECK_CONSTRAINTS = (
     ("remittance_destinations", "ck_g102_rd_status",
      "status IN ('PENDING_CONFIRMATION','ACTIVE','RETIRED')"),
     ("remittance_obligations", "ck_g102_ro_status",
-     "status IN ('OPEN','INSTRUCTED','CONFIRMED','FAILED','UNKNOWN','CANCELLED')"),
+     "status IN ('OPEN','INSTRUCTED','CONFIRMED','FAILED','UNKNOWN','CANCELLED','SUCCESSION_REPLACED')"),
     ("contract_month_dispositions", "ck_g102_cmd_result", "result IN ('SETTLED','SKIPPED')"),
     ("contract_month_dispositions", "ck_g102_cmd_status",
      "status IN ('REGISTERED','CONFIRMED','INVALIDATED')"),
@@ -3706,6 +3824,255 @@ def verify_g105_b1_schema(db):
     return True
 
 
+G105_B2_NEW_TABLES = (
+    "succession_mappings", "amendment_proposals", "renewal_cases",
+    "notice_generations", "owner_nonperiodic_receivables",
+    "execution_blocks", "reversal_records",
+)
+
+# Exact column specs (name, COLUMN_TYPE, IS_NULLABLE) for the v21 verify
+# gate: the B1 verify blind spot (existence only) is not repeated here
+# (acceptance 9.5-2 / T-2 lesson).
+G105_B2_COLUMN_SPECS = (
+    ("succession_mappings", "mapping_id", "bigint", "NO"),
+    ("succession_mappings", "contract_id", "bigint", "NO"),
+    ("succession_mappings", "predecessor_party_id", "bigint", "NO"),
+    ("succession_mappings", "successor_party_id", "bigint", "YES"),
+    ("succession_mappings", "effective_from", "date", "YES"),
+    ("succession_mappings", "effective_precision", "varchar(8)", "YES"),
+    ("succession_mappings", "rights_scope", "json", "YES"),
+    ("succession_mappings", "basis_ref", "varchar(191)", "YES"),
+    ("succession_mappings", "status", "varchar(24)", "NO"),
+    ("succession_mappings", "confirmed_by", "int", "YES"),
+    ("succession_mappings", "confirmed_at", "datetime(6)", "YES"),
+    ("succession_mappings", "new_destination_id", "bigint", "YES"),
+    ("amendment_proposals", "proposal_id", "bigint", "NO"),
+    ("amendment_proposals", "contract_id", "bigint", "NO"),
+    ("amendment_proposals", "change_type", "varchar(32)", "NO"),
+    ("amendment_proposals", "before_snapshot", "json", "NO"),
+    ("amendment_proposals", "after_snapshot", "json", "NO"),
+    ("amendment_proposals", "reason", "text", "NO"),
+    ("amendment_proposals", "planned_effective_date", "date", "NO"),
+    ("amendment_proposals", "proposal_status", "varchar(24)", "NO"),
+    ("amendment_proposals", "reviewed_by", "int", "YES"),
+    ("amendment_proposals", "reviewed_at", "datetime(6)", "YES"),
+    ("amendment_proposals", "amendment_id", "bigint", "YES"),
+    ("amendment_proposals", "agreement_event_id", "bigint", "YES"),
+    ("renewal_cases", "case_id", "bigint", "NO"),
+    ("renewal_cases", "subject_type", "varchar(24)", "NO"),
+    ("renewal_cases", "subject_id", "bigint", "NO"),
+    ("renewal_cases", "contract_id", "bigint", "NO"),
+    ("renewal_cases", "term_identity", "varchar(191)", "NO"),
+    ("renewal_cases", "term_start", "date", "NO"),
+    ("renewal_cases", "term_end", "date", "NO"),
+    ("renewal_cases", "case_status", "varchar(24)", "NO"),
+    ("renewal_cases", "superseded_by_case_id", "bigint", "YES"),
+    ("renewal_cases", "escalated", "tinyint(1)", "NO"),
+    ("notice_generations", "case_id", "bigint", "NO"),
+    ("notice_generations", "generation_seq", "int", "NO"),
+    ("notice_generations", "generation_kind", "varchar(24)", "NO"),
+    ("notice_generations", "instance_ref", "varchar(120)", "YES"),
+    ("notice_generations", "delivery_status", "varchar(24)", "YES"),
+    ("notice_generations", "business_root_key", "varchar(191)", "NO"),
+    ("owner_nonperiodic_receivables", "contract_id", "bigint", "NO"),
+    ("owner_nonperiodic_receivables", "receivable_kind", "varchar(32)", "NO"),
+    ("owner_nonperiodic_receivables", "basis_terms_version_id", "bigint", "NO"),
+    ("owner_nonperiodic_receivables", "basis_clause_ref", "varchar(120)", "NO"),
+    ("owner_nonperiodic_receivables", "amount", "bigint", "NO"),
+    ("owner_nonperiodic_receivables", "amount_derivation", "json", "NO"),
+    ("owner_nonperiodic_receivables", "debtor_party_id", "bigint", "NO"),
+    ("owner_nonperiodic_receivables", "creditor", "varchar(16)", "NO"),
+    ("owner_nonperiodic_receivables", "due_date", "date", "YES"),
+    ("owner_nonperiodic_receivables", "source_event_id", "bigint", "NO"),
+    ("owner_nonperiodic_receivables", "idempotency_key", "varchar(120)", "NO"),
+    ("owner_nonperiodic_receivables", "status", "varchar(20)", "NO"),
+    ("owner_nonperiodic_receivables", "recovered_amount", "bigint", "NO"),
+    ("owner_nonperiodic_receivables", "settlement_ref", "bigint", "YES"),
+    ("owner_nonperiodic_receivables", "basis_ref", "varchar(191)", "YES"),
+    ("execution_blocks", "block_id", "bigint", "NO"),
+    ("execution_blocks", "obligation_id", "bigint", "NO"),
+    ("execution_blocks", "reason", "varchar(40)", "NO"),
+    ("execution_blocks", "status", "varchar(16)", "NO"),
+    ("execution_blocks", "basis_ref", "varchar(191)", "YES"),
+    ("execution_blocks", "set_by", "int", "YES"),
+    ("execution_blocks", "set_at", "datetime(6)", "YES"),
+    ("execution_blocks", "released_by", "int", "YES"),
+    ("execution_blocks", "released_at", "datetime(6)", "YES"),
+    ("execution_blocks", "release_reason", "text", "YES"),
+    ("execution_blocks", "successor_obligation_id", "bigint", "YES"),
+    ("reversal_records", "reversal_id", "bigint", "NO"),
+    ("reversal_records", "reversal_of", "bigint", "NO"),
+    ("reversal_records", "reversal_kind", "varchar(40)", "NO"),
+    ("reversal_records", "amount", "bigint", "NO"),
+    ("reversal_records", "receivable_id", "bigint", "YES"),
+    ("reversal_records", "idempotency_key", "varchar(160)", "NO"),
+    ("reversal_records", "bank_evidence_ref", "varchar(191)", "YES"),
+    ("reversal_records", "basis_ref", "varchar(191)", "YES"),
+)
+
+G105_AGREEMENT_CHECK = (
+    "(agreement_precision IS NULL AND agreement_at IS NULL "
+    "AND agreement_date IS NULL) "
+    "OR (agreement_precision = 'DATETIME' AND agreement_at IS NOT NULL "
+    "AND agreement_date IS NULL) "
+    "OR (agreement_precision = 'DATE' AND agreement_date IS NOT NULL "
+    "AND agreement_at IS NULL) "
+    "OR (agreement_precision = 'UNKNOWN' AND agreement_at IS NULL "
+    "AND agreement_date IS NULL)")
+
+
+def _g105_agreement_violation_count(db):
+    return int(db.execute(
+        """SELECT COUNT(*) AS n FROM lifecycle_events
+           WHERE NOT (""" + G105_AGREEMENT_CHECK + ")").fetchone()["n"])
+
+
+def g105_version_blocked(db, version_id):
+    """G1-05 spec 3.4 layer-1 consumption check: a terms version under
+    VERSION_UNDER_REVIEW (block_registry) must not be consumed by the
+    02 calculation or 03 settlement/remittance derivation entries.
+    Returns the blocking guard row, or None."""
+    return db.execute(
+        """SELECT * FROM block_registry WHERE tenant_id=?
+           AND target_type='VERSION' AND target_id=? AND is_blocked=1""",
+        (TENANT_ID, version_id)).fetchone()
+
+def add_g105_b2_schema(db):
+    """G1-05 B2 migration v21: seven lifecycle tables (spec 18.4),
+    T-3 agreement-triple named CHECK on lifecycle_events (pre-checked:
+    any pre-existing violating row blocks the migration loudly, the
+    count is the evidence), PATCH-03-02 SUCCESSION_REPLACED added to
+    the remittance_obligations status domain (existing rows keep their
+    meaning), and the successor-obligation predecessor link."""
+    for table in G105_B2_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g102_add_column(db, "remittance_obligations",
+                     "predecessor_obligation_id",
+                     "predecessor_obligation_id BIGINT NULL")
+    # SUCCESSION_REPLACED is 18 characters; the status column was
+    # VARCHAR(16) and would truncate/reject the new terminal status.
+    _ro_status = db.execute(
+        """SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME='remittance_obligations'
+             AND COLUMN_NAME='status'""").fetchone()
+    if _ro_status is not None and _ro_status["COLUMN_TYPE"] == "varchar(16)":
+        db.execute(
+            "ALTER TABLE remittance_obligations MODIFY COLUMN "
+            "status VARCHAR(24) NOT NULL DEFAULT 'OPEN'")
+    if not _g102_index_exists(db, "remittance_obligations",
+                              "uq_ro_predecessor"):
+        db.execute(
+            "ALTER TABLE remittance_obligations ADD UNIQUE KEY "
+            "uq_ro_predecessor (tenant_id, predecessor_obligation_id)")
+    # T-3: evidence first -- count agreement-triple violations BEFORE
+    # adding the CHECK; a non-zero count blocks the migration.
+    violations = _g105_agreement_violation_count(db)
+    if violations:
+        raise RuntimeError(
+            "G1-05 B2 migration v21 blocked: lifecycle_events has "
+            f"{violations} row(s) violating the agreement precision "
+            "mutual-exclusion rule; the named CHECK "
+            "ck_lifecycle_events_agreement_precision is not added")
+    if not _g105_check_exists(db, "lifecycle_events",
+                              "ck_lifecycle_events_agreement_precision"):
+        db.execute(
+            "ALTER TABLE lifecycle_events ADD CONSTRAINT "
+            "ck_lifecycle_events_agreement_precision CHECK ("
+            + G105_AGREEMENT_CHECK + ")")
+    # PATCH-03-02: widen the obligation status domain in place (same
+    # constraint name; the G102 register entry carries the same clause).
+    row = db.execute(
+        """SELECT cc.CHECK_CLAUSE AS clause_text
+           FROM information_schema.CHECK_CONSTRAINTS cc
+           JOIN information_schema.TABLE_CONSTRAINTS tc
+             ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
+            AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
+           WHERE cc.CONSTRAINT_SCHEMA = DATABASE()
+             AND tc.TABLE_NAME = 'remittance_obligations'
+             AND tc.CONSTRAINT_NAME = 'ck_g102_ro_status'""").fetchone()
+    if row is not None and "SUCCESSION_REPLACED" not in (
+            row["clause_text"] or ""):
+        db.execute(
+            "ALTER TABLE remittance_obligations "
+            "DROP CHECK ck_g102_ro_status")
+        db.execute(
+            "ALTER TABLE remittance_obligations ADD CONSTRAINT "
+            "ck_g102_ro_status CHECK (status IN ('OPEN','INSTRUCTED',"
+            "'CONFIRMED','FAILED','UNKNOWN','CANCELLED',"
+            "'SUCCESSION_REPLACED'))")
+    elif row is None:
+        db.execute(
+            "ALTER TABLE remittance_obligations ADD CONSTRAINT "
+            "ck_g102_ro_status CHECK (status IN ('OPEN','INSTRUCTED',"
+            "'CONFIRMED','FAILED','UNKNOWN','CANCELLED',"
+            "'SUCCESSION_REPLACED'))")
+
+
+def verify_g105_b2_schema(db):
+    """Startup gate for the G1-05 B2 v21 objects (type/nullability and
+    UNIQUE level, per acceptance 9.5-2)."""
+    prefix = "G1-05 B2 migration v21 blocked: "
+    missing = []
+    for table in G105_B2_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G105_B2_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type, nullable)
+    _g104_require_column_exact(db, "remittance_obligations", "status",
+                               "varchar(24)", "NO")
+    if not _g102_column_exists(db, "remittance_obligations",
+                                "predecessor_obligation_id"):
+        raise RuntimeError(prefix + "missing column "
+                           "remittance_obligations.predecessor_obligation_id")
+    _g102_require_unique_index(db, "remittance_obligations",
+                               "uq_ro_predecessor",
+                               ("tenant_id", "predecessor_obligation_id"))
+    for table, cols in (
+        ("succession_mappings", ("tenant_id", "mapping_id")),
+        ("succession_mappings",
+         ("tenant_id", "contract_id", "predecessor_party_id", "effective_from")),
+        ("amendment_proposals", ("tenant_id", "proposal_id")),
+        ("renewal_cases", ("tenant_id", "case_id")),
+        ("renewal_cases", ("tenant_id", "subject_type", "term_identity")),
+        ("notice_generations", ("tenant_id", "case_id", "generation_seq")),
+        ("notice_generations", ("tenant_id", "business_root_key")),
+        ("owner_nonperiodic_receivables", ("tenant_id", "idempotency_key")),
+        ("execution_blocks", ("tenant_id", "block_id")),
+        ("reversal_records", ("tenant_id", "reversal_id")),
+        ("reversal_records", ("tenant_id", "idempotency_key")),
+    ):
+        _g104_require_unique(db, table, cols)
+    if not _g105_check_exists(db, "lifecycle_events",
+                              "ck_lifecycle_events_agreement_precision"):
+        raise RuntimeError(
+            prefix + "missing CHECK ck_lifecycle_events_agreement_precision")
+    if _g105_agreement_violation_count(db):
+        raise RuntimeError(
+            prefix + "lifecycle_events agreement-triple violations exist")
+    row = db.execute(
+        """SELECT cc.CHECK_CLAUSE AS clause_text
+           FROM information_schema.CHECK_CONSTRAINTS cc
+           JOIN information_schema.TABLE_CONSTRAINTS tc
+             ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
+            AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
+           WHERE cc.CONSTRAINT_SCHEMA = DATABASE()
+             AND tc.TABLE_NAME = 'remittance_obligations'
+             AND tc.CONSTRAINT_NAME = 'ck_g102_ro_status'""").fetchone()
+    if row is None or "SUCCESSION_REPLACED" not in (row["clause_text"] or ""):
+        raise RuntimeError(
+            prefix + "remittance_obligations status CHECK does not "
+            "include SUCCESSION_REPLACED (PATCH-03-02)")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -3731,7 +4098,8 @@ def ensure_rental_schema(db):
                              (17, add_g104_rw6_schema),
                              (18, add_g104_rw6_m13_schema),
                              (19, add_g104_rw6_m20_schema),
-                             (20, add_g105_b1_schema)):
+                             (20, add_g105_b1_schema),
+                             (21, add_g105_b2_schema)):
         if version in applied:
             continue
         if migrate:
@@ -3763,6 +4131,7 @@ def ensure_rental_schema(db):
     verify_g104_rw6_m13_schema(db)
     verify_g104_rw6_m20_schema(db)
     verify_g105_b1_schema(db)
+    verify_g105_b2_schema(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
 

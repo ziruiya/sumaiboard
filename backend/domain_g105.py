@@ -40,8 +40,10 @@ Implements the frozen G1-05 spec (V1.0, PATCHSET-G105-V08-20261130):
 
 import hashlib
 import json
+import re
+import uuid
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pymysql.err import IntegrityError, OperationalError
@@ -1612,5 +1614,1990 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                     "orphan_documents_recorded": orphan_records}
 
         return write(operation)
+
+
+    # =====================================================================
+    # G1-05 B2: management-contract lifecycle (spec sections 3 / 3.5 / 4 /
+    # 5, PATCH-02-08 / 03-02 / 03-04 / 04-05 / 04-06 / 04-07).
+    # =====================================================================
+    hq = require_roles("hq_finance", "executive")
+    SECOND_PERSON_TYPES = {"FEE_TERMS", "DESTINATION", "UNITS"}
+    B2_CHANGE_TYPES = {"FEE_TERMS", "SCHEDULE_TERMS", "CONTACT_TERMS",
+                       "DESTINATION", "UNITS", "TERM", "BRANCH", "OTHER"}
+    # Dependency-set D elements that bar successor-obligation IDENTITY
+    # establishment (PATCH-03-08 separation); every other active reason
+    # bars payment execution only and is carried over atomically.
+    IDENTITY_BLOCKING_REASONS = {"SUCCESSION_UNCONFIRMED"}
+    EXECUTION_GATES = {"INSTRUCT", "EXECUTE", "RESUBMIT", "RESULT_PROCESS"}
+
+    def _now():
+        return datetime.now()
+
+    def _check_refs(values, spec):
+        """Section 18.4 direct-reference discipline: FILE_ID values
+        must be stored_file:<id> references; RECORD_REF values must be
+        non-empty record references. (The B1 register layer treats
+        evidence refs as free-form; the B2 entities carry the typed
+        columns, so the type is enforced here.)"""
+        for field, kind in spec.items():
+            value = values.get(field)
+            if value is None:
+                continue
+            if kind == "FILE_ID":
+                if not re.fullmatch(r"stored_file:\d+", str(value)):
+                    invalid(f"{field} は stored_file:<id> 形式"
+                            "（FILE_ID）が必要です")
+            elif not isinstance(value, str) or not value.strip():
+                invalid(f"{field}（RECORD_REF）が正しくありません")
+
+    def _jload(value, default=None):
+        if value is None:
+            return default
+        if isinstance(value, (dict, list)):
+            return value
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return default
+
+    def _pdt(value, field):
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value
+        try:
+            return datetime.fromisoformat(str(value))
+        except ValueError:
+            invalid(f"{field} の日時が正しくありません")
+
+    def _pdate(value, field):
+        if value is None:
+            return None
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            invalid(f"{field} の日付が正しくありません")
+
+    def lock_contract(db, contract_id):
+        return get(db, "management_contracts", contract_id, lock=True)
+
+    def resolve_version_on(db, contract_id, on_date):
+        return db.execute(
+            """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+               AND contract_id=? AND version_status<>'SUPERSEDED'
+               AND effective_from<=? AND (effective_to IS NULL OR effective_to>?)
+               ORDER BY effective_from DESC, terms_version DESC LIMIT 1""",
+            (TENANT_ID, contract_id, on_date, on_date)).fetchone()
+
+    def latest_version(db, contract_id):
+        return db.execute(
+            """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+               AND contract_id=? AND version_status<>'SUPERSEDED'
+               ORDER BY effective_from DESC, terms_version DESC LIMIT 1""",
+            (TENANT_ID, contract_id)).fetchone()
+
+    # -- READY dependency-set protocol (spec 4.2): guard rows are locked
+    # first (guard id ascending), then parent contract rows (id
+    # ascending); D is re-read under the locks before revalidation.
+    def lock_dependency_set(db, actor, dependencies, contract_ids):
+        guards = []
+        for dep in sorted(dependencies or (),
+                          key=lambda d: int(d.get("guard_id") or 0)):
+            guard_id = dep.get("guard_id")
+            if not _is_int(guard_id):
+                invalid("dependencies.guard_id は整数で指定してください")
+            row = db.execute(
+                """SELECT * FROM dependency_object_guards
+                   WHERE tenant_id=? AND guard_id=? FOR UPDATE""",
+                (TENANT_ID, guard_id)).fetchone()
+            if row is None:
+                invalid(f"dependency guard {guard_id} が存在しません")
+            guards.append((dep, row))
+        contracts = {}
+        for cid in sorted({int(c) for c in contract_ids}):
+            contracts[cid] = lock_contract(db, cid)
+        for dep, row in guards:
+            expected = dep.get("expected_version")
+            if expected is not None and int(row["version"]) != int(expected):
+                conflict("依存集合 D の版が変化しています（再読で不一致）。"
+                         "READY から再評価してください")
+        return contracts
+
+    def lock_dependency_write(db, actor, guard_id, contract_ids):
+        """Dependency WRITE path (spec 4.2 (2)/(6)): the same serialisation
+        point as the final commit -- guard row lock first, then every
+        affected parent row in id order. A dependency change can never
+        slip in between a commit's re-read and its submission."""
+        row = db.execute(
+            """SELECT * FROM dependency_object_guards
+               WHERE tenant_id=? AND guard_id=? FOR UPDATE""",
+            (TENANT_ID, guard_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "対象データが見つかりません")
+        for cid in sorted({int(c) for c in contract_ids}):
+            lock_contract(db, cid)
+        return row
+
+    def explanation_instance(db, root_key, contract_id, doc_type=None):
+        row = db.execute(
+            """SELECT * FROM document_instances WHERE tenant_id=?
+               AND business_root_key=? ORDER BY revision_no DESC LIMIT 1""",
+            (TENANT_ID, root_key)).fetchone()
+        if row is None:
+            invalid(f"説明 instance（{root_key}）が存在しません")
+        if int(row["management_contract_id"]) != int(contract_id):
+            invalid("説明 instance が対象契约と一致しません")
+        if doc_type is not None and row["document_type"] != doc_type:
+            invalid(f"説明 instance の種別は {doc_type} でなければなりません")
+        if row["status"] != "ISSUED":
+            invalid("説明 instance が ISSUED ではありません（READY 不成立）")
+        return row
+
+    def explanation_completed_at(db, inst):
+        rec = db.execute(
+            """SELECT * FROM explanation_records WHERE tenant_id=?
+               AND instance_id=? AND outcome='COMPLETED'
+               ORDER BY id DESC LIMIT 1""",
+            (TENANT_ID, inst["id"])).fetchone()
+        if rec is not None and rec["ended_at"] is not None:
+            return rec["ended_at"]
+        return inst["issued_at"]
+
+    def ready_recheck(db, *, root_key, contract_id, doc_type,
+                      final_content_hash, agreement_at):
+        """READY revalidation inside the parent lock (spec 3.3/4.2/5.3):
+        the ISSUED explanation instance for THIS business root must
+        exist, its proposed content hash must still equal the agreed
+        hash (a later change of the proposed terms voids the earlier
+        READY, LC-02/LC-26), and the R2-03 hard timing check decides
+        between the atomic commit and the controlled historical intake.
+        Returns ('READY', inst) or ('HISTORICAL', inst)."""
+        inst = explanation_instance(db, root_key, contract_id, doc_type)
+        snap = _jload(inst["content_snapshot"], {}) or {}
+        proposed = snap.get("proposed_terms_hash")
+        if proposed is not None and proposed != final_content_hash:
+            conflict("擬签条項の hash が READY 取得後に変化しています。"
+                     "ロック内再校験で不一致を検出したため提交を拒否します")
+        completed = explanation_completed_at(db, inst)
+        if completed is None:
+            invalid("説明完了時刻が証明できません（READY 不成立）")
+        if isinstance(completed, date) and not isinstance(completed, datetime):
+            completed = datetime(completed.year, completed.month, completed.day)
+        if agreement_at is None or completed >= agreement_at:
+            return "HISTORICAL", inst
+        return "READY", inst
+
+    def create_agreement_event(db, actor, *, contract, event_kind,
+                               agreement_at, agreeing_parties,
+                               agreement_evidence_ref, final_content_hash,
+                               payload, terms_version_id, source="SYSTEM",
+                               equivalence_evidence=None,
+                               confirmation_status="NOT_REQUIRED"):
+        """Internal agreement-fact creation used by the B2 atomic commits
+        (same discipline as the register endpoint's tail: guard row,
+        post-event task and materialisation in the caller's
+        transaction)."""
+        row_id = insert(db, actor, "lifecycle_events", dict(
+            subject_type="MANAGEMENT_CONTRACT", subject_id=contract["id"],
+            event_kind=event_kind, fact_at=agreement_at, fact_date=None,
+            fact_precision="DATETIME", source=source,
+            source_ref=None, request_key=f"B2-{uuid.uuid4().hex}",
+            external_fact_key=None, agreement_at=agreement_at,
+            agreement_date=None, agreement_precision="DATETIME",
+            agreeing_parties=json.dumps(agreeing_parties, ensure_ascii=False),
+            agreement_evidence_ref=agreement_evidence_ref,
+            final_content_hash=final_content_hash,
+            terms_version_id=terms_version_id,
+            equivalence_evidence=(json.dumps(equivalence_evidence, ensure_ascii=False)
+                                  if equivalence_evidence else None),
+            payload=json.dumps(payload, ensure_ascii=False),
+            evidence_file_id=None, supersedes_event_id=None,
+            root_event_id=0, confirmation_status=confirmation_status,
+            recorded_by=actor.user_id,
+            recorded_actor_type=("USER" if actor.user_id else "SYSTEM"),
+            initiated_by=actor.user_id if source == "SYSTEM" else None,
+            duplicate_of_event_id=None,
+        ))
+        db.execute(
+            "UPDATE lifecycle_events SET root_event_id=? WHERE tenant_id=? AND id=?",
+            (row_id, TENANT_ID, row_id))
+        event = get(db, "lifecycle_events", row_id)
+        ensure_block_guard(db, actor, "EVENT_ROOT", row_id)
+        create_task(db, actor, event, default_task_kind(event))
+        if confirmation_status in ("CONFIRMED", "NOT_REQUIRED") \
+                and event_kind in CONCLUSION_KIND_MAP:
+            materialize(db, actor, event)
+        elif confirmation_status == "PENDING_CONFIRMATION":
+            append_link(db, actor, event, None, "PENDING_LINK")
+        return event
+
+    def route_to_historical(db, actor, *, contract, event_kind, agreement_at,
+                            agreeing_parties, agreement_evidence_ref,
+                            final_content_hash, payload, terms_version_id=None):
+        event = create_agreement_event(
+            db, actor, contract=contract, event_kind=event_kind,
+            agreement_at=agreement_at, agreeing_parties=agreeing_parties,
+            agreement_evidence_ref=agreement_evidence_ref,
+            final_content_hash=final_content_hash, payload=payload,
+            terms_version_id=terms_version_id, source="MANUAL",
+            confirmation_status="PENDING_CONFIRMATION")
+        audit105(db, actor, "g105.b2.historical_intake", "lifecycle_events",
+                 event["id"], ref="R2-03 agreement precedes explanation")
+        return {"routed": "PENDING_CONFIRMATION", "event_id": event["id"],
+                "confirmation_status": "PENDING_CONFIRMATION"}
+
+    def version_blocked(db, version_id):
+        row = db.execute(
+            """SELECT * FROM block_registry WHERE tenant_id=?
+               AND target_type='VERSION' AND target_id=? AND is_blocked=1""",
+            (TENANT_ID, version_id)).fetchone()
+        return row
+
+    def assert_version_consumable(db, version_id):
+        guard = lock_block_guard(db, SERVICE_ACTOR, "VERSION", version_id)
+        if guard["is_blocked"]:
+            conflict(f"VERSION_UNDER_REVIEW の版本は消費できません"
+                     f"（version {version_id}）")
+        return guard
+
+    # -- derived phase (spec 3.1: main phase + independent tags) ---------
+    @router.get("/contracts/{contract_id}/phase",
+                dependencies=[Depends(g105_read)])
+    def contract_phase(contract_id: int, on: str = None):
+        on_date = _pdate(on, "on") if on else date.today()
+        with connect() as db:
+            contract = get(db, "management_contracts", contract_id)
+            status = contract["status"]
+            version = resolve_version_on(db, contract_id, on_date) \
+                or latest_version(db, contract_id)
+            snap = _jload(version["terms_snapshot"], {}) if version else {}
+            start = _pdate(snap.get("start_date"), "start") if snap else None
+            end = _pdate(snap.get("end_date"), "end") if snap else None
+            if status == "DRAFT":
+                phase = "PREPARATION"
+                issued = db.execute(
+                    """SELECT COUNT(*) AS n FROM document_instances
+                       WHERE tenant_id=? AND management_contract_id=?
+                         AND status='ISSUED'""",
+                    (TENANT_ID, contract_id)).fetchone()["n"]
+                if issued:
+                    phase = "READY"
+            elif status == "ENDED":
+                phase = "CLOSED"
+            elif end is not None and on_date > end:
+                phase = "POST_TERM"
+            elif start is not None and on_date < start:
+                phase = "READY"
+            else:
+                phase = "IN_TERM"
+            tags = []
+            if status == "ACTIVE" and end is not None:
+                if 0 <= (end - on_date).days <= 92 or on_date > end:
+                    tags.append("RENEWAL_WINDOW")
+            notice = db.execute(
+                """SELECT COUNT(*) AS n FROM lifecycle_events
+                   WHERE tenant_id=? AND subject_type='MANAGEMENT_CONTRACT'
+                     AND subject_id=? AND event_kind='TERMINATION_NOTICE'
+                     AND confirmation_status<>'REJECTED'""",
+                (TENANT_ID, contract_id)).fetchone()["n"]
+            if notice:
+                tags.append("NOTICE_ACTIVE")
+            succ = db.execute(
+                """SELECT COUNT(*) AS n FROM succession_mappings
+                   WHERE tenant_id=? AND contract_id=?
+                     AND status='PENDING_SUCCESSOR'""",
+                (TENANT_ID, contract_id)).fetchone()["n"]
+            if succ:
+                tags.append("SUCCESSION_PENDING")
+            if phase == "POST_TERM":
+                tags.append("HOLDOVER_REVIEW")
+            return {"contract_id": contract_id, "phase": phase, "tags": tags,
+                    "term_start": str(start) if start else None,
+                    "term_end": str(end) if end else None}
+
+    # -- dependency write path (spec 4.2 protocol, shared point) ---------
+    @router.post("/dependency-guards/{guard_id}/touch")
+    def touch_dependency_guard(guard_id: int, payload: dict,
+                               actor=Depends(manager)):
+        values = body_of(payload, ("contract_ids",), required=("contract_ids",))
+        if not isinstance(values["contract_ids"], list) or \
+                not values["contract_ids"]:
+            invalid("contract_ids は 1 件以上の配列が必要です")
+
+        def operation(db):
+            row = lock_dependency_write(db, actor, guard_id,
+                                        values["contract_ids"])
+            bumped = db.execute(
+                """UPDATE dependency_object_guards
+                   SET version=version+1, updated_by=?,
+                       updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=? AND version=?""",
+                (actor.user_id, TENANT_ID, row["id"], row["version"]))
+            if bumped.rowcount != 1:
+                conflict("他の操作で更新されました")
+            fresh = get(db, "dependency_object_guards", row["id"])
+            audit105(db, actor, "g105.dependency_guards.touch",
+                     "dependency_object_guards", row["id"],
+                     ref=f"version:{fresh['version']}")
+            return {"guard_id": guard_id, "version": fresh["version"]}
+
+        return write(operation)
+
+    # -- spec 3.3 atomic conclusion commit --------------------------------
+    @router.post("/contracts/{contract_id}/conclusion/commit")
+    def commit_conclusion(contract_id: int, payload: dict,
+                          actor=Depends(executive)):
+        values = body_of(payload, (
+            "agreement_at", "agreeing_parties", "agreement_evidence_ref",
+            "final_content_hash", "terms_snapshot", "explanation_root_key",
+            "dependencies",
+        ), required=("agreement_at", "agreeing_parties",
+                     "agreement_evidence_ref", "final_content_hash",
+                     "terms_snapshot"))
+        agreement_at, _agreement_date, _precision = (
+            validate_agreement_precision(values["agreement_at"], None,
+                                         "DATETIME"))
+        if not isinstance(values["terms_snapshot"], dict):
+            invalid("terms_snapshot は object が必要です")
+        root_key = values.get("explanation_root_key") or f"CONCL:{contract_id}"
+
+        def operation(db):
+            lock_dependency_set(db, actor, values.get("dependencies"),
+                                [contract_id])
+            contract = lock_contract(db, contract_id)
+            if contract["status"] != "DRAFT":
+                conflict("締結原子提交は DRAFT 契约にのみ適用できます")
+            state, inst = ready_recheck(
+                db, root_key=root_key, contract_id=contract_id,
+                doc_type="EXPLANATION_INITIAL",
+                final_content_hash=values["final_content_hash"],
+                agreement_at=agreement_at)
+            if state == "HISTORICAL":
+                # R2-03: the real agreement precedes the explanation --
+                # nothing is generated; the fact is taken in as history.
+                return route_to_historical(
+                    db, actor, contract=contract,
+                    event_kind="CONCLUSION_INITIAL",
+                    agreement_at=agreement_at,
+                    agreeing_parties=values["agreeing_parties"],
+                    agreement_evidence_ref=values["agreement_evidence_ref"],
+                    final_content_hash=values["final_content_hash"],
+                    payload={"conclusion_commit": True})
+            from backend.rental import g102_ensure_terms_v1
+            db.execute(
+                "UPDATE management_contracts SET status='ACTIVE' "
+                "WHERE tenant_id=? AND id=?", (TENANT_ID, contract_id))
+            contract = lock_contract(db, contract_id)
+            v1_id = g102_ensure_terms_v1(db, "management", contract,
+                                         actor_id=actor.user_id)
+            if v1_id is None:
+                invalid("V1 条項版本を生成できませんでした")
+            event = create_agreement_event(
+                db, actor, contract=contract, event_kind="CONCLUSION_INITIAL",
+                agreement_at=agreement_at,
+                agreeing_parties=values["agreeing_parties"],
+                agreement_evidence_ref=values["agreement_evidence_ref"],
+                final_content_hash=values["final_content_hash"],
+                payload={"terms_version_id": v1_id,
+                         "conclusion_commit": True},
+                terms_version_id=v1_id, source="USER_INPUT")
+            record_reconciliation(
+                db, actor, f"conclusion:{event['id']}:immediate",
+                f"lifecycle_events:{event['id']}",
+                "POST_COMMIT_RECONCILIATION",
+                "B2:3.3 immediate post-commit reconciliation: MATCHED")
+            audit105(db, actor, "g105.b2.conclusion_commit",
+                     "management_contracts", contract_id,
+                     ref=f"event:{event['id']}")
+            return {"event_id": event["id"], "terms_version_id": v1_id,
+                    "contract_status": "ACTIVE", "routed": "COMMITTED"}
+
+        return write(operation)
+
+    # -- PENDING_CONFIRMATION controlled intake (spec 3.3 / 5.3) ---------
+    @router.post("/lifecycle-events/{event_id}/controlled-intake/confirm")
+    def confirm_controlled_intake(event_id: int, payload: dict,
+                                  actor=Depends(executive)):
+        values = body_of(payload, ("terms_snapshot", "reason"),
+                         required=("reason",))
+        _check_str(values["reason"], "reason", 4000)
+
+        def operation(db):
+            event = get(db, "lifecycle_events", event_id, lock=True)
+            if event["event_kind"] not in ("CONCLUSION_INITIAL",
+                                           "CONCLUSION_RENEWAL",
+                                           "CONCLUSION_CHANGE"):
+                invalid("受控承接の対象事件種別ではありません")
+            if event["confirmation_status"] != "PENDING_CONFIRMATION":
+                conflict("PENDING_CONFIRMATION の事件のみ承接できます")
+            if event["subject_type"] != "MANAGEMENT_CONTRACT":
+                invalid("管理契约の事件のみ受控承接できます")
+            if int(event["recorded_by"] or 0) == int(actor.user_id):
+                invalid("受控承接の確認者は登记者と別人でなければ"
+                        "なりません（confirmed_by ≠ recorded_by）")
+            contract = lock_contract(db, event["subject_id"])
+            insert_append(db, actor, "confirmation_history", dict(
+                event_id=event_id, from_status="PENDING_CONFIRMATION",
+                to_status="CONFIRMED", actor_id=actor.user_id,
+                actor_type="USER", evidence_ref=None,
+                reason=values["reason"]))
+            db.execute(
+                """UPDATE lifecycle_events
+                   SET confirmation_status='CONFIRMED', confirmed_by=?,
+                       confirmed_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (actor.user_id, TENANT_ID, event_id))
+            fresh = get(db, "lifecycle_events", event_id)
+            terms_version_id = event["terms_version_id"]
+            if event["event_kind"] == "CONCLUSION_INITIAL":
+                from backend.rental import g102_ensure_terms_v1
+                db.execute(
+                    "UPDATE management_contracts SET status='ACTIVE' "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, contract["id"]))
+                contract = lock_contract(db, contract["id"])
+                terms_version_id = g102_ensure_terms_v1(
+                    db, "management", contract, actor_id=actor.user_id)
+                if terms_version_id is None:
+                    invalid("V1 条項版本を生成できませんでした")
+                db.execute(
+                    """UPDATE lifecycle_events SET terms_version_id=?
+                       WHERE tenant_id=? AND id=?""",
+                    (terms_version_id, TENANT_ID, event_id))
+                fresh = get(db, "lifecycle_events", event_id)
+            materialize(db, actor, fresh)
+            audit105(db, actor, "g105.b2.controlled_intake_confirm",
+                     "lifecycle_events", event_id,
+                     ref=f"terms_version:{terms_version_id}")
+            fresh_contract = get(db, "management_contracts",
+                                 contract["id"])
+            return {"event_id": event_id, "confirmation_status": "CONFIRMED",
+                    "terms_version_id": terms_version_id,
+                    "contract_status": fresh_contract["status"]}
+
+        return write(operation)
+
+    # -- VERSION_UNDER_REVIEW two-layer isolation (spec 3.4) --------------
+    @router.post("/versions/{version_id}/review-isolation",
+                 status_code=201)
+    def open_review_isolation(version_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, ("reason",), required=("reason",))
+        _check_str(values["reason"], "reason", 4000)
+
+        def operation(db):
+            version = get(db, "contract_terms_versions", version_id)
+            guard = lock_block_guard(db, actor, "VERSION", version_id)
+            if guard["is_blocked"]:
+                conflict("当該版本は既に VERSION_UNDER_REVIEW です")
+            update(db, actor, "block_registry", guard, dict(
+                is_blocked=1, block_reason="VERSION_UNDER_REVIEW",
+                basis_ref=f"spec:3.4 review isolation: {values['reason']}",
+                set_by=actor.user_id, set_at=_now(), released_by=None,
+                released_at=None, release_reason=None))
+            record_reconciliation(
+                db, actor, f"version-review:{version_id}:open",
+                f"contract_terms_versions:{version_id}",
+                "VERSION_UNDER_REVIEW",
+                "B2:3.4 layer-2: dependent money effects suspended; "
+                "consumption blocked at 02/03 entries (layer-1)")
+            audit105(db, actor, "g105.b2.review_isolation_open",
+                     "contract_terms_versions", version_id)
+            return {"version_id": version_id, "is_blocked": True,
+                    "contract_id": version["contract_id"]}
+
+        return write(operation)
+
+    @router.post("/versions/{version_id}/review-isolation/release")
+    def release_review_isolation(version_id: int, payload: dict,
+                                 actor=Depends(executive)):
+        values = body_of(payload, ("reason", "equivalence_evidence_ref"),
+                         required=("reason", "equivalence_evidence_ref"))
+        _check_str(values["reason"], "reason", 4000)
+
+        def operation(db):
+            get(db, "contract_terms_versions", version_id)
+            guard = lock_block_guard(db, actor, "VERSION", version_id)
+            if not guard["is_blocked"]:
+                conflict("VERSION_UNDER_REVIEW ではありません")
+            fresh = get(db, "block_registry", guard["id"])
+            update(db, actor, "block_registry", fresh, dict(
+                is_blocked=0, released_by=actor.user_id, released_at=_now(),
+                release_reason=(
+                    f"{values['reason']} | equivalence_evidence:"
+                    f"{values['equivalence_evidence_ref']}")))
+            record_reconciliation(
+                db, actor, f"version-review:{version_id}:release",
+                f"contract_terms_versions:{version_id}",
+                "VERSION_REVIEW_RELEASE",
+                "B2:3.4 released only by equivalence confirmation")
+            audit105(db, actor, "g105.b2.review_isolation_release",
+                     "contract_terms_versions", version_id)
+            return {"version_id": version_id, "is_blocked": False}
+
+        return write(operation)
+
+    # -- spec 3.6 ENDED transition ----------------------------------------
+    @router.post("/lifecycle-events/{event_id}/ended-transition")
+    def ended_transition(event_id: int, payload: dict,
+                         actor=Depends(executive)):
+        body_of(payload, ())
+
+        def operation(db):
+            event = get(db, "lifecycle_events", event_id, lock=True)
+            if event["event_kind"] != "TERMINATION_EFFECTIVE":
+                invalid("ENDED 遷移は TERMINATION_EFFECTIVE 登記時点でのみ"
+                        "行います")
+            if event["subject_type"] != "MANAGEMENT_CONTRACT":
+                invalid("管理契约の事件のみ対象です")
+            contract = lock_contract(db, event["subject_id"])
+            if contract["status"] != "ACTIVE":
+                conflict("ACTIVE 契约のみ ENDED へ遷移できます")
+            db.execute(
+                "UPDATE management_contracts SET status='ENDED' "
+                "WHERE tenant_id=? AND id=?",
+                (TENANT_ID, contract["id"]))
+            create_task(db, actor, event, "POST_TERMINATION_TASKS")
+            audit105(db, actor, "g105.b2.ended_transition",
+                     "management_contracts", contract["id"],
+                     ref=f"event:{event_id}")
+            return {"contract_id": contract["id"],
+                    "contract_status": "ENDED",
+                    "task_kind": "POST_TERMINATION_TASKS"}
+
+        return write(operation)
+
+    # -- spec 3.5 succession ----------------------------------------------
+    @router.post("/succession-mappings", status_code=201)
+    def register_succession(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "mapping_id", "contract_id", "predecessor_party_id",
+            "successor_party_id", "effective_from", "effective_precision",
+            "rights_scope", "basis_ref", "new_destination_id",
+        ), required=("mapping_id", "contract_id", "predecessor_party_id",
+                     "basis_ref"))
+        if not _is_int(values["mapping_id"]):
+            invalid("mapping_id は整数で指定してください")
+        _check_refs(values, {"basis_ref": "RECORD_REF"})
+
+        def operation(db):
+            contract = get(db, "management_contracts",
+                           values["contract_id"])
+            get(db, "parties", values["predecessor_party_id"])
+            if values.get("successor_party_id") is not None:
+                get(db, "parties", values["successor_party_id"])
+            if int(contract["owner_party_id"]) != \
+                    int(values["predecessor_party_id"]):
+                invalid("predecessor は契约の現 owner でなければなりません")
+            row_id = insert(db, actor, "succession_mappings", dict(
+                mapping_id=values["mapping_id"],
+                contract_id=values["contract_id"],
+                predecessor_party_id=values["predecessor_party_id"],
+                successor_party_id=values.get("successor_party_id"),
+                effective_from=_pdate(values.get("effective_from"),
+                                      "effective_from"),
+                effective_precision=values.get("effective_precision"),
+                rights_scope=(json.dumps(values["rights_scope"],
+                                         ensure_ascii=False)
+                              if values.get("rights_scope") else None),
+                basis_ref=values["basis_ref"],
+                status=("REGISTERED" if values.get("successor_party_id")
+                        else "PENDING_SUCCESSOR"),
+                confirmed_by=None, confirmed_at=None,
+                new_destination_id=values.get("new_destination_id"),
+                created_actor_type="USER"))
+            audit105(db, actor, "g105.succession_mappings.register",
+                     "succession_mappings", row_id)
+            return get(db, "succession_mappings", row_id)
+
+        return write(operation)
+
+    @router.post("/succession-mappings/{row_id}/confirm")
+    def confirm_succession(row_id: int, payload: dict,
+                           actor=Depends(executive)):
+        values = body_of(payload, ("successor_party_id",
+                                   "new_destination_id", "effective_from"),
+                         required=())
+
+        def operation(db):
+            mapping = get(db, "succession_mappings", row_id, lock=True)
+            if mapping["status"] == "CONFIRMED":
+                conflict("承継映射は既に CONFIRMED です")
+            if int(mapping["created_by"]) == int(actor.user_id):
+                invalid("承継映射の確定は登记者以外が行わなければなりません"
+                        "（§15）")
+            successor = values.get("successor_party_id") or \
+                mapping["successor_party_id"]
+            if successor is None:
+                invalid("successor_party_id が未確定です")
+            get(db, "parties", successor)
+            dest_id = values.get("new_destination_id") or \
+                mapping["new_destination_id"]
+            update(db, actor, "succession_mappings", mapping, dict(
+                successor_party_id=successor,
+                new_destination_id=dest_id,
+                effective_from=(_pdate(values.get("effective_from"),
+                                       "effective_from")
+                                or mapping["effective_from"]),
+                status="CONFIRMED", confirmed_by=actor.user_id,
+                confirmed_at=_now()))
+            fresh = get(db, "succession_mappings", row_id)
+            audit105(db, actor, "g105.succession_mappings.confirm",
+                     "succession_mappings", row_id)
+            return fresh
+
+        return write(operation)
+
+    def succession_attribution(db, contract_id, on_date):
+        mapping = db.execute(
+            """SELECT * FROM succession_mappings WHERE tenant_id=?
+               AND contract_id=? AND status='CONFIRMED'
+               AND (effective_from IS NULL OR effective_from<=?)
+               ORDER BY effective_from DESC, id DESC LIMIT 1""",
+            (TENANT_ID, contract_id, on_date)).fetchone()
+        if mapping is None:
+            return None
+        return mapping
+
+    @router.get("/contracts/{contract_id}/payee-attribution",
+                dependencies=[Depends(g105_read)])
+    def payee_attribution(contract_id: int, on: str):
+        on_date = _pdate(on, "on")
+        with connect() as db:
+            contract = get(db, "management_contracts", contract_id)
+            mapping = succession_attribution(db, contract_id, on_date)
+            if mapping is None:
+                return {"contract_id": contract_id,
+                        "payee_party_id": contract["owner_party_id"],
+                        "source": "CONTRACT",
+                        "b16_exception_eligible": False}
+            return {"contract_id": contract_id,
+                    "payee_party_id": mapping["successor_party_id"],
+                    "source": "SUCCESSION_MAPPING",
+                    "mapping_id": mapping["id"],
+                    "rights_scope": _jload(mapping["rights_scope"]),
+                    "b16_exception_eligible": True}
+
+    @router.get("/contracts/{contract_id}/b16-exception-check",
+                dependencies=[Depends(g105_read)])
+    def b16_exception_check(contract_id: int, on: str,
+                            destination_id: int):
+        """PATCH-02-08 consumption: the B16 exception needs BOTH a
+        CONFIRMED succession mapping AND a confirmed (ACTIVE) new
+        destination of the successor."""
+        on_date = _pdate(on, "on")
+        with connect() as db:
+            mapping = succession_attribution(db, contract_id, on_date)
+            if mapping is None:
+                return {"eligible": False,
+                        "reason": "no CONFIRMED succession mapping"}
+            dest = db.execute(
+                """SELECT * FROM remittance_destinations WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, destination_id)).fetchone()
+            if dest is None:
+                raise HTTPException(404, "対象データが見つかりません")
+            ok = (int(dest["payee_party_id"]) ==
+                  int(mapping["successor_party_id"])
+                  and dest["status"] == "ACTIVE")
+            return {"eligible": bool(ok),
+                    "mapping_id": mapping["id"],
+                    "destination_status": dest["status"]}
+
+    @router.get("/contracts/{contract_id}/document-attribution",
+                dependencies=[Depends(g105_read)])
+    def document_attribution(contract_id: int, on: str):
+        """PATCH-04-07 consumption: new documents follow the mapping;
+        already-issued documents are never rewritten; while the
+        successor is unconfirmed, attribution-dependent issuance is
+        held."""
+        on_date = _pdate(on, "on")
+        with connect() as db:
+            contract = get(db, "management_contracts", contract_id)
+            mapping = succession_attribution(db, contract_id, on_date)
+            pending = db.execute(
+                """SELECT COUNT(*) AS n FROM succession_mappings
+                   WHERE tenant_id=? AND contract_id=?
+                     AND status<>'CONFIRMED'""",
+                (TENANT_ID, contract_id)).fetchone()["n"]
+            if mapping is not None:
+                return {"party_id": mapping["successor_party_id"],
+                        "source": "SUCCESSION_MAPPING",
+                        "issuance_held": False}
+            if pending:
+                return {"party_id": contract["owner_party_id"],
+                        "source": "CONTRACT", "issuance_held": True,
+                        "reason": "successor unconfirmed: attribution-"
+                                  "dependent issuance held (PATCH-04-07)"}
+            return {"party_id": contract["owner_party_id"],
+                    "source": "CONTRACT", "issuance_held": False}
+
+    # -- PATCH-03-02 execution blocks --------------------------------------
+    def active_blocks(db, obligation_id):
+        return db.execute(
+            """SELECT * FROM execution_blocks WHERE tenant_id=?
+               AND obligation_id=? AND status='ACTIVE' ORDER BY id""",
+            (TENANT_ID, obligation_id)).fetchall()
+
+    def set_execution_block(db, actor, obligation_id, reason, basis_ref,
+                            set_by):
+        existing = db.execute(
+            """SELECT * FROM execution_blocks WHERE tenant_id=?
+               AND obligation_id=? AND reason=? AND status='ACTIVE'""",
+            (TENANT_ID, obligation_id, reason)).fetchone()
+        if existing is not None:
+            return existing
+        row_id = insert(db, actor, "execution_blocks", dict(
+            block_id=db.execute(
+                "SELECT COALESCE(MAX(block_id),0)+1 AS n FROM "
+                "execution_blocks WHERE tenant_id=?",
+                (TENANT_ID,)).fetchone()["n"],
+            obligation_id=obligation_id, reason=reason, status="ACTIVE",
+            basis_ref=basis_ref, set_by=set_by, set_at=_now(),
+            released_by=None, released_at=None, release_reason=None,
+            successor_obligation_id=None,
+            created_actor_type=("SYSTEM" if set_by is None else "USER")))
+        return get(db, "execution_blocks", row_id)
+
+    @router.post("/execution-blocks/succession-risk", status_code=201)
+    def register_succession_risk(payload: dict, actor=Depends(manager)):
+        """Two-layer hold at succession-risk registration (PATCH-03-02):
+        (1) the successor destination is prevented from becoming ACTIVE
+        (status stays PENDING_CONFIRMATION, audit-noted), and (2) every
+        unfinished obligation of the contract gets an ACTIVE execution
+        block. Gates (INSTRUCT/EXECUTE/RESUBMIT/RESULT_PROCESS) are
+        enforced by check_execution_gate below."""
+        values = body_of(payload, ("contract_id", "mapping_id", "basis_ref"),
+                         required=("contract_id", "basis_ref"))
+        _check_refs(values, {"basis_ref": "RECORD_REF"})
+
+        def operation(db):
+            contract = get(db, "management_contracts", values["contract_id"])
+            dest_ids = set()
+            if values.get("mapping_id") is not None:
+                mapping = get(db, "succession_mappings",
+                              values["mapping_id"])
+                if mapping["new_destination_id"]:
+                    dest_ids.add(int(mapping["new_destination_id"]))
+            for obl in db.execute(
+                    """SELECT * FROM remittance_obligations
+                       WHERE tenant_id=? AND settlement_id IN
+                         (SELECT id FROM owner_settlements
+                          WHERE tenant_id=? AND management_contract_id=?)
+                         AND status NOT IN ('CONFIRMED','CANCELLED',
+                                            'SUCCESSION_REPLACED')""",
+                    (TENANT_ID, TENANT_ID, contract["id"])).fetchall():
+                set_execution_block(db, actor, obl["id"], "SUCCESSION_RISK",
+                                    values["basis_ref"], actor.user_id)
+                if obl["payee_destination_id"]:
+                    dest_ids.add(int(obl["payee_destination_id"]))
+            held = []
+            for dest_id in sorted(dest_ids):
+                dest = db.execute(
+                    """SELECT * FROM remittance_destinations
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, dest_id)).fetchone()
+                if dest is not None and dest["status"] == "PENDING_CONFIRMATION":
+                    held.append(dest_id)
+            audit105(db, actor, "g105.execution_blocks.succession_risk",
+                     "management_contracts", contract["id"],
+                     ref=f"destinations_held:{sorted(held)}")
+            blocked = db.execute(
+                """SELECT COUNT(*) AS n FROM execution_blocks eb
+                   WHERE eb.tenant_id=? AND eb.status='ACTIVE'
+                     AND eb.reason='SUCCESSION_RISK' AND eb.obligation_id IN
+                       (SELECT id FROM remittance_obligations
+                        WHERE tenant_id=? AND settlement_id IN
+                          (SELECT id FROM owner_settlements
+                           WHERE tenant_id=? AND management_contract_id=?))""",
+                (TENANT_ID, TENANT_ID, TENANT_ID,
+                 contract["id"])).fetchone()["n"]
+            return {"contract_id": contract["id"],
+                    "blocked_obligations": blocked,
+                    "destinations_held": held}
+
+        return write(operation)
+
+    @router.post("/execution-blocks/{block_id}/release")
+    def release_execution_block(block_id: int, payload: dict,
+                                actor=Depends(executive)):
+        values = body_of(payload, ("reason",), required=("reason",))
+        _check_str(values["reason"], "reason", 4000)
+
+        def operation(db):
+            block = get(db, "execution_blocks", block_id, lock=True)
+            if block["status"] != "ACTIVE":
+                conflict("ACTIVE な執行阻断のみ解除できます")
+            update(db, actor, "execution_blocks", block, dict(
+                status="RELEASED", released_by=actor.user_id,
+                released_at=_now(), release_reason=values["reason"]))
+            audit105(db, actor, "g105.execution_blocks.release",
+                     "execution_blocks", block_id)
+            return get(db, "execution_blocks", block_id)
+
+        return write(operation)
+
+    @router.get("/obligations/{obligation_id}/execution-gate",
+                dependencies=[Depends(g105_read)])
+    def execution_gate(obligation_id: int, gate: str):
+        if gate not in EXECUTION_GATES:
+            invalid("gate は INSTRUCT/EXECUTE/RESUBMIT/RESULT_PROCESS の"
+                    "いずれかです")
+        with connect() as db:
+            get(db, "remittance_obligations", obligation_id)
+            blocks = active_blocks(db, obligation_id)
+            return {"obligation_id": obligation_id, "gate": gate,
+                    "allowed": not blocks,
+                    "active_blocks": [
+                        {"block_id": b["id"], "reason": b["reason"]}
+                        for b in blocks]}
+
+    # -- PATCH-03-02 successor obligations ---------------------------------
+    @router.post("/obligations/{obligation_id}/successor", status_code=201)
+    def create_successor_obligation(obligation_id: int, payload: dict,
+                                    actor=Depends(executive)):
+        """Atomic with the predecessor's SUCCESSION_REPLACED close:
+        identity establishment (executive, separate from payment
+        execution qualification) -- INSTRUCTED/UNKNOWN predecessors need
+        a determined result first; FAILED / partially paid predecessors
+        pass only the remaining amount; fund holds carry over; every
+        non-identity-blocking ACTIVE block is carried to the successor
+        atomically; the predecessor link is UNIQUE (one successor)."""
+        values = body_of(payload, (
+            "idempotency_key", "result_determination", "paid_amount",
+            "new_destination_id", "fund_account_id",
+        ), required=("idempotency_key",))
+
+        def operation(db):
+            obl = get(db, "remittance_obligations", obligation_id,
+                      lock=True)
+            status = obl["status"]
+            if status == "SUCCESSION_REPLACED":
+                conflict("当該義務は既に SUCCESSION_REPLACED で終結して"
+                         "います（後継は 1 件のみ）")
+            determination = values.get("result_determination") or {}
+            paid = values.get("paid_amount")
+            if status in ("INSTRUCTED", "UNKNOWN"):
+                if determination.get("outcome") not in (
+                        "CONFIRMED_PAID", "CONFIRMED_UNPAID", "FAILED"):
+                    invalid("INSTRUCTED／UNKNOWN の後継は結果確定が先行"
+                            "条件です（PATCH-03-02）")
+                if determination["outcome"] == "CONFIRMED_PAID":
+                    paid = obl["amount"]
+                elif determination["outcome"] == "CONFIRMED_UNPAID":
+                    paid = 0
+            if paid is None:
+                paid = 0
+            if not _is_int(paid) or paid < 0 or paid > int(obl["amount"]):
+                invalid("paid_amount が義務額の範囲外です")
+            remaining = int(obl["amount"]) - int(paid)
+            if remaining <= 0:
+                invalid("承継可能な残額がありません")
+            blocks = active_blocks(db, obligation_id)
+            if any(b["reason"] in IDENTITY_BLOCKING_REASONS
+                   for b in blocks):
+                conflict("承継未確定の阻断が ACTIVE のため後継義務の身份"
+                         "建立はできません（身份建立資格と付款執行資格の"
+                         "分離）")
+            dest_id = values.get("new_destination_id") or \
+                obl["payee_destination_id"]
+            fund_id = values.get("fund_account_id") or \
+                obl["fund_account_id"]
+            account, holds = (lock_fund_account(db, fund_id)
+                              if fund_id else (None, []))
+            # The successor obligation carries its own settlement
+            # identity: a SUPPLEMENTARY settlement of the predecessor's
+            # settlement (the plain UNIQUE(tenant, settlement_id) on
+            # remittance_obligations -- which an FK depends on -- stays
+            # intact), while the debt identity chain is the
+            # predecessor_obligation_id link plus the audit trail.
+            orig = get(db, "owner_settlements", obl["settlement_id"])
+            db.execute(
+                """INSERT INTO owner_settlements
+                   (tenant_id, settlement_code, management_contract_id,
+                    settlement_month, cutoff_date,
+                    opening_available_balance, collected_income,
+                    management_fee, approved_expenses, adjustment_amount,
+                    payable_amount, closing_available_balance,
+                    outstanding_expense_balance, calculation_snapshot,
+                    status, settlement_kind, original_settlement_id,
+                    supplementary_seq, created_by, updated_by)
+                   SELECT tenant_id, ?, management_contract_id,
+                    settlement_month, cutoff_date,
+                    opening_available_balance, collected_income,
+                    management_fee, approved_expenses, adjustment_amount,
+                    ?, closing_available_balance,
+                    outstanding_expense_balance, calculation_snapshot,
+                    'FINALIZED', 'SUPPLEMENTARY', id,
+                    (SELECT COALESCE(MAX(s2.supplementary_seq),0)+1
+                     FROM owner_settlements s2
+                     WHERE s2.original_settlement_id =
+                           owner_settlements.id),
+                    ?, ?
+                   FROM owner_settlements WHERE tenant_id=? AND id=?""",
+                (f"STL-SUCC-{uuid.uuid4().hex[:12]}", remaining,
+                 actor.user_id, actor.user_id, TENANT_ID, orig["id"]))
+            succ_settlement_id = db.execute(
+                "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+            successor_id = insert(db, actor, "remittance_obligations", dict(
+                settlement_id=succ_settlement_id,
+                payee_destination_id=dest_id,
+                destination_snapshot=obl["destination_snapshot"],
+                amount=remaining, status="OPEN",
+                fund_account_id=fund_id,
+                idempotency_key=values["idempotency_key"],
+                predecessor_obligation_id=obligation_id))
+            update(db, actor, "remittance_obligations", obl, dict(
+                status="SUCCESSION_REPLACED"))
+            carried = []
+            for block in blocks:
+                if block["reason"] in IDENTITY_BLOCKING_REASONS:
+                    continue
+                update(db, actor, "execution_blocks", block, dict(
+                    successor_obligation_id=successor_id))
+                set_execution_block(db, actor, successor_id,
+                                    block["reason"], block["basis_ref"],
+                                    block["set_by"])
+                carried.append(block["reason"])
+            if account is not None:
+                for hold in holds:
+                    if hold["status"] == "ACTIVE" and \
+                            int(hold["held_amount"]) > 0:
+                        insert(db, actor, "fund_account_holds", dict(
+                            fund_account_id=account["id"],
+                            hold_reason="SUCCESSION_CARRYOVER",
+                            source_type="remittance_obligations",
+                            source_id=successor_id,
+                            held_amount=hold["held_amount"],
+                            released_amount=0, status="ACTIVE",
+                            idempotency_key=(
+                                f"succession-carry:{successor_id}:"
+                                f"{hold['id']}")))
+            audit105(db, actor, "g105.obligations.successor",
+                     "remittance_obligations", successor_id,
+                     ref=f"predecessor:{obligation_id} remaining:{remaining} "
+                         f"carried_blocks:{carried}")
+            return get(db, "remittance_obligations", successor_id)
+
+        return write(operation)
+
+    # -- spec 4 amendment flow ----------------------------------------------
+    @router.post("/amendment-proposals", status_code=201)
+    def register_proposal(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "proposal_id", "contract_id", "change_type", "after_snapshot",
+            "reason", "planned_effective_date",
+        ), required=("proposal_id", "contract_id", "change_type",
+                     "after_snapshot", "reason", "planned_effective_date"))
+        if not _is_int(values["proposal_id"]):
+            invalid("proposal_id は整数で指定してください")
+        if values["change_type"] not in B2_CHANGE_TYPES:
+            invalid("change_type が値域外です")
+        if not isinstance(values["after_snapshot"], dict):
+            invalid("after_snapshot は object が必要です")
+
+        def operation(db):
+            contract = lock_contract(db, values["contract_id"])
+            if contract["status"] != "ACTIVE":
+                conflict("amendment 提案は ACTIVE 契约にのみ登記できます")
+            current = latest_version(db, contract["id"])
+            if current is None:
+                invalid("現行条項版本が存在しません")
+            before = _jload(current["terms_snapshot"], {})
+            row_id = insert(db, actor, "amendment_proposals", dict(
+                proposal_id=values["proposal_id"],
+                contract_id=contract["id"],
+                change_type=values["change_type"],
+                before_snapshot=json.dumps(before, ensure_ascii=False),
+                after_snapshot=json.dumps(values["after_snapshot"],
+                                          ensure_ascii=False),
+                reason=values["reason"],
+                planned_effective_date=_pdate(
+                    values["planned_effective_date"],
+                    "planned_effective_date"),
+                proposal_status="DRAFT", reviewed_by=None,
+                reviewed_at=None, amendment_id=None,
+                agreement_event_id=None, created_actor_type="USER"))
+            audit105(db, actor, "g105.amendment_proposals.register",
+                     "amendment_proposals", row_id)
+            return get(db, "amendment_proposals", row_id)
+
+        return write(operation)
+
+    @router.post("/amendment-proposals/{row_id}/review")
+    def review_proposal(row_id: int, payload: dict,
+                        actor=Depends(executive)):
+        values = body_of(payload, ("decision",), required=("decision",))
+        if values["decision"] not in ("APPROVED", "REJECTED_INTERNAL",
+                                      "WITHDRAWN"):
+            invalid("decision が値域外です")
+
+        def operation(db):
+            proposal = get(db, "amendment_proposals", row_id, lock=True)
+            if proposal["proposal_status"] not in ("DRAFT", "PENDING_CREATED"):
+                conflict("審査可能な提案状態ではありません")
+            if values["decision"] in ("REJECTED_INTERNAL", "WITHDRAWN"):
+                # spec 4.4: the same transaction cancels the pre-created
+                # PENDING amendment; a reverse amendment is NOT the
+                # routine remedy.
+                if proposal["amendment_id"] is not None:
+                    amendment = get(db, "management_contract_amendments",
+                                    proposal["amendment_id"], lock=True)
+                    if amendment["approval_status"] == "PENDING":
+                        update(db, actor, "management_contract_amendments",
+                               amendment, dict(approval_status="CANCELLED"))
+                update(db, actor, "amendment_proposals", proposal, dict(
+                    proposal_status=values["decision"],
+                    reviewed_by=actor.user_id, reviewed_at=_now()))
+            else:
+                if proposal["proposal_status"] != "DRAFT":
+                    conflict("PENDING amendment は既に生成済みです")
+                # Pre-create the PENDING amendment (spec 4.2 flow): the
+                # proposed snapshot for the change re-explanation is this
+                # amendment's after_snapshot, and created_by is the
+                # PENDING creator for the second-person check.
+                _before = _jload(proposal["before_snapshot"], {}) or {}
+                _after = _jload(proposal["after_snapshot"], {}) or {}
+                _keys = [k for k in _after if _before.get(k) != _after[k]]
+                _seq = db.execute(
+                    """SELECT COALESCE(MAX(amendment_seq),0) AS n
+                       FROM management_contract_amendments
+                       WHERE tenant_id=? AND contract_id=?""",
+                    (TENANT_ID, proposal["contract_id"])).fetchone()["n"]
+                amendment_id = insert(db, actor,
+                                      "management_contract_amendments", dict(
+                    contract_id=proposal["contract_id"],
+                    amendment_seq=int(_seq) + 1,
+                    change_type=proposal["change_type"],
+                    before_snapshot=json.dumps(
+                        {k: _before.get(k) for k in _keys},
+                        ensure_ascii=False),
+                    after_snapshot=json.dumps(
+                        {k: _after.get(k) for k in _keys},
+                        ensure_ascii=False),
+                    reason=proposal["reason"],
+                    effective_date=proposal["planned_effective_date"],
+                    approval_status="PENDING"))
+                update(db, actor, "amendment_proposals", proposal, dict(
+                    proposal_status="PENDING_CREATED",
+                    amendment_id=amendment_id,
+                    reviewed_by=actor.user_id, reviewed_at=_now()))
+            fresh = get(db, "amendment_proposals", row_id)
+            audit105(db, actor, "g105.amendment_proposals.review",
+                     "amendment_proposals", row_id,
+                     ref=f"decision:{values['decision']}")
+            return fresh
+
+        return write(operation)
+
+    B2_FIELD_MATRIX = {
+        "FEE_TERMS": {"fee_plan_id"},
+        "SCHEDULE_TERMS": {"settlement_cutoff_day", "remittance_day"},
+        "CONTACT_TERMS": {"contact_note", "deposit_custodian"},
+        "DESTINATION": {"payee_destination_id", "payee_party_id"},
+        "UNITS": {"unit_ids"},
+        "TERM": {"start_date", "end_date"},
+        "BRANCH": {"branch_id"},
+        "OTHER": {"deposit_custodian"},
+    }
+
+    def validate_b2_change(db, contract, change_type, before, after):
+        """Field-matrix validation mirroring the 02 validate_change_fields
+        management matrix (the original is private to the 02 closure):
+        identity fields are immutable, only whitelisted fields may ride
+        a change type, and a payee change is DESTINATION-only and bound
+        to an ACTIVE destination of the new payee."""
+        if change_type not in B2_FIELD_MATRIX:
+            invalid("change_type が正しくありません")
+        delta = {k: v for k, v in after.items() if before.get(k) != v}
+        if not delta:
+            invalid("変更内容を指定してください")
+        identity = {"owner_party_id", "principal_party_id", "contract_code"}
+        if identity & delta.keys():
+            invalid("変更で当事者は変更できません。新契約として締結して"
+                    "ください")
+        if "payee_party_id" in delta and change_type != "DESTINATION":
+            invalid("payee の変更は DESTINATION 変更でのみ指定できます")
+        allowed = B2_FIELD_MATRIX[change_type]
+        for key in delta:
+            if key in ("fee_plan_version", "fee_plan_snapshot") and \
+                    "fee_plan_id" in delta:
+                continue
+            if key not in allowed:
+                invalid(f"この変更種別（{change_type}）では変更できない"
+                        f"項目です（{key}）")
+        if change_type == "DESTINATION" and "payee_party_id" in delta:
+            dest_id = delta.get("payee_destination_id")
+            if not _is_int(dest_id):
+                invalid("payee 変更には確定済み送金先バージョンが必要です")
+            dest = get(db, "remittance_destinations", dest_id)
+            if int(dest["payee_party_id"]) != int(delta["payee_party_id"]) \
+                    or dest["status"] != "ACTIVE":
+                invalid("payee 変更は新 payee の ACTIVE な送金先に"
+                        "結び付けなければなりません")
+        return delta
+
+    def commit_amendments_core(db, actor, *, contract, proposals,
+                               agreement_at, agreeing_parties,
+                               agreement_evidence_ref, final_content_hash,
+                               effective_date):
+        """Same-day multi-change composition, mirroring the 02 section
+        3.3 rule (base = the version effective the day before, or
+        today's already-CONFIRMED version; same-day predecessors become
+        SUPERSEDED with effective_to = effective date; new version is
+        max+1; EVERY amendment's creator must differ from the confirmer
+        -- the 02 rule, which section 4.2 incorporates in full)."""
+        base = resolve_version_on(db, contract["id"],
+                                  effective_date - timedelta(days=1))
+        if base is None:
+            base = db.execute(
+                """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+                   AND contract_id=? AND effective_from=?
+                   AND version_status='EFFECTIVE'
+                   ORDER BY terms_version DESC LIMIT 1""",
+                (TENANT_ID, contract["id"], effective_date)).fetchone()
+        if base is None:
+            invalid("合成の基礎となる条項版本が解決できません")
+        merged = _jload(base["terms_snapshot"], {}) or {}
+        amendment_ids = []
+        prepared = []
+        for proposal in proposals:
+            amendment = get(db, "management_contract_amendments",
+                            proposal["amendment_id"], lock=True)
+            if amendment["approval_status"] != "PENDING":
+                conflict("PENDING でない amendment が含まれています")
+            if proposal["change_type"] in SECOND_PERSON_TYPES and \
+                    int(amendment["created_by"]) == int(actor.user_id):
+                invalid("FEE_TERMS／DESTINATION／UNITS の確認者は PENDING "
+                        "生成者と別人でなければなりません（§4.2）")
+            delta = validate_b2_change(
+                db, contract, proposal["change_type"],
+                _jload(proposal["before_snapshot"], {}) or {},
+                _jload(proposal["after_snapshot"], {}) or {})
+            merged.update(delta)
+            amendment_ids.append(int(proposal["amendment_id"]))
+            prepared.append((proposal, amendment))
+        siblings = db.execute(
+            """SELECT DISTINCT created_by FROM
+               management_contract_amendments WHERE tenant_id=?
+               AND contract_id=? AND effective_date=?
+               AND approval_status='CONFIRMED' AND id NOT IN (%s)""" % (
+                ",".join("?" * len(amendment_ids))),
+            (TENANT_ID, contract["id"], effective_date,
+             *amendment_ids)).fetchall()
+        for sib in siblings:
+            if int(sib["created_by"]) == int(actor.user_id):
+                conflict("同日合成では各 amendment の作成者と確認者を"
+                         "分離しなければなりません（02 §3.3）")
+        for proposal, amendment in prepared:
+            update(db, actor, "management_contract_amendments", amendment,
+                   dict(approval_status="CONFIRMED",
+                        confirmed_by=actor.user_id))
+        for old in db.execute(
+                """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+                   AND contract_id=? AND effective_from>=?
+                   AND version_status<>'SUPERSEDED'
+                   ORDER BY effective_from""",
+                (TENANT_ID, contract["id"], effective_date)).fetchall():
+            if int(old["id"]) == int(base["id"]) and \
+                    old["effective_from"] < effective_date:
+                update(db, actor, "contract_terms_versions", old,
+                       dict(effective_to=effective_date))
+            elif int(old["id"]) != int(base["id"]):
+                update(db, actor, "contract_terms_versions", old, dict(
+                    version_status="SUPERSEDED",
+                    effective_to=(effective_date
+                                  if old["effective_from"] >= effective_date
+                                  else old["effective_to"])))
+        max_version = db.execute(
+            """SELECT COALESCE(MAX(terms_version),0) AS n
+               FROM contract_terms_versions WHERE tenant_id=?
+               AND contract_id=?""",
+            (TENANT_ID, contract["id"])).fetchone()["n"]
+        new_version_id = insert(db, actor, "contract_terms_versions", dict(
+            contract_id=contract["id"], terms_version=max_version + 1,
+            effective_from=effective_date, effective_to=None,
+            version_status="EFFECTIVE",
+            terms_snapshot=json.dumps(merged, ensure_ascii=False)))
+        version_map = {str(aid): new_version_id for aid in amendment_ids}
+        event = create_agreement_event(
+            db, actor, contract=contract, event_kind="CONCLUSION_CHANGE",
+            agreement_at=agreement_at, agreeing_parties=agreeing_parties,
+            agreement_evidence_ref=agreement_evidence_ref,
+            final_content_hash=final_content_hash,
+            payload={"amendment_ids": amendment_ids,
+                     "amendment_version_map": version_map},
+            terms_version_id=new_version_id, source="USER_INPUT")
+        for proposal, _amendment in prepared:
+            update(db, actor, "amendment_proposals", proposal, dict(
+                proposal_status="COMMITTED", agreement_event_id=event["id"]))
+        return event, new_version_id, amendment_ids, version_map
+
+    @router.post("/contracts/{contract_id}/amendments/commit")
+    def commit_amendments(contract_id: int, payload: dict,
+                          actor=Depends(executive)):
+        values = body_of(payload, (
+            "proposal_ids", "agreement_at", "agreeing_parties",
+            "agreement_evidence_ref", "final_content_hash",
+            "effective_date", "dependencies",
+        ), required=("proposal_ids", "agreement_at", "agreeing_parties",
+                     "agreement_evidence_ref", "final_content_hash",
+                     "effective_date"))
+        if not isinstance(values["proposal_ids"], list) or \
+                not values["proposal_ids"]:
+            invalid("proposal_ids は 1 件以上の配列が必要です")
+        agreement_at = _pdt(values["agreement_at"], "agreement_at")
+        effective_date = _pdate(values["effective_date"], "effective_date")
+
+        def operation(db):
+            lock_dependency_set(db, actor, values.get("dependencies"),
+                                [contract_id])
+            contract = lock_contract(db, contract_id)
+            if contract["status"] != "ACTIVE":
+                conflict("amendment 原子提交は ACTIVE 契约にのみ適用"
+                         "できます")
+            proposals = []
+            for pid in values["proposal_ids"]:
+                proposal = get(db, "amendment_proposals", pid, lock=True)
+                if int(proposal["contract_id"]) != contract_id or \
+                        proposal["proposal_status"] != "PENDING_CREATED" or \
+                        proposal["amendment_id"] is None:
+                    invalid("PENDING_CREATED でない提案が含まれています")
+                proposals.append(proposal)
+            root_key = f"EXPL-CHG:{proposals[0]['amendment_id']}"
+            state, inst = ready_recheck(
+                db, root_key=root_key, contract_id=contract_id,
+                doc_type="EXPLANATION_CHANGE",
+                final_content_hash=values["final_content_hash"],
+                agreement_at=agreement_at)
+            if state == "HISTORICAL":
+                return route_to_historical(
+                    db, actor, contract=contract,
+                    event_kind="CONCLUSION_CHANGE",
+                    agreement_at=agreement_at,
+                    agreeing_parties=values["agreeing_parties"],
+                    agreement_evidence_ref=values["agreement_evidence_ref"],
+                    final_content_hash=values["final_content_hash"],
+                    payload={"proposal_ids": values["proposal_ids"]})
+            event, version_id, amendment_ids, version_map = \
+                commit_amendments_core(
+                    db, actor, contract=contract, proposals=proposals,
+                    agreement_at=agreement_at,
+                    agreeing_parties=values["agreeing_parties"],
+                    agreement_evidence_ref=values["agreement_evidence_ref"],
+                    final_content_hash=values["final_content_hash"],
+                    effective_date=effective_date)
+            return {"event_id": event["id"], "terms_version_id": version_id,
+                    "amendment_ids": amendment_ids,
+                    "amendment_version_map": version_map,
+                    "routed": "COMMITTED"}
+
+        return write(operation)
+
+    @router.get("/conclusion-events/{event_id}/document-obligation",
+                dependencies=[Depends(g105_read)])
+    def merged_document_obligation(event_id: int):
+        """PATCH-04-05: exactly one merged document-obligation set per
+        conclusion event; the root is CONCL:<event_id>, children keep
+        their own references, the lookup is idempotent, and sufficiency
+        is judged on the merged set as a whole."""
+        with connect() as db:
+            event = get(db, "lifecycle_events", event_id)
+            payload = _jload(event["payload"], {}) or {}
+            return {"root": f"CONCL:{event_id}",
+                    "event_id": event_id,
+                    "amendment_ids": payload.get("amendment_ids", []),
+                    "amendment_version_map":
+                        payload.get("amendment_version_map", {}),
+                    "task_kinds": [t["task_kind"] for t in db.execute(
+                        """SELECT DISTINCT task_kind FROM post_event_tasks
+                           WHERE tenant_id=? AND source_event_id=?""",
+                        (TENANT_ID, event_id)).fetchall()]}
+
+    # -- spec 4.3 equivalence confirmation ----------------------------------
+    @router.post("/versions/{version_id}/equivalence-confirmation")
+    def confirm_version_equivalence(version_id: int, payload: dict,
+                                    actor=Depends(executive)):
+        values = body_of(payload, (
+            "agreement_at", "agreeing_parties", "agreement_evidence_ref",
+            "final_content_hash", "equivalence_evidence",
+        ), required=("agreement_at", "agreeing_parties",
+                     "agreement_evidence_ref", "final_content_hash",
+                     "equivalence_evidence"))
+        agreement_at = _pdt(values["agreement_at"], "agreement_at")
+
+        def operation(db):
+            version = get(db, "contract_terms_versions", version_id)
+            contract = lock_contract(db, version["contract_id"])
+            event = create_agreement_event(
+                db, actor, contract=contract,
+                event_kind="EQUIVALENCE_CONFIRMATION",
+                agreement_at=agreement_at,
+                agreeing_parties=values["agreeing_parties"],
+                agreement_evidence_ref=values["agreement_evidence_ref"],
+                final_content_hash=values["final_content_hash"],
+                payload={"terms_version_id": version_id},
+                terms_version_id=version_id, source="USER_INPUT",
+                equivalence_evidence=values["equivalence_evidence"])
+            guard = lock_block_guard(db, actor, "VERSION", version_id)
+            released = False
+            if guard["is_blocked"]:
+                fresh = get(db, "block_registry", guard["id"])
+                update(db, actor, "block_registry", fresh, dict(
+                    is_blocked=0, released_by=actor.user_id,
+                    released_at=_now(),
+                    release_reason="equivalence confirmation event "
+                                   f"{event['id']}"))
+                released = True
+            audit105(db, actor, "g105.b2.equivalence_confirmation",
+                     "contract_terms_versions", version_id,
+                     ref=f"event:{event['id']}")
+            return {"event_id": event["id"], "version_id": version_id,
+                    "isolation_released": released}
+
+        return write(operation)
+
+    # -- spec 5 renewal (management side) -----------------------------------
+    RENEWAL_CLASSES = ("RENEWAL_AGREED", "NOTICE_ONLY", "ESCALATION_REVIEW",
+                       "NO_RENEWAL", "OUT_OF_SCOPE")
+
+    @router.post("/renewals/extract")
+    def extract_renewals(payload: dict, actor=Depends(manager)):
+        """Spec 5.1 extraction: the term end is read from the terms
+        snapshot (never the contract master); the mother set is every
+        distinct term_identity (contract x term window) whose end falls
+        in the window; classes are mutually exclusive and their counts
+        reconcile to the mother set; SUPERSEDED versions are excluded;
+        the run is recorded and re-runs are idempotent."""
+        values = body_of(payload, ("as_of", "window_days"),
+                         required=("as_of",))
+        as_of = _pdate(values["as_of"], "as_of")
+        window = int(values.get("window_days") or 92)
+        start, end = as_of, as_of + timedelta(days=window)
+
+        def operation(db):
+            contracts = db.execute(
+                """SELECT * FROM management_contracts
+                   WHERE tenant_id=? AND status IN ('ACTIVE','DRAFT')
+                   ORDER BY id""", (TENANT_ID,)).fetchall()
+            mother, classes = [], {c: 0 for c in RENEWAL_CLASSES}
+            case_ids = {}
+            for contract in contracts:
+                seen = set()
+                for version in db.execute(
+                        """SELECT * FROM contract_terms_versions
+                           WHERE tenant_id=? AND contract_id=?
+                             AND version_status<>'SUPERSEDED'
+                           ORDER BY effective_from""",
+                        (TENANT_ID, contract["id"])).fetchall():
+                    snap = _jload(version["terms_snapshot"], {}) or {}
+                    t_start = _pdate(snap.get("start_date"), "start")
+                    t_end = _pdate(snap.get("end_date"), "end")
+                    if t_start is None or t_end is None:
+                        continue
+                    identity = f"{contract['id']}:{t_start}:{t_end}"
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    if not (start <= t_end <= end):
+                        continue
+                    mother.append(identity)
+                    agreed = db.execute(
+                        """SELECT COUNT(*) AS n FROM renewal_cases
+                           WHERE tenant_id=? AND term_identity=?
+                             AND case_status IN ('AGREED_REACHED',
+                                                 'FULLY_CLOSED')""",
+                        (TENANT_ID, identity)).fetchone()["n"]
+                    notices = db.execute(
+                        """SELECT COUNT(*) AS n FROM lifecycle_events
+                           WHERE tenant_id=?
+                             AND subject_type='MANAGEMENT_CONTRACT'
+                             AND subject_id=? AND event_kind IN
+                               ('RENEWAL_NOTICE','TERMINATION_NOTICE')
+                             AND confirmation_status<>'REJECTED'""",
+                        (TENANT_ID, contract["id"])).fetchone()["n"]
+                    if agreed:
+                        cls = "RENEWAL_AGREED"
+                    elif notices:
+                        cls = "NOTICE_ONLY"
+                    elif t_end < as_of:
+                        cls = "ESCALATION_REVIEW"
+                    else:
+                        cls = "NO_RENEWAL"
+                    classes[cls] += 1
+                    existing = db.execute(
+                        """SELECT * FROM renewal_cases WHERE tenant_id=?
+                           AND subject_type='MANAGEMENT_CONTRACT'
+                           AND term_identity=?""",
+                        (TENANT_ID, identity)).fetchone()
+                    if existing is None:
+                        row_id = insert(db, actor, "renewal_cases", dict(
+                            case_id=db.execute(
+                                "SELECT COALESCE(MAX(case_id),0)+1 AS n "
+                                "FROM renewal_cases WHERE tenant_id=?",
+                                (TENANT_ID,)).fetchone()["n"],
+                            subject_type="MANAGEMENT_CONTRACT",
+                            subject_id=contract["id"],
+                            contract_id=contract["id"],
+                            term_identity=identity, term_start=t_start,
+                            term_end=t_end,
+                            case_status=("ESCALATED" if cls ==
+                                         "ESCALATION_REVIEW" else "OPEN"),
+                            superseded_by_case_id=None,
+                            escalated=1 if cls == "ESCALATION_REVIEW" else 0,
+                            created_actor_type="USER"))
+                        case_ids[identity] = row_id
+                    else:
+                        case_ids[identity] = existing["id"]
+            total = sum(classes.values())
+            record_reconciliation(
+                db, actor,
+                f"RENEWAL_EXTRACTION:{as_of}:{window}",
+                "renewal_cases:extraction",
+                "RENEWAL_EXTRACTION",
+                json.dumps({"mother": len(mother), "classes": classes,
+                            "identities": mother,
+                            "reconciliation": (
+                                "MATCHED" if total == len(mother)
+                                else "MISMATCH")}, ensure_ascii=False))
+            audit105(db, actor, "g105.b2.renewal_extract", "renewal_cases",
+                     0, ref=f"mother:{len(mother)}")
+            return {"as_of": str(as_of), "mother_count": len(mother),
+                    "classes": classes, "total": total,
+                    "case_ids": case_ids}
+
+        return write(operation)
+
+    @router.post("/renewal-cases/{case_id}/generations", status_code=201)
+    def register_generation(case_id: int, payload: dict,
+                            actor=Depends(manager)):
+        """Spec 5.2: generations are never rewritten; the business root
+        is RENEWAL:<case_id>:<generation_seq>."""
+        values = body_of(payload, ("generation_kind", "instance_ref",
+                                   "delivery_status"),
+                         required=("generation_kind",))
+        if values["generation_kind"] not in (
+                "INITIAL_NOTICE", "REVISED_NOTICE", "AGREEMENT_DOC"):
+            invalid("generation_kind が値域外です")
+
+        def operation(db):
+            case = get(db, "renewal_cases", case_id, lock=True)
+            seq = db.execute(
+                """SELECT COALESCE(MAX(generation_seq),0)+1 AS n
+                   FROM notice_generations WHERE tenant_id=?
+                   AND case_id=?""",
+                (TENANT_ID, case_id)).fetchone()["n"]
+            row_id = insert(db, actor, "notice_generations", dict(
+                case_id=case_id, generation_seq=seq,
+                generation_kind=values["generation_kind"],
+                instance_ref=values.get("instance_ref"),
+                delivery_status=values.get("delivery_status"),
+                business_root_key=f"RENEWAL:{case['case_id']}:{seq}",
+                created_actor_type="USER"))
+            audit105(db, actor, "g105.renewal_generations.register",
+                     "notice_generations", row_id)
+            return get(db, "notice_generations", row_id)
+
+        return write(operation)
+
+    def maybe_create_renewal_receivables(db, actor, *, contract, event,
+                                         clause_inputs):
+        """Spec 5.7 occurrence: inside the 5.3 atomic commit -- a
+        receivable is generated only when the terms define it AND the
+        amount is reproducible from the recorded derivation; otherwise
+        only a candidate record is kept (no receivable row)."""
+        created, candidates = [], []
+        for item in clause_inputs or ():
+            kind = item.get("receivable_kind")
+            key = (f"owner-receivable:{contract['id']}:{event['id']}:{kind}")
+            derivation = item.get("amount_derivation") or {}
+            amount = item.get("amount")
+            reproducible = (
+                _is_int(amount) and amount > 0
+                and _is_int(derivation.get("base_amount"))
+                and _is_int(derivation.get("quantity"))
+                and int(derivation["base_amount"]) * int(derivation["quantity"])
+                == int(amount)
+                and item.get("basis_terms_version_id")
+                and item.get("basis_clause_ref"))
+            if not reproducible:
+                candidates.append({"receivable_kind": kind,
+                                   "idempotency_key": key,
+                                   "reason": "terms definition or "
+                                             "reproducibility missing"})
+                continue
+            existing = db.execute(
+                """SELECT * FROM owner_nonperiodic_receivables
+                   WHERE tenant_id=? AND idempotency_key=?""",
+                (TENANT_ID, key)).fetchone()
+            if existing is not None:
+                created.append(existing["id"])
+                continue
+            row_id = insert(db, actor, "owner_nonperiodic_receivables", dict(
+                contract_id=contract["id"], receivable_kind=kind,
+                basis_terms_version_id=item["basis_terms_version_id"],
+                basis_clause_ref=item["basis_clause_ref"], amount=amount,
+                amount_derivation=json.dumps(derivation, ensure_ascii=False),
+                debtor_party_id=contract["owner_party_id"],
+                creditor="COMPANY",
+                due_date=_pdate(item.get("due_date"), "due_date"),
+                source_event_id=event["id"], idempotency_key=key,
+                status="ACCRUED", recovered_amount=0, settlement_ref=None,
+                basis_ref=item.get("basis_ref"),
+                created_actor_type="USER"))
+            created.append(row_id)
+        if candidates:
+            record_reconciliation(
+                db, actor, f"receivable-candidates:{event['id']}",
+                f"lifecycle_events:{event['id']}",
+                "RECEIVABLE_CANDIDATES",
+                json.dumps({"candidates": candidates},
+                           ensure_ascii=False))
+        return created
+
+    @router.post("/renewal-cases/{case_id}/commit")
+    def commit_renewal(case_id: int, payload: dict,
+                       actor=Depends(executive)):
+        """Spec 5.3 atomic commit (PATCH-04-06): READY is re-checked
+        under the case/contract locks against the EXPLANATION_INITIAL
+        instance rooted at EXPL-RENEWAL:<case_id> (branch A/B only --
+        branch C and historical-explanation reuse are refused), R2-03
+        routes early agreements to the controlled intake, exactly one
+        CONCLUSION_RENEWAL event is the normative identity, attached
+        amendments ride in its payload, 5.7 receivables are generated in
+        the same transaction, and FULLY_CLOSED is reached only through
+        the single post-processing definition (steps 6+7)."""
+        values = body_of(payload, (
+            "agreement_at", "agreeing_parties", "agreement_evidence_ref",
+            "final_content_hash", "branch", "proposal_ids",
+            "new_term", "receivable_clauses", "dependencies",
+            "post_steps",
+        ), required=("agreement_at", "agreeing_parties",
+                     "agreement_evidence_ref", "final_content_hash",
+                     "branch", "new_term"))
+        if values["branch"] not in ("A", "BRANCH_A", "B", "BRANCH_B"):
+            invalid("更新の原子提交は分支 A／B のみです（分支 C は不可、"
+                    "PATCH-04-06）")
+        if not isinstance(values["new_term"], dict) or \
+                not values["new_term"].get("start_date") or \
+                not values["new_term"].get("end_date"):
+            invalid("new_term（start_date／end_date）が必要です")
+        agreement_at = _pdt(values["agreement_at"], "agreement_at")
+        post_steps = values.get("post_steps") or {}
+
+        def operation(db):
+            case = get(db, "renewal_cases", case_id, lock=True)
+            contract_id = case["contract_id"]
+            lock_dependency_set(db, actor, values.get("dependencies"),
+                                [contract_id])
+            contract = lock_contract(db, contract_id)
+            if case["case_status"] in ("AGREED_REACHED", "FULLY_CLOSED"):
+                conflict("当該 case は既に合意到達済みです")
+            state, inst = ready_recheck(
+                db, root_key=f"EXPL-RENEWAL:{case['case_id']}",
+                contract_id=contract_id, doc_type="EXPLANATION_INITIAL",
+                final_content_hash=values["final_content_hash"],
+                agreement_at=agreement_at)
+            if state == "HISTORICAL":
+                return route_to_historical(
+                    db, actor, contract=contract,
+                    event_kind="CONCLUSION_RENEWAL",
+                    agreement_at=agreement_at,
+                    agreeing_parties=values["agreeing_parties"],
+                    agreement_evidence_ref=values["agreement_evidence_ref"],
+                    final_content_hash=values["final_content_hash"],
+                    payload={"renewal_case_id": case["case_id"]})
+            proposals = []
+            for pid in values.get("proposal_ids") or ():
+                proposal = get(db, "amendment_proposals", pid, lock=True)
+                if proposal["proposal_status"] != "PENDING_CREATED":
+                    invalid("附帯変更は PENDING_CREATED の提案のみです")
+                proposals.append(proposal)
+            current = latest_version(db, contract_id)
+            merged = _jload(current["terms_snapshot"], {}) or {}
+            merged.update(values["new_term"])
+            for proposal in proposals:
+                merged.update(validate_b2_change(
+                    db, contract, proposal["change_type"],
+                    _jload(proposal["before_snapshot"], {}) or {},
+                    _jload(proposal["after_snapshot"], {}) or {}))
+            new_start = _pdate(values["new_term"]["start_date"], "start")
+            new_end = _pdate(values["new_term"]["end_date"], "end")
+            for old in db.execute(
+                    """SELECT * FROM contract_terms_versions
+                       WHERE tenant_id=? AND contract_id=?
+                         AND version_status<>'SUPERSEDED'
+                       ORDER BY effective_from""",
+                    (TENANT_ID, contract_id)).fetchall():
+                if old["effective_from"] < new_start:
+                    update(db, actor, "contract_terms_versions", old,
+                           dict(effective_to=new_start))
+                else:
+                    update(db, actor, "contract_terms_versions", old, dict(
+                        version_status="SUPERSEDED",
+                        effective_to=new_start))
+            max_version = db.execute(
+                """SELECT COALESCE(MAX(terms_version),0) AS n
+                   FROM contract_terms_versions WHERE tenant_id=?
+                   AND contract_id=?""",
+                (TENANT_ID, contract_id)).fetchone()["n"]
+            new_version_id = insert(db, actor, "contract_terms_versions",
+                                    dict(
+                contract_id=contract_id, terms_version=max_version + 1,
+                effective_from=new_start, effective_to=None,
+                version_status="EFFECTIVE",
+                terms_snapshot=json.dumps(merged, ensure_ascii=False)))
+            amendment_ids, version_map = [], {}
+            for proposal in proposals:
+                amendment = get(db, "management_contract_amendments",
+                                proposal["amendment_id"], lock=True)
+                if proposal["change_type"] in SECOND_PERSON_TYPES and \
+                        int(amendment["created_by"]) == int(actor.user_id):
+                    invalid("附帯変更（FEE_TERMS／DESTINATION／UNITS）の"
+                            "確認者は PENDING 生成者と別人でなければ"
+                            "なりません（§4.2）")
+                update(db, actor, "management_contract_amendments",
+                       amendment, dict(approval_status="CONFIRMED",
+                                       confirmed_by=actor.user_id))
+                amendment_ids.append(int(proposal["amendment_id"]))
+                version_map[str(proposal["amendment_id"])] = new_version_id
+            event = create_agreement_event(
+                db, actor, contract=contract, event_kind="CONCLUSION_RENEWAL",
+                agreement_at=agreement_at,
+                agreeing_parties=values["agreeing_parties"],
+                agreement_evidence_ref=values["agreement_evidence_ref"],
+                final_content_hash=values["final_content_hash"],
+                payload={"renewal_case_id": case["case_id"],
+                         "amendment_ids": amendment_ids,
+                         "amendment_version_map": version_map},
+                terms_version_id=new_version_id, source="USER_INPUT")
+            for proposal in proposals:
+                update(db, actor, "amendment_proposals", proposal, dict(
+                    proposal_status="COMMITTED",
+                    agreement_event_id=event["id"]))
+            receivable_ids = maybe_create_renewal_receivables(
+                db, actor, contract=contract, event=event,
+                clause_inputs=values.get("receivable_clauses"))
+            # Post-processing: the ONLY definition of FULLY_CLOSED is
+            # steps 6 (successor case for the new term registered) AND
+            # 7 (notice generation for the new term registered).
+            fully_closed = False
+            if post_steps.get("step6_successor_case") and \
+                    post_steps.get("step7_notice_generation"):
+                new_identity = (f"{contract_id}:{new_start}:{new_end}")
+                successor_case = db.execute(
+                    """SELECT * FROM renewal_cases WHERE tenant_id=?
+                       AND subject_type='MANAGEMENT_CONTRACT'
+                       AND term_identity=?""",
+                    (TENANT_ID, new_identity)).fetchone()
+                if successor_case is None:
+                    successor_id = insert(db, actor, "renewal_cases", dict(
+                        case_id=db.execute(
+                            "SELECT COALESCE(MAX(case_id),0)+1 AS n FROM "
+                            "renewal_cases WHERE tenant_id=?",
+                            (TENANT_ID,)).fetchone()["n"],
+                        subject_type="MANAGEMENT_CONTRACT",
+                        subject_id=contract_id, contract_id=contract_id,
+                        term_identity=new_identity, term_start=new_start,
+                        term_end=new_end, case_status="OPEN",
+                        superseded_by_case_id=None, escalated=0,
+                        created_actor_type="USER"))
+                    successor_case = get(db, "renewal_cases", successor_id)
+                gen = db.execute(
+                    """SELECT * FROM notice_generations WHERE tenant_id=?
+                       AND case_id=? AND generation_kind='INITIAL_NOTICE'""",
+                    (TENANT_ID, successor_case["id"])).fetchone()
+                if gen is None:
+                    insert(db, actor, "notice_generations", dict(
+                        case_id=successor_case["id"], generation_seq=1,
+                        generation_kind="INITIAL_NOTICE",
+                        instance_ref=None, delivery_status="REGISTERED",
+                        business_root_key=(
+                            f"RENEWAL:{successor_case['case_id']}:1"),
+                        created_actor_type="USER"))
+                fully_closed = True
+            update(db, actor, "renewal_cases", case, dict(
+                case_status=("FULLY_CLOSED" if fully_closed
+                             else "AGREED_REACHED")))
+            audit105(db, actor, "g105.b2.renewal_commit", "renewal_cases",
+                     case_id, ref=f"event:{event['id']} "
+                                  f"fully_closed:{fully_closed}")
+            return {"event_id": event["id"],
+                    "terms_version_id": new_version_id,
+                    "case_status": ("FULLY_CLOSED" if fully_closed
+                                    else "AGREED_REACHED"),
+                    "receivable_ids": receivable_ids,
+                    "routed": "COMMITTED"}
+
+        return write(operation)
+
+    @router.post("/renewal-cases/{case_id}/tacit-renewal")
+    def register_tacit_renewal(case_id: int, payload: dict,
+                               actor=Depends(executive)):
+        """Spec 5.5: classification-3 escalation only -- an unconfirmed
+        tacit renewal is never presumed to have ended the contract; the
+        renewal fact, when confirmed, is a CONCLUSION_RENEWAL event
+        with source MANUAL."""
+        values = body_of(payload, (
+            "confirmed", "agreement_at", "agreeing_parties",
+            "agreement_evidence_ref", "final_content_hash", "new_term",
+        ), required=("confirmed",))
+
+        def operation(db):
+            case = get(db, "renewal_cases", case_id, lock=True)
+            contract = lock_contract(db, case["contract_id"])
+            if not values["confirmed"]:
+                update(db, actor, "renewal_cases", case, dict(
+                    case_status="ESCALATED", escalated=1))
+                audit105(db, actor, "g105.b2.tacit_renewal_escalation",
+                         "renewal_cases", case_id,
+                         ref="unconfirmed: not presumed ended (5.5)")
+                return {"case_id": case_id, "case_status": "ESCALATED",
+                        "event_id": None}
+            for field in ("agreement_at", "agreeing_parties",
+                          "agreement_evidence_ref", "final_content_hash",
+                          "new_term"):
+                if values.get(field) is None:
+                    invalid(f"確認済み黙示更新には {field} が必要です")
+            event = create_agreement_event(
+                db, actor, contract=contract, event_kind="CONCLUSION_RENEWAL",
+                agreement_at=_pdt(values["agreement_at"], "agreement_at"),
+                agreeing_parties=values["agreeing_parties"],
+                agreement_evidence_ref=values["agreement_evidence_ref"],
+                final_content_hash=values["final_content_hash"],
+                payload={"renewal_case_id": case["case_id"],
+                         "tacit": True},
+                terms_version_id=None, source="MANUAL")
+            update(db, actor, "renewal_cases", case, dict(
+                case_status="AGREED_REACHED"))
+            audit105(db, actor, "g105.b2.tacit_renewal", "renewal_cases",
+                     case_id, ref=f"event:{event['id']}")
+            return {"case_id": case_id, "case_status": "AGREED_REACHED",
+                    "event_id": event["id"]}
+
+        return write(operation)
+
+    # -- spec 5.7 + PATCH-03-04 receivables ----------------------------------
+    def lock_receivable_context(db, receivable_id, fund_account_id=None):
+        """PATCH-03-09 full lock order: receivable row lock, then the
+        fund-account row and its holds under the shared account lock."""
+        receivable = get(db, "owner_nonperiodic_receivables", receivable_id,
+                         lock=True)
+        account = holds = None
+        if fund_account_id is not None:
+            account, holds = lock_fund_account(db, fund_account_id)
+        return receivable, account, holds
+
+    @router.post("/receivables/{receivable_id}/apply-settlement")
+    def apply_receivable_settlement(receivable_id: int, payload: dict,
+                                    actor=Depends(executive)):
+        """PATCH-03-04 settlement application: deduction is capped at
+        min(remaining, settlement payable, eligible fund balance);
+        partial recovery keeps ACCRUED with recovered_amount preserved;
+        only full recovery settles; the fund conversion entry, the
+        deduction and the settlement confirmation happen in one
+        transaction under the PATCH-03-09 lock order."""
+        values = body_of(payload, ("settlement_id", "fund_account_id",
+                                   "expected_version"),
+                         required=("settlement_id", "fund_account_id"))
+
+        def operation(db):
+            receivable, account, holds = lock_receivable_context(
+                db, receivable_id, values["fund_account_id"])
+            if values.get("expected_version") is not None and \
+                    int(receivable["version"]) != \
+                    int(values["expected_version"]):
+                conflict("債権の版が変化しています")
+            if receivable["status"] != "ACCRUED":
+                conflict("ACCRUED の債権のみ精算算入できます")
+            settlement = get(db, "owner_settlements",
+                             values["settlement_id"], lock=True)
+            if int(settlement["management_contract_id"]) != \
+                    int(receivable["contract_id"]):
+                invalid("精算と債権の契约が一致しません")
+            contract = get(db, "management_contracts",
+                           receivable["contract_id"])
+            if int(contract["owner_party_id"]) != \
+                    int(receivable["debtor_party_id"]):
+                invalid("主体同一性が成立しません（債権の debtor と精算"
+                        "契约の owner が不一致）")
+            remaining = int(receivable["amount"]) - \
+                int(receivable["recovered_amount"])
+            held = sum(int(h["held_amount"]) - int(h["released_amount"])
+                       for h in holds if h["status"] == "ACTIVE")
+            eligible = max(0, int(account["balance_amount"]) - held)
+            deduction = min(remaining, int(settlement["payable_amount"]),
+                            eligible)
+            if deduction <= 0:
+                invalid("控除可能額がありません（残額・payable・適格残高"
+                        "のいずれかが 0）")
+            today = date.today()
+            entry_id = insert(db, actor, "fund_ledger_entries", dict(
+                entry_code=f"ONR-CONV-{receivable_id}-{uuid.uuid4().hex[:10]}",
+                transaction_group_id=f"onr-settle:{receivable_id}:"
+                                     f"{settlement['id']}",
+                fund_account_id=account["id"],
+                management_contract_id=receivable["contract_id"],
+                fund_category="OWNER_FUNDS", entry_type="CONVERSION",
+                direction="OUT", amount=deduction, posting_date=today,
+                accounting_month=date(today.year, today.month, 1),
+                source_type="owner_nonperiodic_receivables",
+                source_id=receivable_id, reversal_of_id=None,
+                reason="PATCH-03-04 settlement deduction "
+                       "(OWNER_NONPERIODIC_RECEIVABLE)"))
+            db.execute(
+                """UPDATE fund_accounts SET balance_amount=balance_amount-?
+                   WHERE tenant_id=? AND id=?""",
+                (deduction, TENANT_ID, account["id"]))
+            recovered = int(receivable["recovered_amount"]) + deduction
+            # Spec 5.7: partial recovery keeps status ACCRUED and the
+            # progress lives in recovered_amount; SETTLED only at full
+            # recovery.
+            new_status = ("SETTLED" if recovered >= int(receivable["amount"])
+                          else receivable["status"])
+            update(db, actor, "owner_nonperiodic_receivables", receivable,
+                   dict(recovered_amount=recovered, status=new_status,
+                        settlement_ref=settlement["id"]))
+            audit105(db, actor, "g105.receivables.apply_settlement",
+                     "owner_nonperiodic_receivables", receivable_id,
+                     ref=f"deduction:{deduction} entry:{entry_id} "
+                         f"line_type:OWNER_NONPERIODIC_RECEIVABLE")
+            return {"receivable_id": receivable_id, "deduction": deduction,
+                    "remaining": int(receivable["amount"]) - recovered,
+                    "status": new_status, "ledger_entry_id": entry_id}
+
+        return write(operation)
+
+    @router.post("/receivables/{receivable_id}/direct-payment")
+    def record_direct_payment(receivable_id: int, payload: dict,
+                              actor=Depends(manager)):
+        """Direct payment is a formal cash application and requires
+        bank evidence (PATCH-03-04); without it nothing is recorded."""
+        values = body_of(payload, ("amount", "bank_evidence_ref",
+                                   "fund_account_id", "expected_version"),
+                         required=("amount", "bank_evidence_ref",
+                                   "fund_account_id"))
+        _check_refs(values, {"bank_evidence_ref": "FILE_ID"})
+        if not _is_int(values["amount"]) or values["amount"] <= 0:
+            invalid("amount は正の整数が必要です")
+
+        def operation(db):
+            receivable, account, _holds = lock_receivable_context(
+                db, receivable_id, values["fund_account_id"])
+            if values.get("expected_version") is not None and \
+                    int(receivable["version"]) != \
+                    int(values["expected_version"]):
+                conflict("債権の版が変化しています")
+            if receivable["status"] != "ACCRUED":
+                conflict("消込可能な債権状態ではありません")
+            remaining = int(receivable["amount"]) - \
+                int(receivable["recovered_amount"])
+            if int(values["amount"]) > remaining:
+                invalid("支払額が債権残額を超えています")
+            today = date.today()
+            entry_id = insert(db, actor, "fund_ledger_entries", dict(
+                entry_code=f"ONR-PAY-{receivable_id}-{uuid.uuid4().hex[:10]}",
+                transaction_group_id=f"onr-pay:{receivable_id}",
+                fund_account_id=account["id"],
+                management_contract_id=receivable["contract_id"],
+                fund_category="OWNER_FUNDS",
+                entry_type="DIRECT_PAYMENT", direction="IN",
+                amount=values["amount"], posting_date=today,
+                accounting_month=date(today.year, today.month, 1),
+                source_type="owner_nonperiodic_receivables",
+                source_id=receivable_id, reversal_of_id=None,
+                reason=f"direct payment bank_evidence:"
+                       f"{values['bank_evidence_ref']}"))
+            recovered = int(receivable["recovered_amount"]) + \
+                int(values["amount"])
+            new_status = ("SETTLED" if recovered >= int(receivable["amount"])
+                          else receivable["status"])
+            update(db, actor, "owner_nonperiodic_receivables", receivable,
+                   dict(recovered_amount=recovered, status=new_status))
+            audit105(db, actor, "g105.receivables.direct_payment",
+                     "owner_nonperiodic_receivables", receivable_id,
+                     ref=f"amount:{values['amount']} entry:{entry_id}")
+            return {"receivable_id": receivable_id,
+                    "recovered_amount": recovered,
+                    "remaining": int(receivable["amount"]) - recovered,
+                    "status": new_status, "ledger_entry_id": entry_id}
+
+        return write(operation)
+
+    @router.post("/receivables/{receivable_id}/reverse")
+    def reverse_receivable_execution(receivable_id: int, payload: dict,
+                                     actor=Depends(executive)):
+        """Reversals never rewrite the original row: a reversal_records
+        row (reversal_of mandatory) carries the reversal, cumulative
+        partial reversals never exceed the recovered amount, and the
+        receivable returns to ACCRUED for the reversed part."""
+        values = body_of(payload, ("amount", "reversal_kind",
+                                   "idempotency_key", "bank_evidence_ref",
+                                   "basis_ref"),
+                         required=("amount", "reversal_kind",
+                                   "idempotency_key"))
+        if not _is_int(values["amount"]) or values["amount"] <= 0:
+            invalid("amount は正の整数が必要です")
+        if values.get("bank_evidence_ref"):
+            _check_refs(values, {"bank_evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            receivable = get(db, "owner_nonperiodic_receivables",
+                             receivable_id, lock=True)
+            prior = db.execute(
+                """SELECT COALESCE(SUM(amount),0) AS n FROM reversal_records
+                   WHERE tenant_id=? AND receivable_id=?""",
+                (TENANT_ID, receivable_id)).fetchone()["n"]
+            if int(prior) + int(values["amount"]) > \
+                    int(receivable["recovered_amount"]):
+                invalid("逆向累計が回収済額を超えています（部分逆向の上限）")
+            row_id = insert(db, actor, "reversal_records", dict(
+                reversal_id=db.execute(
+                    "SELECT COALESCE(MAX(reversal_id),0)+1 AS n FROM "
+                    "reversal_records WHERE tenant_id=?",
+                    (TENANT_ID,)).fetchone()["n"],
+                reversal_of=receivable_id,
+                reversal_kind=values["reversal_kind"],
+                amount=values["amount"], receivable_id=receivable_id,
+                idempotency_key=values["idempotency_key"],
+                bank_evidence_ref=values.get("bank_evidence_ref"),
+                basis_ref=values.get("basis_ref"),
+                created_actor_type="USER"))
+            recovered = int(receivable["recovered_amount"]) - \
+                int(values["amount"])
+            update(db, actor, "owner_nonperiodic_receivables", receivable,
+                   dict(recovered_amount=recovered, status="ACCRUED"))
+            audit105(db, actor, "g105.receivables.reverse",
+                     "owner_nonperiodic_receivables", receivable_id,
+                     ref=f"reversal:{row_id} amount:{values['amount']}")
+            return {"reversal_id": row_id, "receivable_id": receivable_id,
+                    "recovered_amount": recovered}
+
+        return write(operation)
+
+    @router.get("/receivables/{receivable_id}",
+                dependencies=[Depends(g105_read)])
+    def get_receivable(receivable_id: int):
+        with connect() as db:
+            return get(db, "owner_nonperiodic_receivables", receivable_id)
+
+    @router.get("/succession-mappings/{row_id}",
+                dependencies=[Depends(g105_read)])
+    def get_succession(row_id: int):
+        with connect() as db:
+            return get(db, "succession_mappings", row_id)
+
+    @router.get("/renewal-cases/{case_id}",
+                dependencies=[Depends(g105_read)])
+    def get_renewal_case(case_id: int):
+        with connect() as db:
+            return get(db, "renewal_cases", case_id)
+
+    @router.get("/amendment-proposals/{row_id}",
+                dependencies=[Depends(g105_read)])
+    def get_proposal(row_id: int):
+        with connect() as db:
+            return get(db, "amendment_proposals", row_id)
 
     app.include_router(router)
