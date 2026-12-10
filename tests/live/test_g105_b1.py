@@ -93,14 +93,14 @@ for table in ("lifecycle_events", "confirmation_history",
     h.check(f"B1-SCHEMA table exists: {table}", exists == "1", exists)
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) FROM rental_schema_migrations")
-h.check("B1-SCHEMA migrations include 21 (1..20 B1 + 21 G1-05 B2)", versions.endswith(",21"),
+h.check("B1-SCHEMA migrations include 22 (1..20 B1 + 21 G1-05 B2 + 22 G1-05 B3)", versions.endswith(",22"),
         versions)
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
     "TABLE_SCHEMA=DATABASE() AND TABLE_NAME NOT IN "
     "('r3b_fi_flags', 'sc_m05_probe')")
-h.check("B1-SCHEMA total tables == 189 (suite scratch tables excluded; +7 G1-05 B2 v21 tables)",
-        n_tables == "189", n_tables)
+h.check("B1-SCHEMA total tables == 196 (suite scratch tables excluded; +7 B2 v21 +7 B3 v22 tables)",
+        n_tables == "196", n_tables)
 bal_col = h.sql(
     "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME='fund_accounts' AND COLUMN_NAME='balance_amount'")

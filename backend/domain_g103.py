@@ -77,6 +77,69 @@ def execution_gate_or_409(db, obligation_id):
                  "（G1-05 PATCH-03-02／§3.5）")
 
 
+def settlement_block_gate_or_409(db, obligation_ids):
+    """G1-05 PATCH-03-08 (B3 wiring): at every remittance submission
+    point the block_registry guard rows for the obligations'
+    settlements and their contracts are locked (SELECT FOR UPDATE via
+    the shared rental helper) and the block state is re-validated
+    under the lock before submission. This is the same serialisation
+    point the correction-intake side locks when it sets a hold, so no
+    window exists between check and commit. Result registration does
+    NOT call this (an already-occurred bank result is a fact)."""
+    from backend.rental import g105_blocked_targets
+    targets = set()
+    for oid in obligation_ids:
+        obl = db.execute(
+            """SELECT settlement_id FROM remittance_obligations
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(oid))).fetchone()
+        if obl is None:
+            continue
+        targets.add(("SETTLEMENT", int(obl["settlement_id"])))
+        st = db.execute(
+            """SELECT management_contract_id FROM owner_settlements
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(obl["settlement_id"]))).fetchone()
+        if st is not None:
+            targets.add(("CONTRACT", int(st["management_contract_id"])))
+    blocked_rows = g105_blocked_targets(db, targets)
+    if blocked_rows:
+        names = ", ".join(
+            f"{r['target_type']}:{r['target_id']} "
+            f"({r['block_reason']})" for r in blocked_rows)
+        raise HTTPException(
+            409, f"阻断中の対象が含まれます（{names}）。"
+                 "提交点で guard 行ロックの下で再校験しました"
+                 "（G1-05 PATCH-03-08／§6.5）")
+
+
+def settlement_guard_gate_or_409(db, settlement_id):
+    """G1-05 PATCH-03-08 (B3 wiring, settlement-direct variant): the
+    g103 settlement-determination entrances (submit / approve /
+    finalize / generate-obligation) re-validate the SETTLEMENT and
+    CONTRACT guard rows under their locks at the submission point --
+    a correction hold (CORRECTION_PENDING) freezes determination and
+    obligation issuance for the held settlement (spec 6.5 wiring
+    list: settlement determination / obligation issuance)."""
+    from backend.rental import g105_blocked_targets
+    st = db.execute(
+        """SELECT management_contract_id FROM owner_settlements
+           WHERE tenant_id=? AND id=?""",
+        (TENANT_ID, int(settlement_id))).fetchone()
+    targets = {("SETTLEMENT", int(settlement_id))}
+    if st is not None and st["management_contract_id"]:
+        targets.add(("CONTRACT", int(st["management_contract_id"])))
+    blocked_rows = g105_blocked_targets(db, targets)
+    if blocked_rows:
+        names = ", ".join(
+            f"{r['target_type']}:{r['target_id']} "
+            f"({r['block_reason']})" for r in blocked_rows)
+        raise HTTPException(
+            409, f"阻断中の対象が含まれます（{names}）。"
+                 "提交点で guard 行ロックの下で再校験しました"
+                 "（G1-05 PATCH-03-08／§6.5）")
+
+
 def period_locked(message):
     raise HTTPException(423, message)
 
@@ -8629,6 +8692,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "DRAFT":
                 conflict(f"状態 {settlement['status']} では提出できません")
+            settlement_guard_gate_or_409(db, row_id)
             snapshot = _json_of(settlement["calculation_snapshot"], {}) or {}
             if snapshot.get("gate", {}).get("unverifiable_freeze"):
                 blocked(["UNVERIFIABLE のため正式計算・提出はできません"
@@ -8654,6 +8718,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "SUBMITTED":
                 conflict(f"状態 {settlement['status']} では承認できません")
+            settlement_guard_gate_or_409(db, row_id)
             if int(settlement["submitted_by"] or 0) == actor.user_id:
                 invalid("精算の提出者と承認者は同一人物ではいけません")
             snapshot = _json_of(settlement["calculation_snapshot"], {}) or {}
@@ -8742,6 +8807,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "APPROVED":
                 conflict(f"状態 {settlement['status']} では確定できません")
+            settlement_guard_gate_or_409(db, row_id)
             contract = get(db, "management_contracts",
                            int(settlement["management_contract_id"]), lock=True)
             month = settlement["settlement_month"]
@@ -9414,6 +9480,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "FINALIZED":
                 conflict("FINALIZED 精算のみ義務生成できます")
+            settlement_guard_gate_or_409(db, row_id)
             contract = get(db, "management_contracts",
                            int(settlement["management_contract_id"]), lock=True)
             result = create_remittance_obligation103(
@@ -9854,6 +9921,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                 # the layer-1 precedent and refuses with 409, not with
                 # the blocked() 422 used by the neighbouring checks.
                 execution_gate_or_409(db, int(oid))
+                settlement_block_gate_or_409(db, [int(oid)])
                 if obligation["status"] not in ("OPEN", "FAILED"):
                     blocked([f"義務 {oid} は状態 {obligation['status']} のため"
                              "バッチに組み入れできません"])
@@ -10086,6 +10154,9 @@ def register_g103_routes(app, connect, require_actor, audit,
             # file is built.
             for _line in batch_lines(db, row_id):
                 execution_gate_or_409(db, int(_line["obligation_id"]))
+            settlement_block_gate_or_409(
+                db, [int(_l["obligation_id"])
+                     for _l in batch_lines(db, row_id)])
             content, errs = build_zengin_file(db, batch)
             if errs:
                 blocked(errs)
@@ -10231,6 +10302,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                 # are not gated here.
                 for _line in batch_lines(db, row_id):
                     execution_gate_or_409(db, int(_line["obligation_id"]))
+                settlement_block_gate_or_409(
+                    db, [int(_l["obligation_id"])
+                         for _l in batch_lines(db, row_id)])
                 # RW-8 (M-38): the FIRST exposure is an execution
                 # authorization point -- the sufficiency guard binds
                 # before the exposure is recorded.
@@ -10339,6 +10413,9 @@ def register_g103_routes(app, connect, require_actor, audit,
             # registration consults every obligation on the batch.
             for _line in batch_lines(db, row_id):
                 execution_gate_or_409(db, int(_line["obligation_id"]))
+            settlement_block_gate_or_409(
+                db, [int(_l["obligation_id"])
+                     for _l in batch_lines(db, row_id)])
             # RW-8 (M-38): submit IS the execution authorization --
             # the account sufficiency guard binds here.
             check_batch_account_sufficiency(db, batch)
@@ -10352,9 +10429,18 @@ def register_g103_routes(app, connect, require_actor, audit,
                     blocked(["ファイルの実ハッシュがバッチ記録と"
                              "一致しません（提出登記を中止します）"])
             now = datetime.utcnow()
+            # PATCH-04-04 handover point: submit is the single point
+            # just before the external irreversible act; the guard
+            # revalidation above ran under the guard-row locks, and
+            # the non-duplicable execution identity is persisted in
+            # this same transaction (UNIQUE per batch).
             update(db, actor, "remittance_batches", batch,
                    {"batch_status": "SUBMITTED", "submitted_at": now,
-                    "submitted_by": actor.user_id})
+                    "submitted_by": actor.user_id,
+                    "execution_handover_id":
+                        batch["execution_handover_id"] or
+                        f"HOV-BATCH-{row_id}-"
+                        f"{(batch['file_hash'] or '')[:16]}"})
             for line in batch_lines(db, row_id):
                 attempt = get(db, "remittance_attempts", int(line["id"]),
                               lock=True)
@@ -10940,8 +11026,32 @@ def register_g103_routes(app, connect, require_actor, audit,
                     blocks_active.append({
                         "obligation_id": _oid,
                         "reasons": [r["reason"] for r in _rows]})
+            # G1-05 B3 / PATCH-03-08: settlement & contract correction
+            # holds are likewise only DISCLOSED here -- registration of
+            # the occurred result itself is never refused.
+            hold_rows = db.execute(
+                """SELECT br.target_type, br.target_id, br.block_reason
+                   FROM block_registry br
+                   JOIN owner_settlements st
+                     ON st.tenant_id = br.tenant_id
+                    AND ((br.target_type='SETTLEMENT'
+                          AND br.target_id = st.id)
+                      OR (br.target_type='CONTRACT'
+                          AND br.target_id = st.management_contract_id))
+                   JOIN remittance_obligations ro
+                     ON ro.tenant_id = st.tenant_id
+                    AND ro.settlement_id = st.id
+                   WHERE br.tenant_id=? AND br.is_blocked=1
+                     AND ro.id IN (%s)""" % (
+                    ",".join(str(int(o)) for o in sorted(touched)) or "0"),
+                (TENANT_ID,)).fetchall() if touched else []
             return {"evidence_id": evidence_id, "applied": applied,
                     "execution_blocks_active": blocks_active,
+                    "settlement_blocks_active": [
+                        {"target_type": r["target_type"],
+                         "target_id": r["target_id"],
+                         "block_reason": r["block_reason"]}
+                        for r in hold_rows],
                     "note": "UNKNOWN は確定扱いにせず再送も自動では"
                             "行いません（照合異常キュー）"}
         return write(operation)
@@ -11120,6 +11230,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             # obligation itself is consulted right after the frozen
             # check (409, layer-1 precedent口径).
             execution_gate_or_409(db, row_id)
+            settlement_block_gate_or_409(db, [row_id])
             if obligation["status"] == "UNKNOWN":
                 blocked(["結果不明（UNKNOWN）の義務は再送できません"
                          "（最終証拠による定性が必要です）"])
