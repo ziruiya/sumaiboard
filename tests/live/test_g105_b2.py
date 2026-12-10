@@ -84,12 +84,12 @@ for table in ("succession_mappings", "amendment_proposals", "renewal_cases",
     h.check(f"B2-SCHEMA table exists: {table}", exists == "1", exists)
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) FROM rental_schema_migrations")
-h.check("B2-SCHEMA migrations include 21", versions.endswith(",21"), versions)
+h.check("B2-SCHEMA migrations include 22 (21 B2 + 22 G1-05 B3)", versions.endswith(",22"), versions)
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
     "TABLE_SCHEMA=DATABASE() AND TABLE_NAME NOT IN "
     "('r3b_fi_flags', 'sc_m05_probe')")
-h.check("B2-SCHEMA total tables == 189", n_tables == "189", n_tables)
+h.check("B2-SCHEMA total tables == 196 (+7 G1-05 B3 v22 tables)", n_tables == "196", n_tables)
 
 
 def colspec(table, column):
