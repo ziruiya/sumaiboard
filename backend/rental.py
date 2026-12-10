@@ -945,8 +945,12 @@ TABLE_DEFINITIONS = {
     """,
     "conclusion_events": """
         contract_id BIGINT NOT NULL, event_kind VARCHAR(16) NOT NULL,
-        fact_at DATETIME(6) NOT NULL,
+        fact_at DATETIME(6) NULL, fact_date DATE NULL,
         fact_precision VARCHAR(8) NOT NULL DEFAULT 'DATETIME',
+        CONSTRAINT ck_conclusion_events_fact_precision
+        CHECK ((fact_precision = 'DATETIME' AND fact_at IS NOT NULL AND fact_date IS NULL)
+            OR (fact_precision = 'DATE' AND fact_date IS NOT NULL AND fact_at IS NULL)
+            OR (fact_precision = 'UNKNOWN' AND fact_at IS NULL AND fact_date IS NULL)),
         terms_version_id BIGINT NULL, source VARCHAR(24) NOT NULL,
         source_ref VARCHAR(120) NULL, equivalence_evidence TEXT NULL,
         recorded_by INT NOT NULL,
@@ -1032,9 +1036,127 @@ TABLE_DEFINITIONS = {
         registered_by INT NOT NULL,
         UNIQUE (tenant_id, external_namespace, external_reference, returned_file_hash)
     """,
+    # ---- G1-05 B1 public foundation (migration v20) ----
+    "lifecycle_events": """
+        subject_type VARCHAR(24) NOT NULL, subject_id BIGINT NOT NULL,
+        event_kind VARCHAR(40) NOT NULL,
+        fact_at DATETIME(6) NULL, fact_date DATE NULL,
+        fact_precision VARCHAR(8) NOT NULL,
+        source VARCHAR(24) NOT NULL, source_ref VARCHAR(120) NULL,
+        request_key VARCHAR(160) NOT NULL, external_fact_key VARCHAR(160) NULL,
+        agreement_at DATETIME(6) NULL, agreement_date DATE NULL,
+        agreement_precision VARCHAR(8) NULL,
+        agreeing_parties JSON NULL, agreement_evidence_ref VARCHAR(191) NULL,
+        final_content_hash VARCHAR(64) NULL, terms_version_id BIGINT NULL,
+        equivalence_evidence JSON NULL, payload JSON NOT NULL,
+        evidence_file_id BIGINT NULL, supersedes_event_id BIGINT NULL,
+        root_event_id BIGINT NOT NULL DEFAULT 0,
+        confirmation_status VARCHAR(24) NOT NULL,
+        confirmed_by INT NULL, confirmed_at DATETIME(6) NULL,
+        confirmation_evidence_ref VARCHAR(160) NULL,
+        recorded_by INT NULL, recorded_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        initiated_by INT NULL, duplicate_of_event_id BIGINT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, request_key),
+        INDEX (tenant_id, root_event_id),
+        INDEX (tenant_id, subject_type, subject_id),
+        INDEX (tenant_id, external_fact_key),
+        CHECK ((fact_precision = 'DATETIME' AND fact_at IS NOT NULL AND fact_date IS NULL)
+            OR (fact_precision = 'DATE' AND fact_date IS NOT NULL AND fact_at IS NULL)
+            OR (fact_precision = 'UNKNOWN' AND fact_at IS NULL AND fact_date IS NULL))
+    """,
+    "confirmation_history": """
+        event_id BIGINT NOT NULL, from_status VARCHAR(24) NULL,
+        to_status VARCHAR(24) NOT NULL, actor_id INT NULL,
+        actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        evidence_ref VARCHAR(191) NULL, reason TEXT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, event_id)
+    """,
+    "event_evidence_links": """
+        event_id BIGINT NOT NULL, evidence_kind VARCHAR(24) NOT NULL,
+        evidence_ref VARCHAR(191) NULL, evidence_file_id BIGINT NULL,
+        linked_by INT NULL, linked_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, event_id)
+    """,
+    "conclusion_links": """
+        link_id BIGINT NOT NULL, link_seq INT NOT NULL,
+        lifecycle_event_id BIGINT NOT NULL, conclusion_event_id BIGINT NULL,
+        link_status VARCHAR(24) NOT NULL, link_detail TEXT NULL,
+        resolved_at DATETIME(6) NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        root_lifecycle_key BIGINT GENERATED ALWAYS AS
+            (CASE WHEN link_seq = 1 THEN lifecycle_event_id END) STORED,
+        root_conclusion_key BIGINT GENERATED ALWAYS AS
+            (CASE WHEN link_seq = 1 THEN conclusion_event_id END) STORED,
+        UNIQUE (tenant_id, link_id, link_seq),
+        UNIQUE (tenant_id, root_lifecycle_key),
+        UNIQUE (tenant_id, root_conclusion_key),
+        INDEX (tenant_id, lifecycle_event_id),
+        INDEX (tenant_id, conclusion_event_id)
+    """,
+    "conclusion_current_mappings": """
+        lifecycle_root_id BIGINT NOT NULL, source_lifecycle_event_id BIGINT NOT NULL,
+        conclusion_event_id BIGINT NOT NULL, current_link_id BIGINT NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, lifecycle_root_id),
+        UNIQUE (tenant_id, conclusion_event_id)
+    """,
+    "block_registry": """
+        block_id BIGINT NOT NULL, target_type VARCHAR(24) NOT NULL,
+        target_id BIGINT NOT NULL, block_reason VARCHAR(40) NULL,
+        period_scope VARCHAR(120) NULL, is_blocked TINYINT(1) NOT NULL DEFAULT 0,
+        basis_ref VARCHAR(191) NULL,
+        set_by INT NULL, set_at DATETIME(6) NULL, set_reason TEXT NULL,
+        released_by INT NULL, released_at DATETIME(6) NULL,
+        release_reason_code VARCHAR(40) NULL, release_reason TEXT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, block_id),
+        UNIQUE (tenant_id, target_type, target_id)
+    """,
+    "dependency_object_guards": """
+        guard_id BIGINT NOT NULL, target_type VARCHAR(40) NOT NULL,
+        target_id BIGINT NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, guard_id),
+        UNIQUE (tenant_id, target_type, target_id)
+    """,
+    "fund_account_holds": """
+        account_id BIGINT NOT NULL, fund_category VARCHAR(32) NOT NULL,
+        amount BIGINT NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        hold_key VARCHAR(120) NOT NULL, basis_ref VARCHAR(191) NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, hold_key),
+        INDEX (tenant_id, account_id, status)
+    """,
+    "post_event_tasks": """
+        source_event_id BIGINT NOT NULL, task_kind VARCHAR(40) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        attempt_count INT NOT NULL DEFAULT 0, last_error TEXT NULL,
+        resolved_at DATETIME(6) NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, source_event_id, task_kind),
+        INDEX (tenant_id, status)
+    """,
+    "reconciliation_records": """
+        recon_key VARCHAR(160) NOT NULL, subject_ref VARCHAR(120) NOT NULL,
+        fact_ref VARCHAR(120) NULL, duty_kind VARCHAR(40) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'OPEN', detail TEXT NULL,
+        first_detected_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+        last_checked_at DATETIME(6) NULL, responsible_user_id INT NULL,
+        resolved_at DATETIME(6) NULL, resolution TEXT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, recon_key),
+        INDEX (tenant_id, status)
+    """,
 }
 
 RELATIONSHIPS = {
+    "lifecycle_events": {"evidence_file_id": "stored_files"},
+    "event_evidence_links": {"evidence_file_id": "stored_files"},
+    "conclusion_current_mappings": {"conclusion_event_id": "conclusion_events"},
+    "fund_account_holds": {"account_id": "fund_accounts"},
     "units": {"building_id": "buildings", "owner_party_id": "parties"},
     "management_contracts": {
         "owner_party_id": "parties", "principal_party_id": "parties", "payee_party_id": "parties",
@@ -2866,7 +2988,7 @@ G104_TABLE_COLUMNS = {
         "end_reason", "registered_by",
     ),
     "conclusion_events": _G104_BASE_COLUMNS + (
-        "contract_id", "event_kind", "fact_at", "fact_precision",
+        "contract_id", "event_kind", "fact_at", "fact_date", "fact_precision",
         "terms_version_id", "source", "source_ref",
         "equivalence_evidence", "recorded_by",
     ),
@@ -3022,7 +3144,8 @@ _G104_EXACT_COLUMNS = (
     ("document_deliveries", "package_hash", "char(64)", "NO"),
     ("document_deliveries", "initiated_at", "datetime(6)", "NO"),
     ("delivery_events", "occurred_at", "datetime(6)", "YES"),
-    ("conclusion_events", "fact_at", "datetime(6)", "NO"),
+    ("conclusion_events", "fact_at", "datetime(6)", "YES"),
+    ("conclusion_events", "fact_date", "date", "YES"),
     ("statutory_baselines", "items", "json", "NO"),
     ("statutory_book_entries", "statutory_items", "json", "NO"),
     ("statutory_book_closures", "prepared_at", "datetime(6)", "NO"),
@@ -3416,6 +3539,173 @@ def reconcile_g104_stage2c_schema(db):
         _g104_require_column_exact(db, table, column, sql_type, "YES")
 
 
+G105_B1_NEW_TABLES = (
+    "lifecycle_events", "confirmation_history", "event_evidence_links",
+    "conclusion_links", "conclusion_current_mappings", "block_registry",
+    "dependency_object_guards", "fund_account_holds", "post_event_tasks",
+    "reconciliation_records",
+)
+
+G105_B1_TABLE_COLUMNS = {
+    "lifecycle_events": (
+        "subject_type", "subject_id", "event_kind", "fact_at", "fact_date",
+        "fact_precision", "source", "source_ref", "request_key",
+        "external_fact_key", "agreement_at", "agreement_date",
+        "agreement_precision", "agreeing_parties", "agreement_evidence_ref",
+        "final_content_hash", "terms_version_id", "equivalence_evidence",
+        "payload", "evidence_file_id", "supersedes_event_id",
+        "root_event_id", "confirmation_status", "confirmed_by",
+        "confirmed_at", "confirmation_evidence_ref", "recorded_by",
+        "recorded_actor_type", "initiated_by", "duplicate_of_event_id",
+    ),
+    "confirmation_history": (
+        "event_id", "from_status", "to_status", "actor_id", "actor_type",
+        "evidence_ref", "reason",
+    ),
+    "event_evidence_links": (
+        "event_id", "evidence_kind", "evidence_ref", "evidence_file_id",
+        "linked_by", "linked_actor_type",
+    ),
+    "conclusion_links": (
+        "link_id", "link_seq", "lifecycle_event_id", "conclusion_event_id",
+        "link_status", "link_detail", "resolved_at",
+    ),
+    "conclusion_current_mappings": (
+        "lifecycle_root_id", "source_lifecycle_event_id",
+        "conclusion_event_id", "current_link_id",
+    ),
+    "block_registry": (
+        "block_id", "target_type", "target_id", "block_reason",
+        "period_scope", "is_blocked", "basis_ref", "set_by", "set_at",
+        "set_reason", "released_by", "released_at", "release_reason_code",
+        "release_reason",
+    ),
+    "dependency_object_guards": ("guard_id", "target_type", "target_id"),
+    "fund_account_holds": (
+        "account_id", "fund_category", "amount", "status", "hold_key",
+        "basis_ref",
+    ),
+    "post_event_tasks": (
+        "source_event_id", "task_kind", "status", "attempt_count",
+        "last_error", "resolved_at",
+    ),
+    "reconciliation_records": (
+        "recon_key", "subject_ref", "fact_ref", "duty_kind", "status",
+        "detail", "first_detected_at", "last_checked_at",
+        "responsible_user_id", "resolved_at", "resolution",
+    ),
+}
+
+
+def _g105_check_exists(db, table, constraint):
+    return db.execute(
+        """SELECT 1 FROM information_schema.TABLE_CONSTRAINTS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND CONSTRAINT_NAME=?""",
+        (table, constraint)).fetchone() is not None
+
+
+def add_g105_b1_schema(db):
+    """G1-05 B1 migration v20: public foundation tables + PATCH-04-09
+    conclusion_events three-column precision form + fund_accounts
+    balance column (the existing G1-02 fund_accounts master is reused;
+    its balance lives on the account row and changes only inside fund
+    operation transactions at the PATCH-03-09 lock position)."""
+    for table in G105_B1_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g102_add_column(db, "fund_accounts", "balance_amount",
+                     "balance_amount BIGINT NOT NULL DEFAULT 0")
+    # PATCH-04-09: fact_date column, backfill, strict mutual exclusion.
+    _g102_add_column(db, "conclusion_events", "fact_date", "fact_date DATE NULL")
+    # Existing DATE-precision rows stored the day in fact_at (midnight);
+    # move the day into fact_date and clear fact_at (never promote a
+    # DATE fact to a midnight DATETIME in the other direction either).
+    db.execute(
+        """UPDATE conclusion_events
+           SET fact_date = DATE(fact_at), fact_at = NULL
+           WHERE fact_precision = 'DATE' AND fact_at IS NOT NULL""")
+    column = _g102_column_type(db, "conclusion_events", "fact_at")
+    if column is not None and column["IS_NULLABLE"] == "NO":
+        db.execute(
+            "ALTER TABLE conclusion_events MODIFY COLUMN fact_at DATETIME(6) NULL")
+    for row in db.execute(
+            """SELECT tc.CONSTRAINT_NAME AS name
+               FROM information_schema.TABLE_CONSTRAINTS tc
+               JOIN information_schema.CHECK_CONSTRAINTS cc
+                 ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+                AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+               WHERE tc.CONSTRAINT_SCHEMA = DATABASE()
+                 AND tc.TABLE_NAME = 'conclusion_events'
+                 AND tc.CONSTRAINT_TYPE = 'CHECK'
+                 AND INSTR(cc.CHECK_CLAUSE, 'fact_precision') > 0
+                 AND tc.CONSTRAINT_NAME <>
+                     'ck_conclusion_events_fact_precision'""").fetchall():
+        db.execute(
+            f"ALTER TABLE conclusion_events DROP CHECK `{row['name']}`")
+    if not _g105_check_exists(db, "conclusion_events",
+                               "ck_conclusion_events_fact_precision"):
+        db.execute(
+            """ALTER TABLE conclusion_events
+               ADD CONSTRAINT ck_conclusion_events_fact_precision
+               CHECK ((fact_precision = 'DATETIME' AND fact_at IS NOT NULL AND fact_date IS NULL)
+                   OR (fact_precision = 'DATE' AND fact_date IS NOT NULL AND fact_at IS NULL)
+                   OR (fact_precision = 'UNKNOWN' AND fact_at IS NULL AND fact_date IS NULL))""")
+
+
+def verify_g105_b1_schema(db):
+    """Startup gate for the G1-05 B1 v20 objects."""
+    prefix = "G1-05 B1 migration v20 blocked: "
+    missing = []
+    for table in G105_B1_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+            continue
+        for column in G105_B1_TABLE_COLUMNS[table]:
+            if not _g102_column_exists(db, table, column):
+                missing.append(f"column {table}.{column}")
+    if not _g102_column_exists(db, "fund_accounts", "balance_amount"):
+        missing.append("column fund_accounts.balance_amount")
+    if not _g102_column_exists(db, "conclusion_events", "fact_date"):
+        missing.append("column conclusion_events.fact_date")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: " + ", ".join(missing))
+    _g104_require_column_exact(db, "conclusion_events", "fact_at",
+                               "datetime(6)", "YES")
+    _g104_require_column_exact(db, "conclusion_events", "fact_date",
+                               "date", "YES")
+    _g104_require_column_exact(db, "fund_accounts", "balance_amount",
+                               "bigint", "NO")
+    if not _g105_check_exists(db, "conclusion_events",
+                              "ck_conclusion_events_fact_precision"):
+        raise RuntimeError(prefix + "missing CHECK ck_conclusion_events_fact_precision")
+    if not _g105_check_exists(db, "lifecycle_events",
+                              "ck_lifecycle_events_fact_precision"):
+        # Fresh tables carry the CHECK from TABLE_DEFINITIONS under the
+        # auto-generated name; accept any CHECK constraint on the table.
+        checks = db.execute(
+            """SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='lifecycle_events'
+                 AND CONSTRAINT_TYPE='CHECK'""").fetchone()
+        if not checks or int(checks["n"]) < 1:
+            raise RuntimeError(prefix + "lifecycle_events precision CHECK missing")
+    for table, cols in (
+        ("block_registry", ("tenant_id", "target_type", "target_id")),
+        ("dependency_object_guards", ("tenant_id", "target_type", "target_id")),
+        ("conclusion_current_mappings", ("tenant_id", "lifecycle_root_id")),
+        ("conclusion_current_mappings", ("tenant_id", "conclusion_event_id")),
+        ("lifecycle_events", ("tenant_id", "request_key")),
+        ("conclusion_links", ("tenant_id", "link_id", "link_seq")),
+        ("post_event_tasks", ("tenant_id", "source_event_id", "task_kind")),
+        ("reconciliation_records", ("tenant_id", "recon_key")),
+        ("fund_account_holds", ("tenant_id", "hold_key")),
+    ):
+        _g104_require_unique(db, table, cols)
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -3440,7 +3730,8 @@ def ensure_rental_schema(db):
                              (16, add_g104_rw4_schema),
                              (17, add_g104_rw6_schema),
                              (18, add_g104_rw6_m13_schema),
-                             (19, add_g104_rw6_m20_schema)):
+                             (19, add_g104_rw6_m20_schema),
+                             (20, add_g105_b1_schema)):
         if version in applied:
             continue
         if migrate:
@@ -3471,6 +3762,7 @@ def ensure_rental_schema(db):
     verify_g104_rw6_schema(db)
     verify_g104_rw6_m13_schema(db)
     verify_g104_rw6_m20_schema(db)
+    verify_g105_b1_schema(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
 

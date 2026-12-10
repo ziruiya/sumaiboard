@@ -312,6 +312,16 @@ def _event_fact_date(value, precision):
     return _jst_date(value)
 
 
+def _ce_fact(row):
+    """PATCH-04-09 (G1-05 B1): the stored fact value of a
+    conclusion_events row under the three-column form -- fact_date
+    for DATE precision, fact_at otherwise (UNKNOWN rows, which are
+    never materialised here, carry neither)."""
+    if row["fact_precision"] == "DATE":
+        return row["fact_date"]
+    return row["fact_at"]
+
+
 def _as_instant(value):
     """A stored DATETIME value as a naive-UTC datetime (the module's
     REGISTRATION contract: DATETIME columns store naive UTC).  A bare
@@ -392,13 +402,13 @@ def _book_row_trusted_fact_moment(db, row):
     if concl is None:
         return None
     event = db.execute(
-        "SELECT fact_at, fact_precision FROM conclusion_events "
+        "SELECT fact_at, fact_date, fact_precision FROM conclusion_events "
         "WHERE tenant_id=? AND id=?",
         (TENANT_ID, int(concl[1])),
     ).fetchone()
     if event is None:
         return None
-    return _event_fact_moment(event["fact_at"], event["fact_precision"])
+    return _event_fact_moment(_ce_fact(event), event["fact_precision"])
 
 
 def _row_records_verified_event(db, row):
@@ -426,7 +436,7 @@ def _row_records_verified_event(db, row):
     if (ev_terms is None) != (row_terms is None) or (
             ev_terms is not None and int(ev_terms) != int(row_terms)):
         return False
-    trusted = _event_fact_date(event["fact_at"], event["fact_precision"])
+    trusted = _event_fact_date(_ce_fact(event), event["fact_precision"])
     if trusted is not None and root["original_fact_date"] is not None \
             and _as_date(root["original_fact_date"]) != trusted:
         return False
@@ -1332,8 +1342,7 @@ def _book_row_trusted_fact_date(db, row):
             (TENANT_ID, int(concl[1])),
         ).fetchone()
         if event is not None:
-            return _event_fact_date(
-                event["fact_at"], event["fact_precision"])
+            return _event_fact_date(_ce_fact(event), event["fact_precision"])
     if row["original_fact_date"] is not None:
         return _as_date(row["original_fact_date"])
     if root["original_fact_date"] is not None:
@@ -1413,7 +1422,7 @@ def _book_row_trusted_event_date(db, row):
     ).fetchone()
     if event is None:
         return None
-    return _event_fact_date(event["fact_at"], event["fact_precision"])
+    return _event_fact_date(_ce_fact(event), event["fact_precision"])
 
 
 def _book_row_concl_event_kind(db, row):
@@ -1650,8 +1659,7 @@ def _verify_source_confirmation(db, contract_id, terms, cand):
                 or int(event["recorded_by"]) != confirmer:
             return None
         if fact == "\u7de0\u7d50\u5e74\u6708\u65e5":
-            trusted = _event_fact_date(
-                event["fact_at"], event["fact_precision"])
+            trusted = _event_fact_date(_ce_fact(event), event["fact_precision"])
             if trusted is None or trusted.isoformat() != value:
                 return None
         verified["event_id"] = int(match[1])
@@ -7637,8 +7645,17 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ce = get(db, "conclusion_events", conclusion_event_id)
         if int(ce["contract_id"]) != int(contract_id):
             invalid("conclusion_event_id が contract_id と一致しません")
-        fact_at = _check_datetime(ce["fact_at"], "fact_at")
-        conclusion_time = {"DATE": fact_at.date(), "DATETIME": fact_at}.get(ce["fact_precision"])
+        # PATCH-04-09: DATE facts live in fact_date; UNKNOWN facts
+        # carry no credible value (conclusion_time stays None).
+        if ce["fact_precision"] == "DATE":
+            fact_at = _as_date(ce["fact_date"])
+            conclusion_time = fact_at
+        elif ce["fact_precision"] == "DATETIME":
+            fact_at = _check_datetime(ce["fact_at"], "fact_at")
+            conclusion_time = fact_at
+        else:
+            fact_at = None
+            conclusion_time = None
         explanation_type = ("EXPLANATION_CHANGE" if ce["event_kind"] == "CHANGE"
                             else "EXPLANATION_INITIAL")
         unique_source = _unique_conclusion_source(db, ce)
@@ -7648,9 +7665,9 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 "SELECT * FROM contract_terms_versions WHERE tenant_id=? AND id=? AND contract_id=?",
                 (TENANT_ID, ce["terms_version_id"], contract_id),
             ).fetchone()
-            if version is not None and _terms_cover_date(
-                version, _event_fact_date(fact_at, ce["fact_precision"])
-            ):
+            fact_date = _event_fact_date(fact_at, ce["fact_precision"])
+            if version is not None and fact_date is not None and \
+                    _terms_cover_date(version, fact_date):
                 terms = _parse_json(version["terms_snapshot"], {})
                 if isinstance(terms, dict) and terms:
                     terms_hash = canonical_sha256(terms)
@@ -7762,11 +7779,12 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         values = body_of(
             payload,
             (
-                "contract_id", "event_kind", "fact_at", "fact_precision",
+                "contract_id", "event_kind", "fact_at", "fact_date",
+                "fact_precision",
                 "terms_version_id", "source", "source_ref",
                 "equivalence_evidence",
             ),
-            required=("contract_id", "event_kind", "fact_at", "source"),
+            required=("contract_id", "event_kind", "source"),
         )
         if not _is_int(values["contract_id"]):
             invalid("contract_id は整数で指定してください")
@@ -7777,9 +7795,38 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             fact_precision = "DATETIME"
         if fact_precision not in CONCLUSION_FACT_PRECISIONS:
             invalid("fact_precision が正しくありません")
-        fact_at = _check_fact_time(values["fact_at"], "fact_at")
-        if type(fact_at) is date and fact_precision != "DATE":
-            invalid("日付のみの fact_at には fact_precision=DATE が必要です")
+        # PATCH-04-09 three-value ingestion: DATETIME keeps fact_at
+        # only, DATE keeps fact_date only (a legacy date-only fact_at
+        # is accepted as the same literal date), every other
+        # combination is refused; UNKNOWN is never materialised.
+        raw_at = values.get("fact_at")
+        raw_date = values.get("fact_date")
+        if fact_precision == "DATETIME":
+            if raw_date is not None:
+                invalid("DATETIME 精度では fact_date を指定できません")
+            if raw_at is None:
+                invalid("fact_at は必須です")
+            fact_at = _check_fact_time(raw_at, "fact_at")
+            if type(fact_at) is date:
+                invalid("日付のみの fact_at には fact_precision=DATE が必要です")
+            fact_date = None
+        else:
+            fact_at = None
+            fact_date = None
+            if raw_date is not None:
+                parsed_date = _check_fact_time(raw_date, "fact_date")
+                if type(parsed_date) is not date:
+                    invalid("fact_date は日付で指定してください")
+                fact_date = parsed_date
+            if raw_at is not None:
+                parsed_at = _check_fact_time(raw_at, "fact_at")
+                if type(parsed_at) is not date:
+                    parsed_at = _as_date(parsed_at)
+                if fact_date is not None and fact_date != parsed_at:
+                    invalid("fact_at と fact_date が一致しません")
+                fact_date = parsed_at
+            if fact_date is None:
+                invalid("DATE 精度では fact_date が必要です")
         if values["source"] not in CONCLUSION_EVENT_SOURCES:
             invalid("source が正しくありません")
         if values.get("terms_version_id") is not None and not _is_int(
@@ -7808,25 +7855,49 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 tv = get(db, "contract_terms_versions", tv_id)
                 if int(tv["contract_id"]) != int(values["contract_id"]):
                     invalid("terms_version_id が contract_id と一致しません")
-                if not _terms_cover_date(tv, _event_fact_date(fact_at, fact_precision)):
+                if not _terms_cover_date(tv, _event_fact_date(
+                        fact_date if fact_precision == "DATE" else fact_at,
+                        fact_precision)):
                     invalid("terms_version_id の適用期間に事実日が含まれていません")
-            identity_sql = """SELECT * FROM conclusion_events
-                WHERE tenant_id=? AND contract_id=? AND event_kind=?
-                  AND fact_at=?
-                  AND (terms_version_id=? OR (terms_version_id IS NULL AND ? IS NULL))"""
-            identity_params = (
-                TENANT_ID, values["contract_id"], values["event_kind"],
-                fact_at, tv_id, tv_id,
-            )
-            existing = db.execute(identity_sql + " FOR UPDATE", identity_params).fetchone()
-            if existing is not None:
-                return equivalent(existing)
+            # PATCH-04-09 identity: an exact three-value match is the
+            # same fact; the same calendar date carried in the other
+            # representation (DATETIME row vs DATE repost, or the
+            # reverse) is the same fact with a different precision and
+            # goes through the equivalence conflict (409), never a
+            # second normative root.
+            candidates = db.execute(
+                """SELECT * FROM conclusion_events
+                   WHERE tenant_id=? AND contract_id=? AND event_kind=?
+                     AND (terms_version_id=? OR (terms_version_id IS NULL AND ? IS NULL))
+                   FOR UPDATE""",
+                (TENANT_ID, values["contract_id"], values["event_kind"],
+                 tv_id, tv_id)).fetchall()
+            incoming_date = (fact_date if fact_precision == "DATE"
+                             else _as_date(fact_at))
+            exact = None
+            cross = None
+            for row in candidates:
+                if row["fact_precision"] == fact_precision:
+                    if fact_precision == "DATE":
+                        if _as_date(row["fact_date"]) == fact_date:
+                            exact = row
+                            break
+                    elif _as_instant(row["fact_at"]) == fact_at:
+                        exact = row
+                        break
+                elif _as_date(_ce_fact(row)) == incoming_date:
+                    cross = row
+            if exact is not None:
+                return equivalent(exact)
+            if cross is not None:
+                conflict("既存の契約締結事実と一致しません: fact_precision")
 
             try:
                 row_id = insert(db, actor, "conclusion_events", dict(
                     contract_id=values["contract_id"],
                     event_kind=values["event_kind"],
                     fact_at=fact_at,
+                    fact_date=fact_date,
                     fact_precision=fact_precision,
                     terms_version_id=tv_id,
                     source=values["source"],
@@ -7836,9 +7907,22 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 ))
             except IntegrityError as error:
                 if error.args[0] == 1062:
-                    existing = db.execute(identity_sql + " FOR UPDATE", identity_params).fetchone()
-                    if existing is not None:
-                        return equivalent(existing)
+                    for row in db.execute(
+                            """SELECT * FROM conclusion_events
+                               WHERE tenant_id=? AND contract_id=?
+                                 AND event_kind=?
+                                 AND (terms_version_id=? OR
+                                      (terms_version_id IS NULL AND ? IS NULL))
+                               FOR UPDATE""",
+                            (TENANT_ID, values["contract_id"],
+                             values["event_kind"], tv_id, tv_id)).fetchall():
+                        if row["fact_precision"] != fact_precision:
+                            continue
+                        if fact_precision == "DATE":
+                            if _as_date(row["fact_date"]) == fact_date:
+                                return equivalent(row)
+                        elif _as_instant(row["fact_at"]) == fact_at:
+                            return equivalent(row)
                 raise
             audit104(
                 db, actor, "g104.conclusion_events.create",
@@ -8561,8 +8645,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         ev_terms is not None
                         and int(ev_terms) != int(row_terms)):
                     return None
-                trusted = _event_fact_date(
-                    event["fact_at"], event["fact_precision"])
+                trusted = _event_fact_date(_ce_fact(event), event["fact_precision"])
                 if trusted is not None \
                         and row["original_fact_date"] is not None \
                         and _as_date(row["original_fact_date"]) != trusted:
@@ -8724,8 +8807,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             ).fetchall()
             event_facts = []
             for event in events:
-                fact_date = _event_fact_date(
-                    event["fact_at"], event["fact_precision"])
+                fact_date = _event_fact_date(_ce_fact(event), event["fact_precision"])
                 if fact_date is None:
                     # S3-R2-02: an unknown-date conclusion event must
                     # not silently vanish from the expected set; it is
@@ -8736,8 +8818,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if fy_start <= fact_date <= fy_end:
                     event_facts.append(event)
             for event in event_facts:
-                ev_date = _event_fact_date(
-                    event["fact_at"], event["fact_precision"])
+                ev_date = _event_fact_date(_ce_fact(event), event["fact_precision"])
                 if attributed(cid, contract, ev_date):
                     expected[f"CONCL:{int(event['id'])}"] = cid
             c_start = _as_date(contract["start_date"])
@@ -9030,7 +9111,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if (event["contract_id"] != contract["id"]
                         or event["terms_version_id"] != values.get("terms_version_id")):
                     invalid("source_event_ref が management_contract_id / terms_version_id と一致しません")
-                trusted_event_date = _event_fact_date(event["fact_at"], event["fact_precision"])
+                trusted_event_date = _event_fact_date(_ce_fact(event), event["fact_precision"])
                 if event_date is not None and event_date != trusted_event_date:
                     invalid("original_fact_date が source_event_ref の事実日と一致しません")
                 event_date = trusted_event_date
@@ -9283,8 +9364,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             sources = _book_sources(
                 db, contract["id"], terms, values["owner_party_id"],
                 as_of=event_date or effective_fact_date or today,
-                fact_moment=(_event_fact_moment(
-                    event["fact_at"], event["fact_precision"])
+                fact_moment=(_event_fact_moment(_ce_fact(event), event["fact_precision"])
                     if event_match is not None else None))
             if event_match is not None:
                 sources["concl_event_kind"] = event["event_kind"]
@@ -9510,8 +9590,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             (TENANT_ID, int(concl_m[1])),
                         ).fetchone()
                         if ev is not None and int(ev["contract_id"]) == cid:
-                            ev_date = _event_fact_date(
-                                ev["fact_at"], ev["fact_precision"])
+                            ev_date = _event_fact_date(_ce_fact(ev), ev["fact_precision"])
                             if ev_date is None:
                                 gap_refs.add(
                                     f"CONCL-UNKNOWN:{cid}:{concl_m[1]}")
@@ -11865,10 +11944,10 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         The contract's start_date and its current ENDED status alone
         never prove continued force."""
         for ev in db.execute(
-                """SELECT fact_at, fact_precision FROM conclusion_events
+                """SELECT fact_at, fact_date, fact_precision FROM conclusion_events
                    WHERE tenant_id=? AND contract_id=?""",
                 (TENANT_ID, contract_id)).fetchall():
-            d = _event_fact_date(ev["fact_at"], ev["fact_precision"])
+            d = _event_fact_date(_ce_fact(ev), ev["fact_precision"])
             if d is not None and d >= period_end:
                 return True
         for inst in db.execute(
@@ -11995,7 +12074,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             parsed = _s4b_parse_fact(ce["fact_at"])
             return parsed if isinstance(parsed, datetime) else None
         if prec == "DATE":
-            return _event_fact_date(ce["fact_at"], prec)
+            return _event_fact_date(_ce_fact(ce), prec)
         return None
 
     def _s4b_renewal_snapshot(ce):
@@ -12004,7 +12083,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             parsed = _s4b_parse_fact(ce["fact_at"])
             return parsed.isoformat() if isinstance(parsed, datetime) else None
         if prec == "DATE":
-            d = _event_fact_date(ce["fact_at"], prec)
+            d = _event_fact_date(_ce_fact(ce), prec)
             return d.isoformat() if d is not None else None
         return None
 
@@ -12177,13 +12256,13 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             elif contract_id is not None:
                 contract = get(db, "management_contracts", contract_id)
                 ce = db.execute(
-                    """SELECT fact_at, fact_precision FROM conclusion_events
+                    """SELECT fact_at, fact_date, fact_precision FROM conclusion_events
                        WHERE tenant_id=? AND contract_id=?
                        ORDER BY fact_at ASC, id ASC LIMIT 1""",
                     (TENANT_ID, contract_id),
                 ).fetchone()
                 base_start = (
-                    _event_fact_date(ce["fact_at"], ce["fact_precision"])
+                    _event_fact_date(_ce_fact(ce), ce["fact_precision"])
                     if ce is not None else _as_date(contract["start_date"])
                 )
             else:
@@ -12310,12 +12389,17 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 binding["renewal_event_id"] = int(renewal_ce["id"])
                 binding["renewal_fact_precision"] = renewal_ce["fact_precision"]
                 binding["renewal_fact_at"] = _s4b_renewal_snapshot(renewal_ce)
-                renewal_date = _event_fact_date(renewal_ce["fact_at"], renewal_ce["fact_precision"])
+                renewal_date = _event_fact_date(_ce_fact(renewal_ce), renewal_ce["fact_precision"])
                 binding["renewal_fact_date"] = renewal_date.isoformat() if renewal_date else None
-                win_start = _add_years_date(renewal_date, -1)
-                win_end = renewal_date - timedelta(days=1)
-                derived_period = f"{win_start.isoformat()}..{win_end.isoformat()}"
-                binding["window"] = {"start": win_start.isoformat(), "end": win_end.isoformat()}
+                # PATCH-04-09: an UNKNOWN-precision renewal carries no
+                # fact value at all, so no window can be derived; the
+                # determination then fails closed via the S4B-M14
+                # cutoff path below instead of crashing here.
+                if renewal_date is not None:
+                    win_start = _add_years_date(renewal_date, -1)
+                    win_end = renewal_date - timedelta(days=1)
+                    derived_period = f"{win_start.isoformat()}..{win_end.isoformat()}"
+                    binding["window"] = {"start": win_start.isoformat(), "end": win_end.isoformat()}
                 # S4B (Q1 ruling B): eligibility is judged at the REAL
                 # renewal fact time. A report counts only if its
                 # delivery+explanation actually completed no later
@@ -12513,7 +12597,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                         ).fetchone()
                         if ev is not None and int(ev["contract_id"]) == int(
                                 row["contract_id"]):
-                            cand = _s4b_parse_fact(ev["fact_at"])
+                            cand = _s4b_parse_fact(_ce_fact(ev))
                     else:
                         doc = db.execute(
                             """SELECT * FROM document_instances
@@ -14365,7 +14449,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 if c_events:
                     applicable_by_contract[cid] = True
                 for ce in c_events:
-                    ce_date = _event_fact_date(ce["fact_at"], ce["fact_precision"])
+                    ce_date = _event_fact_date(_ce_fact(ce), ce["fact_precision"])
                     if cid not in earliest_by_contract or ce_date < earliest_by_contract[cid]:
                         earliest_by_contract[cid] = ce_date
 

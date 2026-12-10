@@ -190,7 +190,7 @@ h.check("D-B-N05 late fulfillment completes the existing report obligation "
 p, c = mk("S4N02", "2025-11-01")
 issue_report(c, p, "2025-11-01", "2026-10-31", completed_at="2026-10-15T01:00:00Z")
 ren = cevent(c, "RENEWAL", "2026-11-01T00:00:00Z")
-h.sql(f"UPDATE conclusion_events SET fact_precision='UNKNOWN' WHERE id={ren['id']}")
+h.sql(f"UPDATE conclusion_events SET fact_precision='UNKNOWN', fact_at=NULL, fact_date=NULL WHERE id={ren['id']}")
 det = determine(c)
 h.check("D-B-N02 coverage period complete but renewal fact time precision "
         "unknown -> completion time unprovable -> NOT_EXEMPT",

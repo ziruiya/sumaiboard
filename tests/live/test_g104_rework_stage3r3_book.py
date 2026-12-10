@@ -762,10 +762,11 @@ h.check("S3-R2-02 mark-supplemented accepts a supplement provably "
 # S3-R2-02 / 1: a conclusion event whose date is UNKNOWN must not
 # silently vanish from the expected set -- it surfaces as an explicit
 # CONCL-UNKNOWN pending fact with a disposition path.
-# NOTE: conclusion_events.fact_at is NOT NULL in the current schema,
-# so an unknown-date event can only arrive from a legacy store; the
-# column is relaxed INSIDE THIS SUITE ONLY to prove the mechanism,
-# and restored (with the row removed) in the finally block.
+# NOTE: PATCH-04-09 (G1-05 B1) made fact_at nullable and gave
+# UNKNOWN precision a lawful physical form (both fact values NULL);
+# an unknown-date event can only arrive from a legacy store, so the
+# row is written directly here to prove the mechanism, and removed
+# in the finally block.
 # ===========================================================================
 b_u = h.clone_branch("R3A02U")
 p_u = h.clone_party("R3A02U")
@@ -774,10 +775,11 @@ h.sql(f"UPDATE management_contracts SET branch_id={b_u}, "
       f"start_date='2025-06-01', end_date=NULL WHERE id={c_u}")
 ev_u = None
 try:
-    h.sql("ALTER TABLE conclusion_events MODIFY fact_at DATETIME(6) NULL")
     h.sql("INSERT INTO conclusion_events (tenant_id, contract_id, "
-          "event_kind, fact_at, fact_precision, source, recorded_by) "
-          f"VALUES (1, {c_u}, 'INITIAL', NULL, 'DATE', 'MANUAL', 2)")
+          "event_kind, fact_at, fact_date, fact_precision, source, "
+          "recorded_by) "
+          f"VALUES (1, {c_u}, 'INITIAL', NULL, NULL, 'UNKNOWN', "
+          "'MANUAL', 2)")
     ev_u = int(h.sql(
         f"SELECT id FROM conclusion_events WHERE contract_id={c_u} "
         "AND fact_at IS NULL"))
@@ -806,8 +808,8 @@ try:
 finally:
     if ev_u is not None:
         h.sql(f"DELETE FROM conclusion_events WHERE id={ev_u}")
-    h.sql("ALTER TABLE conclusion_events MODIFY fact_at DATETIME(6) "
-          "NOT NULL")
+    # PATCH-04-09: fact_at stays nullable by design; nothing to
+    # restore beyond removing the fixture row above.
 
 print(f"stage3r3_book: PASS={h.PASS_COUNT} FAIL={len(h.FAILURES)} "
       f"{h.FAILURES}")

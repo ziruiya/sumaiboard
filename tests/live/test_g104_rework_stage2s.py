@@ -103,7 +103,10 @@ def unknown_precision():
             # The API only admits DATE/DATETIME; UNKNOWN-precision rows
             # exist from legacy/other writers and reach the compliance
             # judgement directly, so the row is set by SQL here.
-            h.sql("UPDATE conclusion_events SET fact_precision='UNKNOWN' "
+            # PATCH-04-09 (G1-05 B1): an UNKNOWN-precision row is
+            # only physically lawful with both fact values NULL.
+            h.sql("UPDATE conclusion_events SET fact_precision='UNKNOWN', "
+                  "fact_at=NULL, fact_date=NULL "
                   f"WHERE id={ce['id']}")
         actual = get(f"/criteria/expl-compliant?contract_id={contract}"
                      f"&conclusion_event_id={ce['id']}")

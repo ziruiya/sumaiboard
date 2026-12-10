@@ -78,9 +78,25 @@ def check_tamper(name, tamper, restore, verifier, expected):
         h.sql(restore)
 
 
+# PATCH-04-09 (G1-05 B1): the conclusion_events precision CHECK
+# references fact_at/fact_date, and MySQL refuses to rename a column
+# a CHECK depends on; the probe drops the CHECK for the rename and
+# re-adds it verbatim on restore.
+_CE_CHECK = ("((fact_precision = 'DATETIME' AND fact_at IS NOT NULL "
+             "AND fact_date IS NULL) OR (fact_precision = 'DATE' "
+             "AND fact_at IS NULL AND fact_date IS NOT NULL) OR "
+             "(fact_precision = 'UNKNOWN' AND fact_at IS NULL "
+             "AND fact_date IS NULL))")
+
+
 def check_column_tamper(table, column, definition, expected):
     # Keep the original values and their indexes intact during the type probe.
     backup = f"rw6_{column}_{uuid.uuid4().hex[:8]}"
+    guarded = table == "conclusion_events" and column in (
+        "fact_at", "fact_date")
+    if guarded:
+        h.sql("ALTER TABLE conclusion_events DROP CHECK "
+              "ck_conclusion_events_fact_precision")
     h.sql(f"ALTER TABLE {table} RENAME COLUMN {column} TO {backup}")
     try:
         check_tamper(
@@ -91,6 +107,10 @@ def check_column_tamper(table, column, definition, expected):
         )
     finally:
         h.sql(f"ALTER TABLE {table} RENAME COLUMN {backup} TO {column}")
+        if guarded:
+            h.sql("ALTER TABLE conclusion_events ADD CONSTRAINT "
+                  "ck_conclusion_events_fact_precision "
+                  f"CHECK {_CE_CHECK}")
 
 
 def schema_checks():
