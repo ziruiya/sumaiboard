@@ -509,6 +509,17 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 link["conclusion_event_id"] if link else None)
         return view
 
+    def _canon_json(value):
+        # JSON-carried content fields are fingerprinted as the parsed
+        # object (same treatment as payload), so the request-side value
+        # and the stored JSON text canonicalise identically.
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except ValueError:
+                return value
+        return value
+
     def content_fingerprint(values):
         canon = {
             "subject_type": values["subject_type"],
@@ -520,9 +531,17 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             "source": values["source"],
             "source_ref": values.get("source_ref"),
             "external_fact_key": values.get("external_fact_key"),
+            "agreement_at": str(values.get("agreement_at")) if values.get("agreement_at") else None,
+            "agreement_date": str(values.get("agreement_date")) if values.get("agreement_date") else None,
+            "agreement_precision": values.get("agreement_precision"),
+            "agreeing_parties": _canon_json(values.get("agreeing_parties")),
+            "agreement_evidence_ref": values.get("agreement_evidence_ref"),
             "terms_version_id": values.get("terms_version_id"),
             "final_content_hash": values.get("final_content_hash"),
+            "equivalence_evidence": _canon_json(
+                values.get("equivalence_evidence")),
             "payload": values.get("payload") or {},
+            "evidence_file_id": values.get("evidence_file_id"),
             "supersedes_event_id": values.get("supersedes_event_id"),
         }
         return hashlib.sha256(json.dumps(
@@ -539,8 +558,15 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             fact_date=row["fact_date"], fact_precision=row["fact_precision"],
             source=row["source"], source_ref=row["source_ref"],
             external_fact_key=row["external_fact_key"],
+            agreement_at=row["agreement_at"],
+            agreement_date=row["agreement_date"],
+            agreement_precision=row["agreement_precision"],
+            agreeing_parties=_canon_json(row["agreeing_parties"]),
+            agreement_evidence_ref=row["agreement_evidence_ref"],
             terms_version_id=row["terms_version_id"],
-            final_content_hash=row["final_content_hash"], payload=payload,
+            final_content_hash=row["final_content_hash"],
+            equivalence_evidence=_canon_json(row["equivalence_evidence"]),
+            payload=payload, evidence_file_id=row["evidence_file_id"],
             supersedes_event_id=row["supersedes_event_id"],
         ))
 
@@ -809,9 +835,15 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 fact_date=fact_date, fact_precision=values["fact_precision"],
                 source=values["source"], source_ref=values.get("source_ref"),
                 external_fact_key=values.get("external_fact_key"),
+                agreement_at=agreement_at, agreement_date=agreement_date,
+                agreement_precision=agreement_precision,
+                agreeing_parties=values.get("agreeing_parties"),
+                agreement_evidence_ref=values.get("agreement_evidence_ref"),
                 terms_version_id=values.get("terms_version_id"),
                 final_content_hash=values.get("final_content_hash"),
+                equivalence_evidence=values.get("equivalence_evidence"),
                 payload=event_payload,
+                evidence_file_id=values.get("evidence_file_id"),
                 supersedes_event_id=values.get("supersedes_event_id"),
             )
             if existing is not None:

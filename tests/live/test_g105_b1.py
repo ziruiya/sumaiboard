@@ -224,6 +224,93 @@ rec = h.sql(
     f"'REQUEST_KEY_CONFLICT:{key}' AND status='OPEN'")
 h.check("2.5 request-key conflict recorded in reconciliation", rec == "1", rec)
 
+# ------------------------------------- M-1: 2.5 fingerprint must cover the
+# seven agreement-side content fields stored by the register insert.
+# Same key + only one of those fields changed -> CONFLICT (409) and the
+# key still owns exactly one lifecycle_events row; same key + identical
+# content (agreement fields included) -> existing row returned.
+# M-1 bases use their own fact day / content hash so the duplicate
+# candidate scan cannot entangle them with the LC-28 fixtures below.
+def m1_key_rows(key):
+    return h.sql(
+        "SELECT COUNT(*) FROM lifecycle_events WHERE request_key="
+        f"'{key}'")
+
+
+def m1_conflict(tag, base_body, retry_body):
+    key = rk(f"m1{tag}")
+    base_body["request_key"] = key
+    retry_body["request_key"] = key
+    s, first = manager.call("POST", f"{G105}/lifecycle-events", base_body)
+    h.check(f"M-1({tag}) base registration 201", s == 201, f"{s} {first}")
+    s, b = manager.call("POST", f"{G105}/lifecycle-events", retry_body)
+    h.check(f"M-1({tag}) same key + changed field is CONFLICT (409)",
+            s == 409, f"{s} {b}")
+    rows = m1_key_rows(key)
+    h.check(f"M-1({tag}) conflict leaves exactly one row for the key",
+            rows == "1", rows)
+    return key
+
+
+# Positive control: identical resend (agreement fields included) returns
+# the existing row, never a false 409.
+pos_key = rk("m1pos")
+s, pos_first = manager.call("POST", f"{G105}/lifecycle-events",
+                            agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777', request_key=pos_key))
+h.check("M-1(pos) base registration 201", s == 201, f"{s} {pos_first}")
+s, pos_again = manager.call("POST", f"{G105}/lifecycle-events",
+                            agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777', request_key=pos_key))
+h.check("M-1(pos) same key + same content returns existing row",
+        s == 201 and pos_again["id"] == pos_first["id"],
+        f"{s} {pos_again}")
+
+# (a) agreement_at changed (precision stays DATETIME).
+key_a = m1_conflict("a", agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777'), agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T11:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777'))
+rec_a = h.sql(
+    "SELECT COUNT(*) FROM reconciliation_records WHERE recon_key="
+    f"'REQUEST_KEY_CONFLICT:{key_a}' AND status='OPEN'")
+h.check("M-1(a) request-key conflict recorded in reconciliation",
+        rec_a == "1", rec_a)
+
+# (b) agreement_date changed on a DATE-precision agreement base.
+m1_conflict(
+    "b",
+    agreement_body(fact_at=None, fact_date="2026-11-07",
+                   fact_precision="DATE", agreement_at=None,
+                   agreement_date="2026-11-07", agreement_precision="DATE",
+                   final_content_hash="1" * 64),
+    agreement_body(fact_at=None, fact_date="2026-11-07",
+                   fact_precision="DATE", agreement_at=None,
+                   agreement_date="2026-11-08", agreement_precision="DATE",
+                   final_content_hash="1" * 64))
+
+# (c) agreement_precision alone changed on a non-agreement kind whose
+# agreement triple starts empty: UNKNOWN with at/date still empty must
+# pass validate_agreement_precision and then conflict on the fingerprint.
+key_c = rk("m1c")
+s, c_first = register(manager, request_key=key_c)
+h.check("M-1(c) base registration 201", s == 201, f"{s} {c_first}")
+s, c_retry = register(manager, request_key=key_c,
+                      agreement_precision="UNKNOWN")
+h.check("M-1(c) same key + agreement_precision only is CONFLICT (409)",
+        s == 409, f"{s} {c_retry}")
+rows_c = m1_key_rows(key_c)
+h.check("M-1(c) conflict leaves exactly one row for the key",
+        rows_c == "1", rows_c)
+
+# (d) agreeing_parties changed.
+m1_conflict("d", agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777'), agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777', agreeing_parties=['OWNER', 'TENANT_REP']))
+
+# (e) agreement_evidence_ref changed.
+m1_conflict("e", agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777'), agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777', agreement_evidence_ref='receipt:paper-002'))
+
+# (f) equivalence_evidence changed (absent -> present object).
+m1_conflict("f", agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777'), agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777', equivalence_evidence={'method': 'IN_PERSON', 'confirmed_by_name': 'officer-a'}))
+
+# (g) evidence_file_id changed (absent -> this tenant's stored file).
+m1_file_id, _digest = h.make_stored_file("m1-evidence")
+m1_conflict("g", agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777'), agreement_body(fact_at='2026-11-07T10:00:00', agreement_at='2026-11-07T10:00:00', final_content_hash='7777777777777777777777777777777777777777777777777777777777777777', evidence_file_id=m1_file_id))
+
 # ------------------------------------------- LC-28 duplicate hard blocking
 s, original = manager.call("POST", f"{G105}/lifecycle-events",
                            agreement_body(request_key=rk("orig")))
