@@ -5451,6 +5451,68 @@ def verify_g105_b6_schema(db):
     return True
 
 
+
+G105_FINAL_COLUMN_SPECS = (
+    ("termination_candidates", "candidate_end_date", "date", "YES"),
+    ("post_event_tasks", "payload_json", "text", "YES"),
+    ("identity_correction_records", "status", "varchar(24)", "NO"),
+    ("identity_correction_records", "confirmed_by", "int", "YES"),
+    ("identity_correction_records", "confirmed_at", "datetime(6)", "YES"),
+)
+
+G105_FINAL_UNIQUES = (
+    ("termination_candidates",
+     ("tenant_id", "candidate_id", "transition_seq")),
+    ("identity_correction_records",
+     ("tenant_id", "settlement_id", "correction_seq")),
+    ("post_event_tasks", ("tenant_id", "source_event_id", "task_kind")),
+)
+
+
+def add_g105_final_schema(db):
+    """G1-05 FINAL migration v26 (additive only, no new tables):
+    termination_candidates.candidate_end_date (spec 6.2 three-date
+    separation, F-B3-O8), post_event_tasks.payload_json (the renewal
+    fee task payload carrier, F-B4-5; last_error returns to error-only
+    duty) and the identity_correction_records two-stage columns
+    (status / confirmed_by / confirmed_at, F-B3-O1). Existing
+    identity-correction rows read as CONFIRMED through the column
+    default, so their meaning is unchanged."""
+    _g102_add_column(db, "termination_candidates", "candidate_end_date",
+                     "candidate_end_date DATE NULL")
+    _g102_add_column(db, "post_event_tasks", "payload_json",
+                     "payload_json TEXT NULL")
+    _g102_add_column(db, "identity_correction_records", "status",
+                     "status VARCHAR(24) NOT NULL DEFAULT 'CONFIRMED'")
+    _g102_add_column(db, "identity_correction_records", "confirmed_by",
+                     "confirmed_by INT NULL")
+    _g102_add_column(db, "identity_correction_records", "confirmed_at",
+                     "confirmed_at DATETIME(6) NULL")
+    if not _g105_check_exists(db, "identity_correction_records",
+                              "ck_identity_correction_status"):
+        db.execute(
+            "ALTER TABLE identity_correction_records ADD CONSTRAINT "
+            "ck_identity_correction_status CHECK (status IN "
+            "('DRAFT','CONFIRMED'))")
+
+
+def verify_g105_final_schema(db):
+    """Startup gate for the G1-05 FINAL v26 columns: exact column
+    types/nullability, the business-key UNIQUEs of the touched tables
+    and the named status CHECK are all verified (T-2 discipline)."""
+    prefix = "G1-05 FINAL migration v26 blocked: "
+    for table, column, col_type, nullable in G105_FINAL_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type, nullable)
+    for table, cols in G105_FINAL_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    if not _g105_check_exists(db, "identity_correction_records",
+                              "ck_identity_correction_status"):
+        raise RuntimeError(prefix + "missing CHECK "
+                           "ck_identity_correction_status on "
+                           "identity_correction_records")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -5481,7 +5543,8 @@ def ensure_rental_schema(db):
                              (22, add_g105_b3_schema),
                              (23, add_g105_b4_schema),
                              (24, add_g105_b5_schema),
-                             (25, add_g105_b6_schema)):
+                             (25, add_g105_b6_schema),
+                             (26, add_g105_final_schema)):
         if version in applied:
             continue
         if migrate:
@@ -5518,6 +5581,7 @@ def ensure_rental_schema(db):
     verify_g105_b2_schema(db)
     verify_g105_b3_schema(db)
     verify_g105_b4_schema(db)
+    verify_g105_final_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
@@ -7231,6 +7295,45 @@ def register_rental_routes(app, connect, require_actor, audit):
           end not confirmed). Ordinary proposals / negotiations do
           NOT hold generation. USAGE_DAMAGES is never generated here
           (the generator only ever selects RENT / COMMON_FEE)."""
+        head_rows = db.execute(
+            """SELECT e.payload, e.fact_date FROM lifecycle_events e
+               WHERE e.tenant_id=? AND e.subject_type='LEASE'
+                 AND e.subject_id=?
+                 AND e.event_kind='TERMINATION_EFFECTIVE'
+                 AND e.confirmation_status IN ('CONFIRMED',
+                                               'NOT_REQUIRED')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM lifecycle_events sup
+                     WHERE sup.tenant_id=e.tenant_id
+                       AND sup.root_event_id=e.root_event_id
+                       AND sup.supersedes_event_id=e.id
+                       AND sup.confirmation_status IN ('CONFIRMED',
+                                                       'NOT_REQUIRED'))
+               ORDER BY e.id""",
+            (TENANT_ID, lease_id)).fetchall()
+        legal_end = None
+        for head_row in head_rows:
+            try:
+                head_payload = json.loads(head_row["payload"] or "{}")
+            except (TypeError, ValueError):
+                head_payload = {}
+            if not isinstance(head_payload, dict):
+                head_payload = {}
+            candidate_end = head_payload.get("effective_end_date") or \
+                (str(head_row["fact_date"]) if head_row["fact_date"]
+                 else None)
+            if candidate_end is not None:
+                candidate_end = str(candidate_end)[:10]
+                if legal_end is None or candidate_end > legal_end:
+                    legal_end = candidate_end
+        if legal_end is not None:
+            return date.fromisoformat(legal_end), None
+        # No TERMINATION_EFFECTIVE chain head exists for this lease:
+        # fall back to the termination-case record (the case
+        # legal_end_date is set only by the confirmed-effective
+        # paths). The chain head, when present, is authoritative --
+        # the F-B4-1 defect was the case MAX being consulted even
+        # when a valid chain said otherwise.
         row = db.execute(
             """SELECT MAX(legal_end_date) AS d FROM termination_cases
                WHERE tenant_id=? AND subject_type='LEASE'
@@ -7270,7 +7373,18 @@ def register_rental_routes(app, connect, require_actor, audit):
             (TENANT_ID, lease_id)).fetchone()
         if det and det["determination_status"] in ("PENDING", "DISPUTED"):
             triggers.append(det["effective_date"] or earliest_case)
-        if earliest_case is not None:
+        agreed_row = db.execute(
+            """SELECT COUNT(*) AS n FROM lifecycle_events
+               WHERE tenant_id=? AND subject_type='LEASE'
+                 AND subject_id=? AND event_kind='TERMINATION_AGREED'
+                 AND confirmation_status IN ('CONFIRMED',
+                                             'NOT_REQUIRED')""",
+            (TENANT_ID, lease_id)).fetchone()
+        agreed_exists = bool(agreed_row and agreed_row["n"])
+        det_confirmed_effective = det is not None and \
+            det["determination_status"] == "CONFIRMED_EFFECTIVE"
+        if earliest_case is not None and not agreed_exists and \
+                not det_confirmed_effective:
             triggers.append(earliest_case)
         dated = [d for d in triggers if d is not None]
         if triggers and not dated:
@@ -7282,7 +7396,7 @@ def register_rental_routes(app, connect, require_actor, audit):
                 dated.append(lease_row["scheduled_end_date"])
         return None, (min(dated) if dated else None)
 
-    def g105_b4_snapshot(db, lease, contract):
+    def g105_b4_snapshot(db, lease, contract, as_of=None):
         """PATCH-02-03 responsibility snapshot (values, never
         re-derived later): debtor = the primary LESSEE party of the
         lease at generation time, creditor = the management
@@ -7293,13 +7407,24 @@ def register_rental_routes(app, connect, require_actor, audit):
                  AND is_primary=1 ORDER BY valid_from DESC, id DESC
                LIMIT 1""",
             (TENANT_ID, lease["id"])).fetchone()
+        terms_version_id = None
+        if as_of is not None:
+            tv = db.execute(
+                """SELECT id FROM lease_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                     AND version_status<>'SUPERSEDED'
+                     AND effective_from<=?
+                     AND (effective_to IS NULL OR effective_to>? )
+                   ORDER BY effective_from DESC, id DESC LIMIT 1""",
+                (TENANT_ID, lease["id"], as_of, as_of)).fetchone()
+            terms_version_id = tv["id"] if tv else None
         return dict(
             debtor_party_id=(lp["party_id"] if lp
                              else lease["tenant_party_id"]),
             debtor_lease_party_id=(lp["id"] if lp else None),
             creditor_party_id=contract["owner_party_id"],
             creditor_source="ORIGINAL_LANDLORD",
-            snapshot_terms_version_id=None,
+            snapshot_terms_version_id=terms_version_id,
         )
 
     @router.post("/charges/generate")
@@ -7476,7 +7601,8 @@ def register_rental_routes(app, connect, require_actor, audit):
                     if values is not None:
                         # PATCH-02-03 (G1-05 B4): responsibility
                         # snapshot is stored as values on the charge.
-                        values.update(g105_b4_snapshot(db, lease, contract))
+                        values.update(g105_b4_snapshot(
+                            db, lease, contract, as_of=first))
                     if values is not None:
                         # Reproducible provenance: each segment's frozen
                         # version and amount source ride on the charge.

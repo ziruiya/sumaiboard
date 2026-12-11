@@ -84,7 +84,7 @@ for table in ("succession_mappings", "amendment_proposals", "renewal_cases",
     h.check(f"B2-SCHEMA table exists: {table}", exists == "1", exists)
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) FROM rental_schema_migrations")
-h.check("B2-SCHEMA migrations include 25 (21 B2 + 22 G1-05 B3 + 23 G1-05 B4 + 24 G1-05 B5 + 25 G1-05 B6)", versions.endswith(",25"), versions)
+h.check("B2-SCHEMA migrations include 26 (21 B2 + 22 G1-05 B3 + 23 G1-05 B4 + 24 G1-05 B5 + 25 G1-05 B6 + 26 G1-05 FINAL)", versions.endswith(",26"), versions)
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
     "TABLE_SCHEMA=DATABASE() AND TABLE_NAME NOT IN "

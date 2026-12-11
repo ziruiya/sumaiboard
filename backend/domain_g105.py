@@ -2722,7 +2722,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         "OTHER": {"deposit_custodian"},
     }
 
-    def validate_b2_change(db, contract, change_type, before, after):
+    def validate_b2_change(db, contract, change_type, before, after,
+                           effective_date=None):
         """Field-matrix validation mirroring the 02 validate_change_fields
         management matrix (the original is private to the 02 closure):
         identity fields are immutable, only whitelisted fields may ride
@@ -2756,6 +2757,16 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                     or dest["status"] != "ACTIVE":
                 invalid("payee 変更は新 payee の ACTIVE な送金先に"
                         "結び付けなければなりません")
+            if effective_date is not None and \
+                    dest["effective_from"] is not None and \
+                    dest["effective_from"] > effective_date:
+                # C-3 parity with the 02 validator (M-03-R1-R1-R1):
+                # ACTIVE is not enough -- the destination version must
+                # already be in effect on the change effective date.
+                invalid("送金先バージョンは変更の効力発生日時点で"
+                        "有効でなければなりません"
+                        f"（送金先の効力発生日 {dest['effective_from']} "
+                        f"> 変更効力発生日 {effective_date}）")
         return delta
 
     def commit_amendments_core(db, actor, *, contract, proposals,
@@ -2794,7 +2805,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             delta = validate_b2_change(
                 db, contract, proposal["change_type"],
                 _jload(proposal["before_snapshot"], {}) or {},
-                _jload(proposal["after_snapshot"], {}) or {})
+                _jload(proposal["after_snapshot"], {}) or {},
+                effective_date=effective_date)
             merged.update(delta)
             amendment_ids.append(int(proposal["amendment_id"]))
             prepared.append((proposal, amendment))
@@ -2885,12 +2897,19 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                         proposal["amendment_id"] is None:
                     invalid("PENDING_CREATED でない提案が含まれています")
                 proposals.append(proposal)
-            root_key = f"EXPL-CHG:{proposals[0]['amendment_id']}"
-            state, inst = ready_recheck(
-                db, root_key=root_key, contract_id=contract_id,
-                doc_type="EXPLANATION_CHANGE",
-                final_content_hash=values["final_content_hash"],
-                agreement_at=agreement_at)
+            state = "READY"
+            for proposal in proposals:
+                one_state, _inst = ready_recheck(
+                    db,
+                    root_key=(f"EXPL-CHG:"
+                              f"{proposal['amendment_id']}"),
+                    contract_id=contract_id,
+                    doc_type="EXPLANATION_CHANGE",
+                    final_content_hash=values["final_content_hash"],
+                    agreement_at=agreement_at)
+                if one_state == "HISTORICAL":
+                    state = "HISTORICAL"
+                    break
             if state == "HISTORICAL":
                 return route_to_historical(
                     db, actor, contract=contract,
@@ -3234,6 +3253,29 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 if proposal["proposal_status"] != "PENDING_CREATED":
                     invalid("附帯変更は PENDING_CREATED の提案のみです")
                 proposals.append(proposal)
+            for proposal in proposals:
+                att_state, _att_inst = ready_recheck(
+                    db,
+                    root_key=(f"EXPL-CHG:"
+                              f"{proposal['amendment_id']}"),
+                    contract_id=contract_id,
+                    doc_type="EXPLANATION_CHANGE",
+                    final_content_hash=values["final_content_hash"],
+                    agreement_at=agreement_at)
+                if att_state == "HISTORICAL":
+                    return route_to_historical(
+                        db, actor, contract=contract,
+                        event_kind="CONCLUSION_RENEWAL",
+                        agreement_at=agreement_at,
+                        agreeing_parties=values["agreeing_parties"],
+                        agreement_evidence_ref=values[
+                            "agreement_evidence_ref"],
+                        final_content_hash=values["final_content_hash"],
+                        payload={"renewal_case_id": case["case_id"],
+                                 "proposal_ids": [
+                                     int(pr["id"]) for pr in proposals],
+                                 "historical_reason":
+                                     "ATTACHED_EXPLANATION_STALE"})
             current = latest_version(db, contract_id)
             merged = _jload(current["terms_snapshot"], {}) or {}
             merged.update(values["new_term"])
@@ -3241,7 +3283,9 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 merged.update(validate_b2_change(
                     db, contract, proposal["change_type"],
                     _jload(proposal["before_snapshot"], {}) or {},
-                    _jload(proposal["after_snapshot"], {}) or {}))
+                    _jload(proposal["after_snapshot"], {}) or {},
+                    effective_date=_pdate(
+                        values["new_term"]["start_date"], "start")))
             new_start = _pdate(values["new_term"]["start_date"], "start")
             new_end = _pdate(values["new_term"]["end_date"], "end")
             for old in db.execute(
@@ -3675,7 +3719,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
     def b3_append_candidate(db, actor, *, candidate_id, case_id,
                             subject_type, subject_id, event_id,
                             candidate_kind, qualification, reason=None,
-                            evidence_ref=None, confirmed_event_id=None):
+                            evidence_ref=None, confirmed_event_id=None,
+                            candidate_end_date=None):
         current = b3_candidate_current(db, candidate_id)
         seq = int(current["transition_seq"]) + 1 if current else 1
         row_id = insert_append(db, actor, "termination_candidates", dict(
@@ -3685,6 +3730,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             candidate_kind=candidate_kind, qualification=qualification,
             reason=reason, evidence_ref=evidence_ref,
             confirmed_event_id=confirmed_event_id,
+            candidate_end_date=candidate_end_date,
             created_actor_type="USER"))
         return get(db, "termination_candidates", row_id)
 
@@ -4029,6 +4075,54 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             update(db, actor, "termination_cases", case, dict(
                 scheduled_end_date=_pdate(values["requested_end_date"],
                                           "requested_end_date")))
+            if values.get("candidate_end_date"):
+                candidate_date = _pdate(values["candidate_end_date"],
+                                        "candidate_end_date")
+                rows = db.execute(
+                    """SELECT * FROM termination_candidates
+                       WHERE tenant_id=? AND case_id=?
+                       ORDER BY candidate_id, transition_seq""",
+                    (TENANT_ID, case["case_id"])).fetchall()
+                latest = {}
+                for row in rows:
+                    latest[int(row["candidate_id"])] = row
+                target = None
+                for row in latest.values():
+                    if row["qualification"] == "CANDIDATE":
+                        target = row
+                        break
+                if target is None and latest:
+                    target = next(iter(latest.values()))
+                if target is not None:
+                    b3_append_candidate(
+                        db, actor, candidate_id=target["candidate_id"],
+                        case_id=case["case_id"],
+                        subject_type=case["subject_type"],
+                        subject_id=case["subject_id"],
+                        event_id=target["event_id"],
+                        candidate_kind=target["candidate_kind"],
+                        qualification=target["qualification"],
+                        reason=target["reason"],
+                        evidence_ref=target["evidence_ref"],
+                        confirmed_event_id=target["confirmed_event_id"],
+                        candidate_end_date=candidate_date)
+                else:
+                    new_row = insert_append(
+                        db, actor, "termination_candidates", dict(
+                            candidate_id=0, transition_seq=1,
+                            case_id=case["case_id"],
+                            subject_type=case["subject_type"],
+                            subject_id=case["subject_id"], event_id=None,
+                            candidate_kind="UNILATERAL_NOTICE",
+                            qualification="CANDIDATE",
+                            reason="notice flow candidate end date",
+                            evidence_ref=None, confirmed_event_id=None,
+                            candidate_end_date=candidate_date,
+                            created_actor_type="USER"))
+                    db.execute(
+                        """UPDATE termination_candidates
+                           SET candidate_id=? WHERE tenant_id=? AND id=?""",
+                        (new_row, TENANT_ID, new_row))
             fresh = get(db, "termination_cases", row_id)
             fresh["notice_requested_end_date"] = \
                 values["requested_end_date"]
@@ -4127,6 +4221,9 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 return {"queued_for_confirmation": False,
                         "effective_event_id": existing["id"],
                         "idempotent_replay": True}
+            head = current_head(db, agreed["root_event_id"])
+            if head is None or int(head["id"]) != int(agreed["id"]):
+                return queued("AGREED_NOT_CHAIN_HEAD")
             effective_date = agreed_payload.get("effective_end_date")
             eff_id = insert(db, actor, "lifecycle_events", dict(
                 subject_type=case["subject_type"],
@@ -4271,6 +4368,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         record0 = db.execute(
             """SELECT * FROM identity_correction_records
                WHERE tenant_id=? AND settlement_id=?
+                 AND status='CONFIRMED'
                ORDER BY correction_seq DESC LIMIT 1""",
             (TENANT_ID, fin["id"])).fetchone()
         event_id = fin["end_event_id"] or (
@@ -4285,14 +4383,21 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         if pending:
             return False, "CORRECTION_PENDING"
         head = current_head(db, event_id)
+        head_payload = (_jload(head["payload"], {}) or {}) \
+            if head is not None else {}
         if head is not None and \
                 int(fin["end_event_head_id"] or 0) == int(head["id"]) \
+                and int(fin["terms_version_id"] or 0) == \
+                int(head["terms_version_id"] or 0) \
                 and str(fin["effective_end_date"]) == \
+                str(case["legal_end_date"]) \
+                and str(head_payload.get("effective_end_date")) == \
                 str(case["legal_end_date"]):
             return True, "A"
         record = db.execute(
             """SELECT * FROM identity_correction_records
                WHERE tenant_id=? AND settlement_id=?
+                 AND status='CONFIRMED'
                ORDER BY correction_seq DESC LIMIT 1""",
             (TENANT_ID, fin["id"])).fetchone()
         if record is None:
@@ -4683,10 +4788,39 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
-    # -- PATCH-03-03: kind correction (identity preserved) ----------------
+    # -- PATCH-03-03: kind correction (identity preserved), FINAL
+    # two-stage form (F-B3-O1, spec 15): hq_finance DRAFTS the
+    # correction record (the settlement row itself is untouched) and
+    # an executive other than the drafter CONFIRMS it; the branch
+    # effect applies only at confirmation. --------------------------
+    hq_finance_only = require_roles("hq_finance")
+
+    def b3_kind_branch(db, settlement, *, period_reopen_authorized):
+        if settlement["status"] == "CLOSED" and not \
+                period_reopen_authorized:
+            return "CLOSED_IDENTITY_ONLY"
+        if settlement["settlement_kind"] in ("REGULAR", "FINAL") and \
+                settlement["status"] == "FINALIZED":
+            other = db.execute(
+                """SELECT COUNT(*) AS n FROM owner_settlements
+                   WHERE tenant_id=? AND management_contract_id=?
+                     AND settlement_month=? AND
+                     settlement_kind='FINAL' AND id<>?
+                     AND original_settlement_id IS NULL""",
+                (TENANT_ID, settlement["management_contract_id"],
+                 settlement["settlement_month"],
+                 settlement["id"])).fetchone()["n"]
+            if other:
+                conflict("当月に FINAL が他に存在します"
+                         "（同一事務校験）")
+            return "B_FINALIZED"
+        invalid("種別更正の対象分支ではありません"
+                "（REGULAR FINALIZED 済又は CLOSED）")
+
     @router.post("/settlements/{settlement_id}/kind-correction")
-    def correct_settlement_kind(settlement_id: int, payload: dict,
-                                actor=Depends(hq)):
+    def draft_settlement_kind_correction(settlement_id: int,
+                                         payload: dict,
+                                         actor=Depends(hq_finance_only)):
         values = body_of(payload, (
             "new_end_event_id", "basis", "period_reopen_authorized",
         ), required=("new_end_event_id", "basis"))
@@ -4694,36 +4828,20 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         def operation(db):
             settlement = get(db, "owner_settlements", settlement_id,
                              lock=True)
-            if actor.user_id == settlement["created_by"]:
-                invalid("身份更正記録の確定は起票者以外が行わなければ"
-                        "なりません（§15）")
             event = get(db, "lifecycle_events",
                         values["new_end_event_id"], lock=True)
             head = current_head(db, event["root_event_id"])
-            previous_kind = settlement["settlement_kind"]
-            if settlement["status"] == "CLOSED" and not values.get(
-                    "period_reopen_authorized"):
-                branch = "CLOSED_IDENTITY_ONLY"
-            elif previous_kind in ("REGULAR", "FINAL") and \
-                    settlement["status"] == "FINALIZED":
-                branch = "B_FINALIZED"
-                other = db.execute(
-                    """SELECT COUNT(*) AS n FROM owner_settlements
-                       WHERE tenant_id=? AND management_contract_id=?
-                         AND settlement_month=? AND
-                         settlement_kind='FINAL' AND id<>?
-                         AND original_settlement_id IS NULL""",
-                    (TENANT_ID, settlement["management_contract_id"],
-                     settlement["settlement_month"],
-                     settlement_id)).fetchone()["n"]
-                if other:
-                    conflict("当月に FINAL が他に存在します"
-                             "（同一事務校験）")
-                update(db, actor, "owner_settlements", settlement, dict(
-                    settlement_kind="FINAL"))
-            else:
-                invalid("種別更正の対象分支ではありません"
-                        "（REGULAR FINALIZED 済又は CLOSED）")
+            branch = b3_kind_branch(
+                db, settlement,
+                period_reopen_authorized=bool(
+                    values.get("period_reopen_authorized")))
+            open_draft = db.execute(
+                """SELECT id FROM identity_correction_records
+                   WHERE tenant_id=? AND settlement_id=?
+                     AND status='DRAFT'""",
+                (TENANT_ID, settlement_id)).fetchone()
+            if open_draft is not None:
+                conflict("未確定の身份更正起票が既に存在します")
             seq_row = db.execute(
                 """SELECT COALESCE(MAX(correction_seq),0)+1 AS seq
                    FROM identity_correction_records WHERE tenant_id=?
@@ -4736,16 +4854,65 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 new_end_event_id=event["id"],
                 new_end_event_head_id=(head["id"] if head else None),
                 chain_head_event_id=(head["id"] if head else None),
-                previous_kind=previous_kind,
+                previous_kind=settlement["settlement_kind"],
                 new_kind="FINAL", basis=values["basis"],
-                approved_by=actor.user_id, created_actor_type="USER"))
-            audit105(db, actor, "g105.b3.settlements.kind_correction",
+                status="DRAFT", approved_by=None,
+                created_actor_type="USER"))
+            audit105(db, actor,
+                     "g105.b3.settlements.kind_correction_draft",
                      "owner_settlements", settlement_id,
                      ref=f"branch:{branch} record:{row_id}")
-            return {"settlement_id": settlement_id, "branch": branch,
+            return {"settlement_id": settlement_id,
+                    "branch_preview": branch,
                     "correction_record_id": row_id,
                     "correction_seq": int(seq_row["seq"]),
-                    "snapshot_rebound": False,
+                    "status": "DRAFT", "snapshot_rebound": False}
+
+        return write(operation)
+
+    @router.post("/settlements/{settlement_id}/kind-correction/"
+                 "{record_id}/confirm")
+    def confirm_settlement_kind_correction(settlement_id: int,
+                                           record_id: int,
+                                           payload: dict,
+                                           actor=Depends(executive)):
+        body_of(payload, ())
+
+        def operation(db):
+            record = get(db, "identity_correction_records", record_id,
+                         lock=True)
+            if int(record["settlement_id"]) != int(settlement_id):
+                raise HTTPException(404, "対象データが見つかりません")
+            if record["status"] != "DRAFT":
+                conflict("身份更正記録は起票状態ではありません")
+            if int(record["created_by"] or 0) == int(actor.user_id):
+                reject_audit(
+                    actor,
+                    "g105.b3.settlements.kind_correction_confirm",
+                    "identity_correction_records", record_id,
+                    "DRAFTER_CANNOT_CONFIRM")
+                raise HTTPException(
+                    403, "身份更正記録の確定は起票者以外が行わなければ"
+                         "なりません（§15）")
+            settlement = get(db, "owner_settlements", settlement_id,
+                             lock=True)
+            branch = b3_kind_branch(db, settlement,
+                                    period_reopen_authorized=False)
+            if branch == "B_FINALIZED":
+                update(db, actor, "owner_settlements", settlement,
+                       dict(settlement_kind="FINAL"))
+            update(db, actor, "identity_correction_records", record,
+                   dict(status="CONFIRMED", approved_by=actor.user_id,
+                        confirmed_by=actor.user_id,
+                        confirmed_at=_now()))
+            audit105(db, actor,
+                     "g105.b3.settlements.kind_correction_confirm",
+                     "owner_settlements", settlement_id,
+                     ref=f"branch:{branch} record:{record_id}")
+            return {"settlement_id": settlement_id, "branch": branch,
+                    "correction_record_id": record_id,
+                    "correction_seq": int(record["correction_seq"]),
+                    "status": "CONFIRMED", "snapshot_rebound": False,
                     "settlement": get(db, "owner_settlements",
                                       settlement_id)}
 
@@ -5281,6 +5448,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 """SELECT determination_status FROM
                    legal_determinations WHERE tenant_id=?
                    AND subject_type='LEASE' AND subject_id=?
+                   AND topic IN ('TERMINATION_EFFECT',
+                                 'LANDLORD_TERMINATION_EFFECT')
                    ORDER BY id DESC LIMIT 1""",
                 (TENANT_ID, lease_id)).fetchone()
             checks["legal_determinations_not_contested_or_unconfirmed"] \
@@ -6119,7 +6288,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                            "new_term_start": str(new_start),
                            "terms_version_id": version_id}
                 db.execute(
-                    """UPDATE post_event_tasks SET last_error=?
+                    """UPDATE post_event_tasks SET payload_json=?
                        WHERE tenant_id=? AND id=?""",
                     (json.dumps(details, ensure_ascii=False),
                      TENANT_ID, task["id"]))
@@ -6145,7 +6314,11 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             if task["status"] == "COMPLETED":
                 return {"task_id": task_id, "status": "COMPLETED",
                         "idempotent_replay": True}
-            details = _jload(task["last_error"], {}) or {}
+            details = _jload(task["payload_json"], {}) or {}
+            if not details:
+                # Legacy rows written before migration v26 carried the
+                # payload in last_error; read them, never write there.
+                details = _jload(task["last_error"], {}) or {}
             fee = details.get("renewal_fee") or {}
             event = get(db, "lifecycle_events",
                         int(task["source_event_id"]))
@@ -7287,6 +7460,11 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                     amount=amount, signed_amount=-amount,
                     evidence_ref=values["bank_evidence_ref"])
                 remitted = int(obligation["remitted_amount"]) + amount
+                collected = int(obligation["collected_amount"])
+                fee = int(obligation["fee_amount"]) if obligation[
+                    "fee_converted"] else 0
+                refunded = int(obligation["refunded_amount"])
+                remaining = collected - remitted - fee - refunded
                 update(db, actor,
                        "guarantee_fee_remittance_obligations",
                        obligation, dict(
@@ -7297,7 +7475,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                                "bank_evidence_ref"],
                            execution_handover_id=(
                                f"GF-HOV:{obligation['attempt_key']}"),
-                           status="PARTIALLY_REMITTED"))
+                           status=("REMITTED" if remaining == 0
+                                   else "PARTIALLY_REMITTED")))
                 return {"obligation_id": row_id,
                         "outcome": "OUT_CONFIRMED",
                         "balance": b4_collection_balance(db, row_id)}
@@ -8013,6 +8192,52 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                              "として記録する（§9.1）"},
             }
 
+    def b5_evidence_file_ids(evidence_ref):
+        if evidence_ref is None:
+            return []
+        text = str(evidence_ref).strip()
+        candidates = []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                candidates = parsed
+        if not candidates:
+            candidates = [text]
+        ids = []
+        for item in candidates:
+            token = str(item).strip()
+            if token.startswith("stored_file:"):
+                token = token[len("stored_file:"):]
+            if token.isdigit():
+                ids.append(int(token))
+        return ids
+
+    def b5_link_evidence_files(db, actor, lease_id, evidence_ref):
+        """F-B5-4: the inspection evidence files are registered in
+        the shared file_links ledger (entity LEASE / role EVIDENCE)
+        alongside the direct evidence_ref kept on the record. Only
+        files that exist in stored_files are linked."""
+        linked = []
+        for file_id in b5_evidence_file_ids(evidence_ref):
+            exists = db.execute(
+                """SELECT id FROM stored_files WHERE tenant_id=?
+                   AND id=?""",
+                (TENANT_ID, file_id)).fetchone()
+            if exists is None:
+                continue
+            db.execute(
+                """INSERT IGNORE INTO file_links
+                   (tenant_id, file_id, entity_type, entity_id,
+                    link_role, linked_by, created_by)
+                   VALUES (?, ?, 'LEASE', ?, 'EVIDENCE', ?, ?)""",
+                (TENANT_ID, file_id, lease_id, actor.user_id,
+                 actor.user_id))
+            linked.append(file_id)
+        return linked
+
     # -- 9.2 move-out inspections --------------------------------------
     @router.post("/move-out-inspections", status_code=201)
     def b5_create_inspection(payload: dict, actor=Depends(manager)):
@@ -8032,9 +8257,13 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                                   "scheduled_at"),
                 evidence_ref=values.get("evidence_ref"),
                 status="PLANNED"))
+            linked = b5_link_evidence_files(
+                db, actor, int(values["lease_id"]),
+                values.get("evidence_ref"))
             audit105(db, actor, "g105.b5.inspection.create",
                      "move_out_inspections", row_id)
-            return {"id": row_id, "status": "PLANNED"}
+            return {"id": row_id, "status": "PLANNED",
+                    "evidence_file_links": linked}
 
         return write(operation)
 
@@ -8085,12 +8314,16 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 evidence_ref=values.get("evidence_ref"),
                 record_hash=b5_hash(b5_canon(record)),
                 status="CONDUCTED"))
+            linked = b5_link_evidence_files(
+                db, actor, int(row["lease_id"]),
+                values.get("evidence_ref"))
             audit105(db, actor, "g105.b5.inspection.conduct",
                      "move_out_inspections", row_id,
                      ref="UNAVAILABLE は明渡しの証拠にしない"
                      if values["tenant_confirmation"] == "UNAVAILABLE"
                      else "PRESENT")
-            return {"id": row_id, "status": "CONDUCTED"}
+            return {"id": row_id, "status": "CONDUCTED",
+                    "evidence_file_links": linked}
 
         return write(operation)
 
@@ -9983,13 +10216,36 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 creditor = charge["creditor_party_id"]
                 source = charge["creditor_source"]
                 if debtor is None or creditor is None or source is None:
+                    # F-B6-2: derive the parties from the real lease
+                    # facts -- debtor from the primary lease party,
+                    # creditor from the management contract owner --
+                    # never debtor-as-creditor placeholder.
                     lease = get(db, "leases", int(charge["lease_id"]))
-                    party = b4_primary_party_row(db, int(lease["id"]),
-                                                 as_of)
-                    debtor = int(party["party_id"]) if party else None
-                    creditor = debtor
-                    source = "ORIGINAL_LANDLORD"
-                if debtor is None:
+                    if debtor is None:
+                        party = b4_primary_party_row(
+                            db, int(lease["id"]), as_of)
+                        debtor = int(party["party_id"]) if party else (
+                            int(lease["tenant_party_id"])
+                            if lease["tenant_party_id"] else None)
+                    if creditor is None:
+                        contract = b4_management_contract(
+                            db, lease, as_of)
+                        creditor = (int(contract["owner_party_id"])
+                                    if contract is not None and
+                                    contract["owner_party_id"]
+                                    else None)
+                        if creditor is not None:
+                            source = "ORIGINAL_LANDLORD"
+                if debtor is None or creditor is None or source is None:
+                    record_reconciliation(
+                        db, actor,
+                        f"DUNNING_SNAPSHOT_MISSING:{charge['id']}",
+                        f"charge:{charge['id']}",
+                        "DUNNING_EXTRACTION",
+                        "responsibility snapshot missing and the "
+                        "parties could not be derived from the lease "
+                        "facts; charge excluded from dunning "
+                        "extraction")
                     continue
                 key = (int(debtor), int(creditor), source, "STANDARD",
                        int(charge["lease_id"]))
@@ -12009,6 +12265,12 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 conflict("ISSUED の文書のみ提供開始できます")
             consent_id = None
             if method == "ELECTRONIC":
+                # Spec 12.2 (F-B6-1): electronic provision requires a
+                # consent grant whose document_type matches AND whose
+                # method_type is an electronic method (EMAIL_SEND /
+                # PORTAL_POST / PORTAL_VIEW / MEDIA), with the consent
+                # and the grant both ACTIVE -- for every document,
+                # statutory or not (LC-59).
                 grant = db.execute(
                     """SELECT g.consent_id FROM consent_grants g
                        JOIN electronic_consents c
@@ -12017,16 +12279,17 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                        WHERE g.tenant_id=? AND g.document_type=?
                          AND c.party_id=? AND c.status='ACTIVE'
                          AND g.grant_status='ACTIVE'
+                         AND g.method_type IN ('EMAIL_SEND',
+                             'PORTAL_POST', 'PORTAL_VIEW', 'MEDIA')
                        ORDER BY g.id DESC LIMIT 1""",
                     (TENANT_ID, doc["document_type"],
                      int(doc["recipient_party_id"]))).fetchone()
                 if grant is not None:
                     consent_id = int(grant["consent_id"])
-                elif doc["legal_applicability"] == "STATUTORY":
-                    # LC-59: electronic provision never extends the
-                    # statutory consent scope.
-                    invalid("電子的提供は法定の承諾範囲を拡張しません"
-                            "（LC-59：承諾 grant が必要です）")
+                else:
+                    invalid("電子的提供には対象文書種別・電子的方式に"
+                            "一致する有効な承諾 grant が必要です"
+                            "（§12.2／LC-59）")
             if doc["document_type"] in ("DUNNING_REMINDER",
                                         "DUNNING_DEMAND"):
                 # LC-55: re-validate unpaid amount, recipient and

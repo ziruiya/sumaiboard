@@ -76,8 +76,8 @@ h.check("SC-01 total tables == 223", total_tables == 223, f"got {total_tables}")
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) FROM rental_schema_migrations"
 )
-expected_versions = ",".join(str(i) for i in range(1, 26))
-h.check("SC-02 rental_schema_migrations == {1..25}",
+expected_versions = ",".join(str(i) for i in range(1, 27))
+h.check("SC-02 rental_schema_migrations == {1..26}",
         versions == expected_versions, f"got {versions}")
 
 # 3. All 35 g104 tables exist
@@ -252,7 +252,7 @@ dup_tables = int(h.sql(
     "WHERE TABLE_SCHEMA=DATABASE() GROUP BY TABLE_NAME HAVING COUNT(*) > 1"
     ") d"
 ))
-h.check("SC-08 post-restart tables == 223, migrations == {1..25}, no duplicates",
+h.check("SC-08 post-restart tables == 223, migrations == {1..26}, no duplicates",
         after_tables == before_tables == 223
         and after_versions == expected_versions
         and dup_tables == 0,
