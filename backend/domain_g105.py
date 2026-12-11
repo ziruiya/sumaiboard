@@ -9703,4 +9703,2697 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         return write(operation)
 
 
+
+    # =====================================================================
+    # G1-05 B6: dunning (spec 12), periodic inspections (13.1), fire
+    # insurance (13.2), vacancy listings (13.3), work-order production
+    # reinforcement + PATCH-02-09 mirror (13.4), criterion consumption
+    # (14.2 / PATCH-04-08), the section 15 permission integration
+    # (incl. the F-B5-5 / F-B5-6 refinements) and the document-type
+    # enablement (PATCH-04-01 / 04-03 / 04-06, section 18.3 matrix).
+    # =====================================================================
+    b6_read = require_roles("executive", "hq_finance", "manager")
+    b6_finance = require_roles("hq_finance")
+    JST_OFFSET = timedelta(hours=9)
+    DUNNING_STAGE_DAYS = 30  # stage 1: 1..30 days overdue; stage 2: 31+
+    LEGAL_EFFECT_NOTE = (
+        "催告の法律効果は系統が自動判定しません。実際に送付された"
+        "通知の法律効果は事案ごとに判断し、必要に応じて "
+        "legal_determinations に確認記録として保持します。")
+    WORK_ORDER_CATEGORY_CODES = {
+        "REPAIR", "RESTORATION", "EQUIPMENT_REPLACEMENT", "OTHER_WORK"}
+    # Section 18.3 operation matrix for the B6-enabled document types:
+    # draft / second-person confirmation / document package / ISSUE /
+    # provision start, per type. "NONE" = the stage does not exist.
+    B6_DOCUMENT_MATRIX = {
+        "RENEWAL_NOTICE": {
+            "draft": "manager", "confirm": "executive",
+            "package": "SYSTEM", "issue": "manager",
+            "provide": "manager"},
+        "RENEWAL_NOTICE_LEASE": {
+            "draft": "manager", "confirm": "executive",
+            "package": "SYSTEM", "issue": "manager",
+            "provide": "manager"},
+        "DUNNING_REMINDER": {
+            "draft": "manager", "confirm": "NONE",
+            "package": "SYSTEM", "issue": "manager",
+            "provide": "manager"},
+        "DUNNING_DEMAND": {
+            "draft": "manager", "confirm": "executive",
+            "package": "SYSTEM", "issue": "executive",
+            "provide": "executive"},
+        "DEPOSIT_SETTLEMENT": {
+            "draft": "hq_finance", "confirm": "executive",
+            "package": "SYSTEM", "issue": "executive",
+            "provide": "hq_finance"},
+    }
+
+    def b6_jst_today():
+        return (datetime.utcnow() + JST_OFFSET).date()
+
+    def b6_add_months(anchor, months):
+        """Month addition with month-end clamping (13.1): Jan 31 + 1
+        month is the last day of February, never Mar 3."""
+        total = (anchor.year * 12 + (anchor.month - 1)) + int(months)
+        year, month0 = divmod(total, 12)
+        month = month0 + 1
+        day = min(anchor.day, monthrange(year, month)[1])
+        return date(year, month, day)
+
+    def b6_pdate(value, field):
+        if value is None:
+            return None
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            invalid(f"{field} の日付が正しくありません")
+
+    def b6_charge_settled(db, charge):
+        return int(charge["amount"]) - b5_charge_unpaid(db, charge)
+
+    def b6_case_charges(db, case):
+        """Charges whose responsibility snapshot places them in this
+        case (debtor + creditor + creditor_source triple)."""
+        rows = db.execute(
+            """SELECT * FROM rent_charges WHERE tenant_id=?
+               AND debtor_party_id=? AND creditor_party_id=?
+               AND creditor_source=? AND status<>'CANCELLED'
+               ORDER BY id""",
+            (TENANT_ID, case["debtor_party_id"],
+             case["creditor_party_id"], case["creditor_source"])).fetchall()
+        if case["lease_id"] is not None:
+            rows = [r for r in rows
+                    if int(r["lease_id"]) == int(case["lease_id"])]
+        return rows
+
+    def b6_stage_for(charge, as_of):
+        due = charge["due_date"]
+        if isinstance(due, datetime):
+            due = due.date()
+        overdue = (as_of - due).days
+        if overdue <= 0:
+            return 0
+        return 1 if overdue <= DUNNING_STAGE_DAYS else 2
+
+    def b6_active_promises(db, case_id):
+        contacts = db.execute(
+            """SELECT * FROM dunning_contacts WHERE tenant_id=?
+               AND case_id=? AND contact_kind IN
+                 ('PROMISE','PROMISE_CORRECTION')
+               ORDER BY contact_seq""",
+            (TENANT_ID, case_id)).fetchall()
+        superseded = set()
+        withdrawn = set()
+        for row in db.execute(
+                """SELECT * FROM dunning_contacts WHERE tenant_id=?
+                   AND case_id=? AND contact_kind IN
+                     ('PROMISE_CORRECTION','PROMISE_WITHDRAWAL')
+                   ORDER BY contact_seq""",
+                (TENANT_ID, case_id)).fetchall():
+            if row["supersedes_contact_id"] is not None:
+                superseded.add(int(row["supersedes_contact_id"]))
+                if row["contact_kind"] == "PROMISE_WITHDRAWAL":
+                    withdrawn.add(int(row["supersedes_contact_id"]))
+        return [c for c in contacts
+                if int(c["id"]) not in superseded
+                and int(c["id"]) not in withdrawn]
+
+    def b6_promise_allocations(db, contact_id):
+        """Current allocation view of a promise: the highest
+        allocation_seq row per charge (originals are never rewritten;
+        redistributions are correction rows, spec 12.3)."""
+        rows = db.execute(
+            """SELECT * FROM dunning_promise_allocations
+               WHERE tenant_id=? AND contact_id=? ORDER BY charge_id,
+               allocation_seq""",
+            (TENANT_ID, contact_id)).fetchall()
+        current = {}
+        original = {}
+        for row in rows:
+            if int(row["allocation_seq"]) == 1:
+                original[int(row["charge_id"])] = int(
+                    row["allocated_amount"])
+            current[int(row["charge_id"])] = int(row["allocated_amount"])
+        return current, original
+
+    def b6_compute_reserves(db, case, charges_by_id):
+        """Deterministic reserve derivation (spec 12.3): per promise,
+        the unfulfilled remainder is redistributed over the charges
+        whose actual application is below their original allocation,
+        in charge-id order; unified occupation across promises caps
+        the per-charge total at the effective unpaid amount. Returns
+        {charge_id: reserved} and the per-promise reserve maps."""
+        today = b6_jst_today()
+        reserved = {}
+        per_promise = {}
+        for promise in b6_active_promises(db, case["id"]):
+            if promise["promise_date"] is not None and \
+                    promise["promise_date"] < today:
+                per_promise[int(promise["id"])] = {}
+                continue  # hold expired at end of promise_date (JST)
+            current, original = b6_promise_allocations(db, promise["id"])
+            charge_ids = sorted(original.keys())
+            applied = {}
+            for cid in charge_ids:
+                charge = charges_by_id.get(cid)
+                applied[cid] = b6_charge_settled(db, charge) \
+                    if charge is not None else 0
+            applied_total = sum(applied.values())
+            residual_total = max(int(promise["promise_amount"])
+                                 - applied_total, 0)
+            remaining = residual_total
+            mine = {}
+            for cid in charge_ids:
+                if original[cid] <= 0 or applied[cid] >= original[cid]:
+                    mine[cid] = 0
+                    continue
+                charge = charges_by_id.get(cid)
+                unpaid = b5_charge_unpaid(db, charge) \
+                    if charge is not None else 0
+                cap = max(unpaid - reserved.get(cid, 0), 0)
+                value = min(original[cid] - applied[cid], unpaid,
+                            remaining, cap)
+                mine[cid] = value
+                remaining -= value
+            for cid, value in mine.items():
+                if value:
+                    reserved[cid] = reserved.get(cid, 0) + value
+            per_promise[int(promise["id"])] = mine
+        return reserved, per_promise
+
+    def b6_case_breakdown(db, case, as_of=None):
+        as_of = as_of or b6_jst_today()
+        charges = b6_case_charges(db, case)
+        charges_by_id = {int(c["id"]): c for c in charges}
+        reserved, per_promise = b6_compute_reserves(db, case,
+                                                    charges_by_id)
+        hold_active = bool(case["contact_hold_until"]) and \
+            case["contact_hold_until"] >= as_of
+        fragments = []
+        totals = {"mother_total": 0, "excluded_settled": 0,
+                  "contact_hold": 0, "promise_reserved": 0,
+                  "stage_target": 0}
+        max_stage = 0
+        for charge in charges:
+            unpaid = b5_charge_unpaid(db, charge)
+            if unpaid <= 0 and int(charge["amount"]) <= 0:
+                continue
+            settled = int(charge["amount"]) - unpaid
+            stage = b6_stage_for(charge, as_of)
+            if unpaid > 0:
+                max_stage = max(max_stage, stage)
+            hold_part = unpaid if hold_active else 0
+            rest = unpaid - hold_part
+            reserve_part = min(reserved.get(int(charge["id"]), 0), rest)
+            stage_part = rest - reserve_part
+            fragments.append({
+                "charge_id": int(charge["id"]),
+                "lease_id": int(charge["lease_id"]),
+                "amount": int(charge["amount"]),
+                "settled_fragment": settled,
+                "unpaid": unpaid,
+                "contact_hold_fragment": hold_part,
+                "promise_reserved_fragment": reserve_part,
+                "stage_target_fragment": stage_part,
+                "stage_seq": stage if unpaid > 0 else 0,
+                "due_date": str(charge["due_date"])[:10],
+            })
+            totals["mother_total"] += unpaid
+            totals["excluded_settled"] += settled
+            totals["contact_hold"] += hold_part
+            totals["promise_reserved"] += reserve_part
+            totals["stage_target"] += stage_part
+        classified = (totals["contact_hold"]
+                      + totals["promise_reserved"]
+                      + totals["stage_target"])
+        return {
+            "case_id": int(case["id"]), "as_of": str(as_of),
+            "fragments": fragments, "totals": totals,
+            "representative_stage_seq": max_stage,
+            "contact_hold_active": hold_active,
+            "per_promise_reserves": {
+                str(k): v for k, v in per_promise.items()},
+            "reconciled": classified == totals["mother_total"],
+        }
+
+    def b6_case_view(db, case):
+        breakdown = b6_case_breakdown(db, case)
+        return {
+            "id": int(case["id"]), "lease_id": case["lease_id"],
+            "debtor_party_id": int(case["debtor_party_id"]),
+            "creditor_party_id": int(case["creditor_party_id"]),
+            "creditor_source": case["creditor_source"],
+            "legal_recovery_qualification":
+                case["legal_recovery_qualification"],
+            "status": case["status"],
+            "total_unpaid": breakdown["totals"]["mother_total"],
+            "stage_seq": breakdown["representative_stage_seq"],
+            "contact_hold": {
+                "claim_ref": case["contact_hold_claim_ref"],
+                "reason": case["contact_hold_reason"],
+                "until": (str(case["contact_hold_until"])
+                          if case["contact_hold_until"] else None),
+                "active": breakdown["contact_hold_active"]},
+            "breakdown": breakdown,
+            "closure_history": case["closure_history"],
+            "extraction_snapshot": case["extraction_snapshot"],
+        }
+
+    @router.post("/dunning/extract")
+    def b6_extract_dunning(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, ("as_of", "lease_id"))
+        as_of = b6_pdate(values.get("as_of"), "as_of") or b6_jst_today()
+
+        def operation(db):
+            charges = db.execute(
+                """SELECT * FROM rent_charges WHERE tenant_id=?
+                   AND status<>'CANCELLED' ORDER BY id""",
+                (TENANT_ID,)).fetchall()
+            groups = {}
+            for charge in charges:
+                if values.get("lease_id") is not None and \
+                        int(charge["lease_id"]) != int(values["lease_id"]):
+                    continue
+                unpaid = b5_charge_unpaid(db, charge)
+                if unpaid <= 0:
+                    continue
+                debtor = charge["debtor_party_id"]
+                creditor = charge["creditor_party_id"]
+                source = charge["creditor_source"]
+                if debtor is None or creditor is None or source is None:
+                    lease = get(db, "leases", int(charge["lease_id"]))
+                    party = b4_primary_party_row(db, int(lease["id"]),
+                                                 as_of)
+                    debtor = int(party["party_id"]) if party else None
+                    creditor = debtor
+                    source = "ORIGINAL_LANDLORD"
+                if debtor is None:
+                    continue
+                key = (int(debtor), int(creditor), source, "STANDARD",
+                       int(charge["lease_id"]))
+                groups.setdefault(key, []).append(charge)
+            results = []
+            for (debtor, creditor, source, qual, lease_id), members \
+                    in sorted(groups.items()):
+                existing = db.execute(
+                    """SELECT * FROM dunning_cases WHERE tenant_id=?
+                       AND debtor_party_id=? AND creditor_party_id=?
+                       AND creditor_source=?
+                       AND legal_recovery_qualification=?
+                       AND lease_id=? ORDER BY id""",
+                    (TENANT_ID, debtor, creditor, source, qual,
+                     lease_id)).fetchall()
+                case = None
+                for row in existing:
+                    if row["status"] == "OPEN":
+                        case = row
+                        break
+                if case is None and existing:
+                    case = existing[-1]  # reopen the closed case (12.3)
+                snapshot_charges = {int(c["id"]): c for c in members}
+                if case is None:
+                    case_id = insert(db, actor, "dunning_cases", dict(
+                        lease_id=lease_id, debtor_party_id=debtor,
+                        debtor_snapshot=b5_canon({"party_id": debtor}),
+                        creditor_party_id=creditor,
+                        creditor_source=source,
+                        legal_recovery_qualification=qual,
+                        status="OPEN", total_unpaid=0))
+                    case = get(db, "dunning_cases", case_id, lock=True)
+                breakdown = b6_case_breakdown(db, case, as_of)
+                history = case["closure_history"]
+                hist = json.loads(history) if isinstance(
+                    history, str) and history else []
+                updates = {"total_unpaid":
+                           breakdown["totals"]["mother_total"],
+                           "stage": (f"STAGE_{breakdown['representative_stage_seq']}"
+                                     if breakdown["representative_stage_seq"]
+                                     else None),
+                           "extraction_snapshot": json.dumps({
+                               "as_of": str(as_of),
+                               "mother_charge_ids": sorted(
+                                   snapshot_charges.keys()),
+                               "totals": breakdown["totals"],
+                               "fragment_count": len(
+                                   breakdown["fragments"]),
+                               "reconciled": breakdown["reconciled"],
+                           }, ensure_ascii=False)}
+                if case["status"] == "CLOSED" and \
+                        breakdown["totals"]["mother_total"] > 0:
+                    hist.append({"event": "REOPENED",
+                                 "at": str(as_of),
+                                 "reason": "UNPAID_REAPPEARED"})
+                    updates["status"] = "OPEN"
+                    updates["closed_at"] = None
+                updates["closure_history"] = json.dumps(
+                    hist, ensure_ascii=False)
+                update(db, actor, "dunning_cases", case, updates)
+                case = get(db, "dunning_cases", int(case["id"]))
+                results.append(b6_case_view(db, case))
+            # auto-close open cases whose balance reached zero
+            for row in db.execute(
+                    """SELECT * FROM dunning_cases WHERE tenant_id=?
+                       AND status='OPEN'""", (TENANT_ID,)).fetchall():
+                view = b6_case_breakdown(db, row, as_of)
+                if view["totals"]["mother_total"] == 0:
+                    hist = json.loads(row["closure_history"]) \
+                        if isinstance(row["closure_history"], str) \
+                        and row["closure_history"] else []
+                    hist.append({"event": "CLOSED", "at": str(as_of),
+                                 "reason": "FULLY_SETTLED"})
+                    update(db, actor, "dunning_cases", row, dict(
+                        status="CLOSED", total_unpaid=0,
+                        closed_at=datetime.utcnow(),
+                        closure_history=json.dumps(
+                            hist, ensure_ascii=False)))
+            audit105(db, actor, "g105.b6.dunning.extract",
+                     "dunning_cases", None,
+                     note=f"cases={len(results)} as_of={as_of}")
+            return {"as_of": str(as_of), "cases": results}
+
+        return write(operation)
+
+    @router.get("/dunning-cases", dependencies=[Depends(b6_read)])
+    def b6_list_dunning_cases(status: str = None):
+        with connect() as db:
+            sql = "SELECT * FROM dunning_cases WHERE tenant_id=?"
+            params = [TENANT_ID]
+            if status is not None:
+                sql += " AND status=?"
+                params.append(status)
+            rows = db.execute(sql + " ORDER BY id", params).fetchall()
+            return [b6_case_view(db, row) for row in rows]
+
+    @router.get("/dunning-cases/{case_id}",
+                dependencies=[Depends(b6_read)])
+    def b6_get_dunning_case(case_id: int):
+        with connect() as db:
+            return b6_case_view(db, get(db, "dunning_cases", case_id))
+
+    @router.post("/dunning-cases/{case_id}/contact-hold")
+    def b6_set_contact_hold(case_id: int, payload: dict,
+                            actor=Depends(manager)):
+        values = body_of(payload, ("claim_ref", "reason", "until"),
+                         required=("claim_ref", "reason", "until"))
+        _check_str(values["reason"], "reason", 255)
+
+        def operation(db):
+            case = get(db, "dunning_cases", case_id, lock=True)
+            update(db, actor, "dunning_cases", case, dict(
+                contact_hold_claim_ref=values["claim_ref"],
+                contact_hold_reason=values["reason"],
+                contact_hold_until=b6_pdate(values["until"], "until"),
+                contact_hold_set_by=actor.user_id))
+            seq = db.execute(
+                """SELECT COALESCE(MAX(contact_seq),0)+1 AS s
+                   FROM dunning_contacts WHERE tenant_id=? AND case_id=?""",
+                (TENANT_ID, case_id)).fetchone()["s"]
+            insert_append(db, actor, "dunning_contacts", dict(
+                case_id=case_id, contact_seq=int(seq),
+                contact_kind="CONTACT_HOLD",
+                contacted_at=datetime.utcnow(),
+                handler_user_id=actor.user_id,
+                reason=values["reason"],
+                note=f"claim:{values['claim_ref']}"))
+            audit105(db, actor, "g105.b6.dunning.contact_hold",
+                     "dunning_cases", case_id,
+                     ref=values["claim_ref"])
+            return {"id": case_id, "contact_hold_until":
+                    str(b6_pdate(values["until"], "until"))}
+
+        return write(operation)
+
+    @router.post("/dunning-cases/{case_id}/contact-hold/release")
+    def b6_release_contact_hold(case_id: int, payload: dict,
+                                actor=Depends(manager)):
+        values = body_of(payload, ("reason",), required=("reason",))
+        _check_str(values["reason"], "reason", 255)
+
+        def operation(db):
+            case = get(db, "dunning_cases", case_id, lock=True)
+            update(db, actor, "dunning_cases", case, dict(
+                contact_hold_claim_ref=None, contact_hold_reason=None,
+                contact_hold_until=None, contact_hold_set_by=None))
+            seq = db.execute(
+                """SELECT COALESCE(MAX(contact_seq),0)+1 AS s
+                   FROM dunning_contacts WHERE tenant_id=? AND case_id=?""",
+                (TENANT_ID, case_id)).fetchone()["s"]
+            insert_append(db, actor, "dunning_contacts", dict(
+                case_id=case_id, contact_seq=int(seq),
+                contact_kind="CONTACT_HOLD_RELEASE",
+                contacted_at=datetime.utcnow(),
+                handler_user_id=actor.user_id,
+                reason=values["reason"]))
+            audit105(db, actor, "g105.b6.dunning.contact_hold_release",
+                     "dunning_cases", case_id)
+            return {"id": case_id, "released": True}
+
+        return write(operation)
+
+    def b6_next_contact_seq(db, case_id):
+        return int(db.execute(
+            """SELECT COALESCE(MAX(contact_seq),0)+1 AS s
+               FROM dunning_contacts WHERE tenant_id=? AND case_id=?""",
+            (TENANT_ID, case_id)).fetchone()["s"])
+
+    def b6_write_promise(db, actor, case, kind, values, supersedes=None):
+        allocations = values.get("allocations")
+        if not isinstance(allocations, list) or not allocations:
+            invalid("allocations が必要です")
+        total = 0
+        for entry in allocations:
+            if not isinstance(entry, dict) or not _is_int(
+                    entry.get("charge_id")) or not _is_int(
+                    entry.get("amount")) or int(entry["amount"]) < 0:
+                invalid("allocations の形式が正しくありません")
+            total += int(entry["amount"])
+        if total != int(values["promise_amount"]):
+            invalid("配分合計は約束金額と一致しなければなりません")
+        contact_id = insert_append(db, actor, "dunning_contacts", dict(
+            case_id=int(case["id"]),
+            contact_seq=b6_next_contact_seq(db, int(case["id"])),
+            contact_kind=kind,
+            contacted_at=values.get("contacted_at")
+            or datetime.utcnow(),
+            handler_user_id=values.get("handler_user_id")
+            or actor.user_id,
+            promise_amount=int(values["promise_amount"]),
+            promise_date=b6_pdate(values.get("promise_date"),
+                                  "promise_date"),
+            charge_ids=json.dumps([int(e["charge_id"])
+                                   for e in allocations]),
+            note=values.get("note"),
+            reason=values.get("reason"),
+            supersedes_contact_id=supersedes))
+        for entry in allocations:
+            insert_append(db, actor, "dunning_promise_allocations", dict(
+                contact_id=contact_id,
+                charge_id=int(entry["charge_id"]),
+                allocation_seq=1,
+                allocated_amount=int(entry["amount"]),
+                evidence_ref=f"dunning_contact:{contact_id}",
+                record_kind="ORIGINAL"))
+        return contact_id
+
+    @router.post("/dunning-cases/{case_id}/promises", status_code=201)
+    def b6_create_promise(case_id: int, payload: dict,
+                          actor=Depends(manager)):
+        values = body_of(payload, (
+            "allocations", "promise_amount", "promise_date",
+            "contacted_at", "handler_user_id", "note"),
+            required=("allocations", "promise_amount", "promise_date"))
+
+        def operation(db):
+            case = get(db, "dunning_cases", case_id, lock=True)
+            contact_id = b6_write_promise(db, actor, case, "PROMISE",
+                                          values)
+            audit105(db, actor, "g105.b6.dunning.promise",
+                     "dunning_contacts", contact_id)
+            return {"id": contact_id, "case_id": case_id}
+
+        return write(operation)
+
+    @router.post("/dunning-cases/{case_id}/promises/{contact_id}/correct")
+    def b6_correct_promise(case_id: int, contact_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, (
+            "allocations", "promise_amount", "promise_date",
+            "contacted_at", "handler_user_id", "note", "reason"),
+            required=("allocations", "promise_amount", "promise_date",
+                      "reason"))
+        _check_str(values["reason"], "reason", 255)
+
+        def operation(db):
+            case = get(db, "dunning_cases", case_id, lock=True)
+            get(db, "dunning_contacts", contact_id)
+            new_id = b6_write_promise(db, actor, case,
+                                      "PROMISE_CORRECTION", values,
+                                      supersedes=contact_id)
+            audit105(db, actor, "g105.b6.dunning.promise_correct",
+                     "dunning_contacts", new_id,
+                     ref=f"supersedes:{contact_id}")
+            return {"id": new_id, "supersedes": contact_id}
+
+        return write(operation)
+
+    @router.post("/dunning-cases/{case_id}/promises/{contact_id}/withdraw")
+    def b6_withdraw_promise(case_id: int, contact_id: int, payload: dict,
+                            actor=Depends(manager)):
+        values = body_of(payload, ("reason",), required=("reason",))
+        _check_str(values["reason"], "reason", 255)
+
+        def operation(db):
+            case = get(db, "dunning_cases", case_id, lock=True)
+            target = get(db, "dunning_contacts", contact_id)
+            new_id = insert_append(db, actor, "dunning_contacts", dict(
+                case_id=case_id,
+                contact_seq=b6_next_contact_seq(db, case_id),
+                contact_kind="PROMISE_WITHDRAWAL",
+                contacted_at=datetime.utcnow(),
+                handler_user_id=actor.user_id,
+                reason=values["reason"],
+                supersedes_contact_id=contact_id))
+            audit105(db, actor, "g105.b6.dunning.promise_withdraw",
+                     "dunning_contacts", new_id,
+                     ref=f"supersedes:{contact_id}")
+            return {"id": new_id, "withdrawn": contact_id}
+
+        return write(operation)
+
+    @router.post("/dunning-cases/{case_id}/promises/{contact_id}/recompute")
+    def b6_recompute_promise(case_id: int, contact_id: int,
+                             payload: dict = None,
+                             actor=Depends(manager)):
+        """Persist the deterministic redistribution (12.3) as
+        correction rows on the allocation chain; originals are never
+        rewritten."""
+        def operation(db):
+            case = get(db, "dunning_cases", case_id, lock=True)
+            charges = b6_case_charges(db, case)
+            charges_by_id = {int(c["id"]): c for c in charges}
+            _, per_promise = b6_compute_reserves(db, case, charges_by_id)
+            mine = per_promise.get(int(contact_id), {})
+            _, original = b6_promise_allocations(db, contact_id)
+            written = []
+            for cid in sorted(mine.keys()):
+                naive = None
+                charge = charges_by_id.get(cid)
+                if charge is not None:
+                    applied = b6_charge_settled(db, charge)
+                    unpaid = b5_charge_unpaid(db, charge)
+                    naive = min(max(original.get(cid, 0) - applied, 0),
+                                unpaid)
+                if naive is not None and mine[cid] != naive:
+                    seq = int(db.execute(
+                        """SELECT COALESCE(MAX(allocation_seq),0)+1 AS s
+                           FROM dunning_promise_allocations
+                           WHERE tenant_id=? AND contact_id=?
+                             AND charge_id=?""",
+                        (TENANT_ID, contact_id, cid)).fetchone()["s"])
+                    insert_append(
+                        db, actor, "dunning_promise_allocations", dict(
+                            contact_id=contact_id, charge_id=cid,
+                            allocation_seq=seq,
+                            allocated_amount=int(mine[cid]),
+                            evidence_ref=f"dunning_contact:{contact_id}",
+                            record_kind="REDISTRIBUTION"))
+                    written.append({"charge_id": cid,
+                                    "reserve": int(mine[cid]),
+                                    "allocation_seq": seq})
+            audit105(db, actor, "g105.b6.dunning.promise_recompute",
+                     "dunning_contacts", contact_id,
+                     note=f"redistributed={len(written)}")
+            return {"contact_id": contact_id, "reserves": mine,
+                    "redistribution_rows": written}
+
+        return write(operation)
+
+    @router.get("/dunning-cases/{case_id}/promises",
+                dependencies=[Depends(b6_read)])
+    def b6_list_promises(case_id: int):
+        with connect() as db:
+            case = get(db, "dunning_cases", case_id)
+            charges = b6_case_charges(db, case)
+            charges_by_id = {int(c["id"]): c for c in charges}
+            _, per_promise = b6_compute_reserves(db, case, charges_by_id)
+            rows = db.execute(
+                """SELECT * FROM dunning_contacts WHERE tenant_id=?
+                   AND case_id=? ORDER BY contact_seq""",
+                (TENANT_ID, case_id)).fetchall()
+            out = []
+            for row in rows:
+                item = dict(row)
+                item["reserves"] = per_promise.get(int(row["id"]))
+                out.append(item)
+            return out
+
+    # -- 13.1 periodic inspections --------------------------------------
+    def b6_due_for(plan, seq):
+        return b6_add_months(plan["anchor_date"],
+                             int(plan["interval_months"]) * int(seq))
+
+    def b6_plan_derived(db, plan):
+        occs = db.execute(
+            """SELECT * FROM inspection_occurrences WHERE tenant_id=?
+               AND plan_id=? ORDER BY due_period_seq""",
+            (TENANT_ID, plan["id"])).fetchall()
+        completed = [o for o in occs if o["status"] == "COMPLETED"
+                     and o["completed_date"] is not None]
+        last_completed = max((o["completed_date"] for o in completed),
+                             default=None)
+        pending_dues = []
+        for occ in occs:
+            if occ["status"] == "PENDING":
+                pending_dues.append(occ["due_date"])
+        # periods not yet materialised still count for next_due: walk
+        # forward from the highest materialised seq.
+        max_seq = max((int(o["due_period_seq"]) for o in occs),
+                      default=0)
+        horizon = b6_jst_today() + timedelta(days=370)
+        seq = max_seq + 1
+        while True:
+            due = b6_due_for(plan, seq)
+            if due > horizon:
+                break
+            if not any(int(o["due_period_seq"]) == seq for o in occs):
+                pending_dues.append(due)
+            seq += 1
+            if seq > max_seq + 64:
+                break
+        next_due = min(pending_dues) if pending_dues else None
+        today = b6_jst_today()
+        overdue = sorted({str(o["due_date"])[:10] for o in occs
+                          if o["status"] == "PENDING"
+                          and o["due_date"] < today})
+        return {"last_completed_at": (str(last_completed)
+                                      if last_completed else None),
+                "next_due": str(next_due) if next_due else None,
+                "overdue_due_dates": overdue,
+                "occurrences": [dict(o) for o in occs]}
+
+    @router.post("/inspection-plans", status_code=201)
+    def b6_create_inspection_plan(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "plan_key", "target_type", "target_id", "inspection_kind",
+            "interval_months", "anchor_date", "lead_days", "valid_from",
+            "valid_to"),
+            required=("plan_key", "target_type", "target_id",
+                      "inspection_kind", "interval_months",
+                      "anchor_date"))
+        if values["target_type"] not in ("BUILDING", "UNIT"):
+            invalid("target_type が正しくありません")
+        if not _is_int(values["interval_months"]) or \
+                int(values["interval_months"]) <= 0:
+            invalid("interval_months が正しくありません")
+
+        def operation(db):
+            table = "buildings" if values["target_type"] == "BUILDING" \
+                else "units"
+            ref_or_reject(db, actor, table, int(values["target_id"]),
+                          "target_id", "g105.b6.inspection_plan.create")
+            row_id = insert(db, actor, "inspection_plans", dict(
+                plan_key=values["plan_key"],
+                target_type=values["target_type"],
+                target_id=int(values["target_id"]),
+                inspection_kind=values["inspection_kind"],
+                interval_months=int(values["interval_months"]),
+                anchor_date=b6_pdate(values["anchor_date"],
+                                     "anchor_date"),
+                lead_days=int(values.get("lead_days") or 30),
+                valid_from=b6_pdate(values.get("valid_from"),
+                                    "valid_from"),
+                valid_to=b6_pdate(values.get("valid_to"), "valid_to"),
+                status="ACTIVE"))
+            audit105(db, actor, "g105.b6.inspection_plan.create",
+                     "inspection_plans", row_id)
+            return {"id": row_id}
+
+        return write(operation)
+
+    @router.post("/inspection-plans/{plan_id}/deactivate")
+    def b6_deactivate_plan(plan_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, ("reason",), required=("reason",))
+        _check_str(values["reason"], "reason", 255)
+
+        def operation(db):
+            plan = get(db, "inspection_plans", plan_id, lock=True)
+            update(db, actor, "inspection_plans", plan, dict(
+                status="DEACTIVATED",
+                deactivated_reason=values["reason"],
+                deactivated_at=datetime.utcnow()))
+            audit105(db, actor, "g105.b6.inspection_plan.deactivate",
+                     "inspection_plans", plan_id)
+            return {"id": plan_id, "status": "DEACTIVATED"}
+
+        return write(operation)
+
+    @router.get("/inspection-plans/{plan_id}",
+                dependencies=[Depends(b6_read)])
+    def b6_get_inspection_plan(plan_id: int):
+        with connect() as db:
+            plan = get(db, "inspection_plans", plan_id)
+            view = dict(plan)
+            view.update(b6_plan_derived(db, plan))
+            return view
+
+    @router.post("/inspection-plans/{plan_id}/occurrences",
+                 status_code=201)
+    def b6_materialize_occurrence(plan_id: int, payload: dict,
+                                  actor=Depends(manager)):
+        values = body_of(payload, ("due_period_seq",),
+                         required=("due_period_seq",))
+
+        def operation(db):
+            plan = get(db, "inspection_plans", plan_id, lock=True)
+            seq = int(values["due_period_seq"])
+            existing = db.execute(
+                """SELECT * FROM inspection_occurrences
+                   WHERE tenant_id=? AND plan_id=? AND due_period_seq=?""",
+                (TENANT_ID, plan_id, seq)).fetchone()
+            if existing is not None:
+                return {"id": int(existing["id"]), "idempotent": True}
+            due = b6_due_for(plan, seq)
+            row_id = insert(db, actor, "inspection_occurrences", dict(
+                plan_id=plan_id, due_period_seq=seq, due_date=due,
+                due_period=f"{due.year:04d}-{due.month:02d}",
+                status="PENDING"))
+            audit105(db, actor, "g105.b6.inspection_occurrence.create",
+                     "inspection_occurrences", row_id)
+            return {"id": row_id, "due_date": str(due)}
+
+        return write(operation)
+
+    @router.post("/inspection-occurrences/{occ_id}/complete")
+    def b6_complete_occurrence(occ_id: int, payload: dict,
+                               actor=Depends(manager)):
+        values = body_of(payload, (
+            "completed_date", "completed_by", "result", "evidence_ref"),
+            required=("completed_date", "evidence_ref"))
+
+        def operation(db):
+            occ = get(db, "inspection_occurrences", occ_id, lock=True)
+            if occ["status"] == "COMPLETED":
+                conflict("この周期は既に完了しています")
+            update(db, actor, "inspection_occurrences", occ, dict(
+                status="COMPLETED",
+                completed_date=b6_pdate(values["completed_date"],
+                                        "completed_date"),
+                completed_by=values.get("completed_by")
+                or actor.user_id,
+                result=values.get("result"),
+                evidence_ref=values["evidence_ref"]))
+            audit105(db, actor, "g105.b6.inspection_occurrence.complete",
+                     "inspection_occurrences", occ_id)
+            return {"id": occ_id, "status": "COMPLETED"}
+
+        return write(operation)
+
+    @router.post("/inspection-occurrences/{occ_id}/correct")
+    def b6_correct_occurrence(occ_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, (
+            "completed_date", "result", "evidence_ref", "reason"),
+            required=("reason",))
+        _check_str(values["reason"], "reason", 255)
+
+        def operation(db):
+            occ = get(db, "inspection_occurrences", occ_id, lock=True)
+            history = occ["correction_history"]
+            hist = json.loads(history) if isinstance(history, str) \
+                and history else []
+            hist.append({
+                "reason": values["reason"],
+                "previous_completed_date": (str(occ["completed_date"])
+                                            if occ["completed_date"]
+                                            else None),
+                "previous_status": occ["status"],
+                "corrected_by": actor.user_id})
+            new_date = b6_pdate(values.get("completed_date"),
+                                "completed_date")
+            updates = {"correction_history": json.dumps(
+                hist, ensure_ascii=False)}
+            if new_date is None:
+                updates.update(status="PENDING", completed_date=None,
+                               evidence_ref=None)
+            else:
+                updates.update(
+                    status="COMPLETED", completed_date=new_date,
+                    evidence_ref=values.get("evidence_ref")
+                    or occ["evidence_ref"],
+                    result=values.get("result") or occ["result"])
+            update(db, actor, "inspection_occurrences", occ, updates)
+            audit105(db, actor, "g105.b6.inspection_occurrence.correct",
+                     "inspection_occurrences", occ_id)
+            return {"id": occ_id, "corrections": len(hist)}
+
+        return write(operation)
+
+    @router.post("/inspection-plans/{plan_id}/reminders", status_code=201)
+    def b6_send_reminder(plan_id: int, payload: dict,
+                         actor=Depends(manager)):
+        values = body_of(payload, (
+            "due_period_seq", "recipient_user_id", "recipient_label",
+            "assignment_generation", "reminder_kind"),
+            required=("due_period_seq", "recipient_user_id"))
+
+        def operation(db):
+            plan = get(db, "inspection_plans", plan_id, lock=True)
+            generation = int(values.get("assignment_generation") or 1)
+            existing = db.execute(
+                """SELECT * FROM inspection_reminder_deliveries
+                   WHERE tenant_id=? AND plan_id=? AND due_period_seq=?
+                     AND recipient_user_id=? AND assignment_generation=?
+                     AND status='SENT'""",
+                (TENANT_ID, plan_id, int(values["due_period_seq"]),
+                 int(values["recipient_user_id"]),
+                 generation)).fetchone()
+            if existing is not None:
+                return {"id": int(existing["id"]), "idempotent": True}
+            occ = db.execute(
+                """SELECT * FROM inspection_occurrences
+                   WHERE tenant_id=? AND plan_id=? AND due_period_seq=?""",
+                (TENANT_ID, plan_id,
+                 int(values["due_period_seq"]))).fetchone()
+            row_id = insert_append(
+                db, actor, "inspection_reminder_deliveries", dict(
+                    plan_id=plan_id,
+                    occurrence_id=int(occ["id"]) if occ else None,
+                    due_period_seq=int(values["due_period_seq"]),
+                    recipient_user_id=int(values["recipient_user_id"]),
+                    recipient_label=values.get("recipient_label"),
+                    assignment_generation=generation,
+                    status="SENT",
+                    reminder_kind=values.get("reminder_kind") or "DUE"))
+            audit105(db, actor, "g105.b6.inspection_reminder.send",
+                     "inspection_reminder_deliveries", row_id)
+            return {"id": row_id}
+
+        return write(operation)
+
+    @router.post("/inspection-reminders/{delivery_id}/reassign")
+    def b6_reassign_reminder(delivery_id: int, payload: dict,
+                             actor=Depends(manager)):
+        values = body_of(payload, (
+            "new_recipient_user_id", "new_recipient_label"),
+            required=("new_recipient_user_id",))
+
+        def operation(db):
+            old = get(db, "inspection_reminder_deliveries", delivery_id,
+                      lock=True)
+            if old["status"] != "SENT":
+                conflict("SENT の通知のみ担当交代できます")
+            insert_append(db, actor, "inspection_reminder_deliveries",
+                          dict(plan_id=int(old["plan_id"]),
+                               occurrence_id=old["occurrence_id"],
+                               due_period_seq=int(
+                                   old["due_period_seq"]),
+                               recipient_user_id=int(
+                                   old["recipient_user_id"]),
+                               recipient_label=old["recipient_label"],
+                               assignment_generation=int(
+                                   old["assignment_generation"]),
+                               status="SUPERSEDED",
+                               reminder_kind=old["reminder_kind"]))
+            new_id = insert_append(
+                db, actor, "inspection_reminder_deliveries", dict(
+                    plan_id=int(old["plan_id"]),
+                    occurrence_id=old["occurrence_id"],
+                    due_period_seq=int(old["due_period_seq"]),
+                    recipient_user_id=int(
+                        values["new_recipient_user_id"]),
+                    recipient_label=values.get("new_recipient_label"),
+                    assignment_generation=int(
+                        old["assignment_generation"]) + 1,
+                    status="SENT",
+                    reminder_kind=old["reminder_kind"]))
+            audit105(db, actor, "g105.b6.inspection_reminder.reassign",
+                     "inspection_reminder_deliveries", new_id,
+                     ref=f"supersedes:{delivery_id}")
+            return {"id": new_id, "superseded_delivery": delivery_id}
+
+        return write(operation)
+
+    # -- 13.2 fire insurance ---------------------------------------------
+    def b6_policy_status(policy, as_of):
+        if policy["cancelled_on"] is not None and \
+                as_of >= policy["cancelled_on"]:
+            return "CANCELLED"
+        if as_of > policy["end_date"]:
+            return "EXPIRED"
+        reminder_from = b6_add_months(policy["end_date"], -2)
+        if as_of >= reminder_from:
+            return "EXPIRING_REMINDER"
+        return "ACTIVE"
+
+    @router.post("/insurance-policies", status_code=201)
+    def b6_create_policy(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "policy_key", "target_kind", "building_id", "unit_id",
+            "lease_id", "insurer", "policy_number", "insurance_kind",
+            "policyholder_party_id", "insured_subject", "premium_amount",
+            "premium_expense_ref", "start_date", "end_date",
+            "evidence_ref"),
+            required=("policy_key", "target_kind", "insurer",
+                      "policy_number", "insurance_kind", "start_date",
+                      "end_date", "evidence_ref"))
+        targets = [k for k in ("building_id", "unit_id", "lease_id")
+                   if values.get(k) is not None]
+        if len(targets) != 1:
+            invalid("対象参照は building／unit／lease のいずれか"
+                    "1つだけです")
+        kind_map = {"building_id": "BUILDING", "unit_id": "UNIT",
+                    "lease_id": "LEASE"}
+        if kind_map[targets[0]] != values["target_kind"]:
+            invalid("target_kind と対象参照が一致しません")
+
+        def operation(db):
+            duplicate = db.execute(
+                """SELECT id FROM insurance_policies WHERE tenant_id=?
+                   AND insurer=? AND policy_number=?""",
+                (TENANT_ID, values["insurer"],
+                 values["policy_number"])).fetchone()
+            if duplicate is not None:
+                conflict("同一保険者・証券番号の保険は既に登記されて"
+                         "います")
+            table = {"building_id": "buildings", "unit_id": "units",
+                     "lease_id": "leases"}[targets[0]]
+            ref_or_reject(db, actor, table, int(values[targets[0]]),
+                          targets[0], "g105.b6.insurance.create")
+            row_id = insert(db, actor, "insurance_policies", dict(
+                policy_key=values["policy_key"],
+                target_kind=values["target_kind"],
+                building_id=values.get("building_id"),
+                unit_id=values.get("unit_id"),
+                lease_id=values.get("lease_id"),
+                insurer=values["insurer"],
+                policy_number=values["policy_number"],
+                insurance_kind=values["insurance_kind"],
+                policyholder_party_id=values.get(
+                    "policyholder_party_id"),
+                insured_subject=values.get("insured_subject"),
+                premium_amount=values.get("premium_amount"),
+                premium_expense_ref=values.get("premium_expense_ref"),
+                start_date=b6_pdate(values["start_date"], "start_date"),
+                end_date=b6_pdate(values["end_date"], "end_date"),
+                evidence_ref=values["evidence_ref"]))
+            audit105(db, actor, "g105.b6.insurance.create",
+                     "insurance_policies", row_id)
+            return {"id": row_id}
+
+        return write(operation)
+
+    @router.get("/insurance-policies/{policy_id}",
+                dependencies=[Depends(b6_read)])
+    def b6_get_policy(policy_id: int, on: str = None):
+        with connect() as db:
+            policy = get(db, "insurance_policies", policy_id)
+            view = dict(policy)
+            as_of = b6_pdate(on, "on") or b6_jst_today()
+            view["derived_status"] = b6_policy_status(policy, as_of)
+            view["premium_is_reference_only"] = True
+            return view
+
+    @router.post("/insurance-policies/{policy_id}/cancel")
+    def b6_cancel_policy(policy_id: int, payload: dict,
+                         actor=Depends(manager)):
+        values = body_of(payload, ("cancelled_on", "lapse_reason"),
+                         required=("cancelled_on", "lapse_reason"))
+        _check_str(values["lapse_reason"], "lapse_reason", 255)
+
+        def operation(db):
+            policy = get(db, "insurance_policies", policy_id, lock=True)
+            update(db, actor, "insurance_policies", policy, dict(
+                cancelled_on=b6_pdate(values["cancelled_on"],
+                                      "cancelled_on"),
+                lapse_reason=values["lapse_reason"]))
+            audit105(db, actor, "g105.b6.insurance.cancel",
+                     "insurance_policies", policy_id)
+            return {"id": policy_id, "status": "CANCELLED"}
+
+        return write(operation)
+
+    @router.get("/insurance-coverage", dependencies=[Depends(b6_read)])
+    def b6_insurance_coverage(target_kind: str, target_id: int,
+                              start: str, end: str):
+        start_d = b6_pdate(start, "start")
+        end_d = b6_pdate(end, "end")
+        column = {"BUILDING": "building_id", "UNIT": "unit_id",
+                  "LEASE": "lease_id"}.get(target_kind)
+        if column is None:
+            invalid("target_kind が正しくありません")
+        with connect() as db:
+            rows = db.execute(
+                f"""SELECT * FROM insurance_policies WHERE tenant_id=?
+                    AND {column}=? ORDER BY start_date""",
+                (TENANT_ID, target_id)).fetchall()
+            intervals = []
+            for row in rows:
+                stop = row["end_date"]
+                if row["cancelled_on"] is not None and \
+                        row["cancelled_on"] < stop:
+                    stop = row["cancelled_on"] - timedelta(days=1)
+                intervals.append((row["start_date"], stop,
+                                  int(row["id"])))
+            overlaps = []
+            for i in range(len(intervals)):
+                for j in range(i + 1, len(intervals)):
+                    lo = max(intervals[i][0], intervals[j][0])
+                    hi = min(intervals[i][1], intervals[j][1])
+                    if lo <= hi:
+                        overlaps.append({
+                            "policy_ids": [intervals[i][2],
+                                           intervals[j][2]],
+                            "from": str(lo), "to": str(hi)})
+            gaps = []
+            cursor = start_d
+            for lo, hi, _pid in sorted(intervals):
+                if hi < cursor:
+                    continue
+                if lo > cursor:
+                    gaps.append({"from": str(cursor),
+                                 "to": str(min(lo - timedelta(days=1),
+                                                end_d))})
+                cursor = max(cursor, hi + timedelta(days=1))
+                if cursor > end_d:
+                    break
+            if cursor <= end_d:
+                gaps.append({"from": str(cursor), "to": str(end_d)})
+            return {"target_kind": target_kind, "target_id": target_id,
+                    "gaps": gaps, "overlaps": overlaps,
+                    "policy_count": len(rows)}
+
+    # -- 13.3 vacancy listings -------------------------------------------
+    def b6_unit_intervals(db, unit_id, window_start, window_end):
+        """Occupied / unavailable intervals for a unit: lease contract
+        occupancy, future SIGNED leases, physical occupancy (legal end
+        passed but no move-out fact) and registered unavailable
+        periods (works etc.)."""
+        intervals = []
+        leases = db.execute(
+            """SELECT * FROM leases WHERE tenant_id=? AND unit_id=?
+               ORDER BY id""", (TENANT_ID, unit_id)).fetchall()
+        for lease in leases:
+            start = lease["start_date"]
+            sched_end = lease["scheduled_end_date"]
+            move_out = lease["actual_move_out_date"]
+            if lease["status"] in ("SIGNED", "OCCUPIED",
+                                   "TERMINATION_PENDING"):
+                stop = sched_end or window_end
+                intervals.append({
+                    "kind": "CONTRACT", "lease_id": int(lease["id"]),
+                    "from": start, "to": stop})
+                if move_out is None and sched_end is not None and \
+                        sched_end < window_start:
+                    intervals.append({
+                        "kind": "PHYSICAL", "lease_id": int(lease["id"]),
+                        "from": start, "to": window_end})
+            elif move_out is not None:
+                intervals.append({
+                    "kind": "PHYSICAL", "lease_id": int(lease["id"]),
+                    "from": start, "to": move_out})
+        listing = db.execute(
+            """SELECT * FROM vacancy_listings WHERE tenant_id=?
+               AND unit_id=?""", (TENANT_ID, unit_id)).fetchone()
+        if listing is not None and listing["snapshot"]:
+            snap = listing["snapshot"]
+            snap = json.loads(snap) if isinstance(snap, str) else snap
+            for period in (snap or {}).get("unavailable_periods", []):
+                intervals.append({
+                    "kind": "UNAVAILABLE",
+                    "from": b6_pdate(period["from"], "from"),
+                    "to": b6_pdate(period["to"], "to"),
+                    "reason": period.get("reason")})
+        return intervals
+
+    def b6_free_intervals(db, unit_id, window_start, window_end):
+        busy = []
+        for iv in b6_unit_intervals(db, unit_id, window_start,
+                                    window_end):
+            lo = max(iv["from"], window_start)
+            hi = min(iv["to"], window_end)
+            if lo <= hi:
+                busy.append((lo, hi))
+        busy.sort()
+        free = []
+        cursor = window_start
+        for lo, hi in busy:
+            if lo > cursor:
+                free.append((cursor, lo - timedelta(days=1)))
+            cursor = max(cursor, hi + timedelta(days=1))
+        if cursor <= window_end:
+            free.append((cursor, window_end))
+        return free
+
+    def b6_vacancy_view(db, listing, on_date):
+        unit_id = int(listing["unit_id"])
+        intervals = b6_unit_intervals(db, unit_id, on_date,
+                                      on_date + timedelta(days=365))
+        contract_occ = any(
+            iv["kind"] == "CONTRACT" and iv["from"] <= on_date <= iv["to"]
+            for iv in intervals)
+        physical_occ = any(
+            iv["kind"] == "PHYSICAL" and iv["from"] <= on_date <= iv["to"]
+            for iv in intervals)
+        future_signed = [iv for iv in intervals
+                         if iv["kind"] == "CONTRACT"
+                         and iv["from"] > on_date]
+        free = b6_free_intervals(db, unit_id, on_date,
+                                 on_date + timedelta(days=365))
+        status = listing["listing_status"]
+        if status == "RESERVED" and listing["reserved_until"] and \
+                listing["reserved_until"] < datetime.utcnow():
+            status = "LISTED"  # expired reservation auto-releases
+        recruitable = bool(free) and not contract_occ \
+            and not physical_occ
+        return {
+            "id": int(listing["id"]), "unit_id": unit_id,
+            "listing_status": status,
+            "derived": {
+                "on": str(on_date),
+                "contract_occupied": contract_occ,
+                "physical_occupied": physical_occ,
+                "future_signed_leases": [
+                    {"lease_id": iv["lease_id"], "from": str(iv["from"]),
+                     "to": str(iv["to"])} for iv in future_signed],
+                "recruitable": recruitable,
+                "free_intervals": [
+                    {"from": str(a), "to": str(b)} for a, b in free],
+                "move_in_date": (str(free[0][0]) if free else None)},
+            "asking_rent": listing["asking_rent"],
+            "snapshot_seq": listing["snapshot_seq"],
+            "snapshot_hash": listing["snapshot_hash"],
+            "drawing_file_id": listing["drawing_file_id"]}
+
+    @router.post("/vacancy-listings", status_code=201)
+    def b6_create_listing(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, ("unit_id", "asking_rent"),
+                         required=("unit_id",))
+
+        def operation(db):
+            ref_or_reject(db, actor, "units", int(values["unit_id"]),
+                          "unit_id", "g105.b6.vacancy.create")
+            row_id = insert(db, actor, "vacancy_listings", dict(
+                unit_id=int(values["unit_id"]),
+                asking_rent=values.get("asking_rent"),
+                listing_status="NOT_LISTED",
+                snapshot=json.dumps({"unavailable_periods": []})))
+            audit105(db, actor, "g105.b6.vacancy.create",
+                     "vacancy_listings", row_id)
+            return {"id": row_id}
+
+        return write(operation)
+
+    @router.get("/vacancy-listings/{listing_id}",
+                dependencies=[Depends(b6_read)])
+    def b6_get_listing(listing_id: int, on: str = None):
+        with connect() as db:
+            listing = get(db, "vacancy_listings", listing_id)
+            on_date = b6_pdate(on, "on") or b6_jst_today()
+            return b6_vacancy_view(db, listing, on_date)
+
+    @router.post("/vacancy-listings/{listing_id}/unavailable-periods")
+    def b6_add_unavailable(listing_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, ("from", "to", "reason"),
+                         required=("from", "to", "reason"))
+
+        def operation(db):
+            listing = get(db, "vacancy_listings", listing_id, lock=True)
+            snap = listing["snapshot"]
+            snap = json.loads(snap) if isinstance(snap, str) and snap \
+                else {}
+            periods = snap.get("unavailable_periods", [])
+            periods.append({"from": values["from"], "to": values["to"],
+                            "reason": values["reason"]})
+            snap["unavailable_periods"] = periods
+            update(db, actor, "vacancy_listings", listing, dict(
+                snapshot=json.dumps(snap, ensure_ascii=False)))
+            audit105(db, actor, "g105.b6.vacancy.unavailable",
+                     "vacancy_listings", listing_id)
+            return {"id": listing_id, "periods": len(periods)}
+
+        return write(operation)
+
+    @router.post("/vacancy-listings/{listing_id}/publish")
+    def b6_publish_listing(listing_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, ("available_from", "confirm_dialog"),
+                         required=("available_from",))
+
+        def operation(db):
+            listing = get(db, "vacancy_listings", listing_id, lock=True)
+            on_date = b6_jst_today()
+            free = b6_free_intervals(db, int(listing["unit_id"]),
+                                     on_date,
+                                     on_date + timedelta(days=365))
+            target = b6_pdate(values["available_from"],
+                              "available_from")
+            starts = {a for a, _b in free}
+            if target not in starts:
+                blockers = b6_unit_intervals(
+                    db, int(listing["unit_id"]), target, target)
+                reasons = [f"{iv['kind']}:lease={iv.get('lease_id')}"
+                           f" {iv['from']}..{iv['to']}"
+                           for iv in blockers
+                           if iv["from"] <= target <= iv["to"]]
+                invalid("入居可能日は募集可能区間の開始日としてのみ"
+                        "提示できます。指定日を含む占有・不可期間: "
+                        + ("; ".join(reasons) or "区間開始日ではありません"))
+            update(db, actor, "vacancy_listings", listing, dict(
+                listing_status="LISTED", available_from=target))
+            audit105(db, actor, "g105.b6.vacancy.publish",
+                     "vacancy_listings", listing_id)
+            return {"id": listing_id, "status": "LISTED",
+                    "available_from": str(target)}
+
+        return write(operation)
+
+    @router.post("/vacancy-listings/{listing_id}/reserve")
+    def b6_reserve_listing(listing_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, ("reserved_until", "reason"),
+                         required=("reserved_until", "reason"))
+
+        def operation(db):
+            listing = get(db, "vacancy_listings", listing_id, lock=True)
+            until = values["reserved_until"]
+            until_dt = until if isinstance(until, datetime) else \
+                datetime.fromisoformat(str(until))
+            update(db, actor, "vacancy_listings", listing, dict(
+                listing_status="RESERVED", reserved_until=until_dt,
+                reserved_by=actor.user_id,
+                reserve_reason=values["reason"]))
+            audit105(db, actor, "g105.b6.vacancy.reserve",
+                     "vacancy_listings", listing_id)
+            return {"id": listing_id, "status": "RESERVED"}
+
+        return write(operation)
+
+    @router.post("/vacancy-listings/{listing_id}/snapshots",
+                 status_code=201)
+    def b6_listing_snapshot(listing_id: int, payload: dict,
+                            actor=Depends(manager)):
+        values = body_of(payload, (
+            "asking_rent", "drawing_file_id", "conditions",
+            "person_info"), required=("asking_rent", "drawing_file_id"))
+        if values.get("person_info"):
+            invalid("募集スナップショットに個人情報等の機微情報は"
+                    "含めません（物件情報のみ）")
+
+        def operation(db):
+            listing = get(db, "vacancy_listings", listing_id, lock=True)
+            snap = listing["snapshot"]
+            snap = json.loads(snap) if isinstance(snap, str) and snap \
+                else {}
+            history = snap.get("snapshots", [])
+            seq = int(listing["snapshot_seq"]) + 1
+            entry = {
+                "snapshot_seq": seq,
+                "asking_rent": int(values["asking_rent"]),
+                "conditions": values.get("conditions"),
+                "drawing_file_id": int(values["drawing_file_id"]),
+                "generated_at": datetime.utcnow().isoformat(),
+                "unit_id": int(listing["unit_id"])}
+            entry_hash = b5_hash(b5_canon(entry))
+            entry["snapshot_hash"] = entry_hash
+            history.append(entry)
+            snap["snapshots"] = history
+            update(db, actor, "vacancy_listings", listing, dict(
+                snapshot=json.dumps(snap, ensure_ascii=False),
+                snapshot_seq=seq, snapshot_hash=entry_hash,
+                drawing_file_id=int(values["drawing_file_id"]),
+                asking_rent=int(values["asking_rent"])))
+            audit105(db, actor, "g105.b6.vacancy.snapshot",
+                     "vacancy_listings", listing_id,
+                     ref=f"seq:{seq}")
+            return {"id": listing_id, "snapshot_seq": seq,
+                    "snapshot_hash": entry_hash}
+
+        return write(operation)
+
+    # -- 13.4 work orders + PATCH-02-09 mirror ----------------------------
+    def b6_effective_acceptance(db, record_id):
+        rows = db.execute(
+            """SELECT * FROM work_order_acceptances WHERE tenant_id=?
+               AND record_id=? ORDER BY acceptance_seq""",
+            (TENANT_ID, record_id)).fetchall()
+        cancelled = {int(r["cancels_acceptance_seq"]) for r in rows
+                     if r["record_kind"] == "CORRECTION"
+                     and r["cancels_acceptance_seq"] is not None}
+        total = 0
+        passed_ranges = []
+        evidence_missing = False
+        for row in rows:
+            if row["record_kind"] != "NORMAL":
+                continue
+            if row["result"] == "PASSED" and \
+                    int(row["acceptance_seq"]) not in cancelled:
+                total += int(row["amount"])
+                passed_ranges.append((int(row["scope_start_bp"]),
+                                      int(row["scope_end_bp"])))
+                if not row["evidence_ref"]:
+                    evidence_missing = True
+        return total, passed_ranges, evidence_missing, rows
+
+    def b6_qualification(db, record):
+        effective, _ranges, evidence_missing, _rows = \
+            b6_effective_acceptance(db, int(record["id"]))
+        paid = int(record["paid_amount"])
+        approved = int(record["approved_unpaid_amount"])
+        inflight = int(record["inflight_amount"])
+        remaining = max(effective - paid - approved - inflight, 0)
+        qualified = not evidence_missing \
+            and not record["payment_hold_reason"]
+        return {
+            "record_id": int(record["id"]),
+            "effective_acceptance_total": effective,
+            "paid_amount": paid,
+            "approved_unpaid_amount": approved,
+            "inflight_amount": inflight,
+            "remaining_qualification": remaining,
+            "qualification": "QUALIFIED" if qualified
+            else "NOT_QUALIFIED",
+            "evidence_missing": evidence_missing,
+            "payment_hold_reason": record["payment_hold_reason"]}
+
+    @router.post("/work-order-records", status_code=201)
+    def b6_create_work_order(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "expense_item_id", "order_seq", "expense_category_code",
+            "contractor_party_id", "order_amount", "estimate_ref",
+            "ordered_date", "period_from", "period_to",
+            "idempotency_key"),
+            required=("expense_item_id", "order_seq",
+                      "expense_category_code", "order_amount",
+                      "idempotency_key"))
+        code = values["expense_category_code"]
+        if code not in WORK_ORDER_CATEGORY_CODES:
+            invalid(f"費目コード {code} は PATCH-02-09 互換書込経路の"
+                    "対象外のため発注記録を作成できません（対象: "
+                    "REPAIR／RESTORATION／EQUIPMENT_REPLACEMENT／"
+                    "OTHER_WORK）")
+
+        def operation(db):
+            existing = db.execute(
+                """SELECT * FROM work_order_records WHERE tenant_id=?
+                   AND idempotency_key=?""",
+                (TENANT_ID, values["idempotency_key"])).fetchone()
+            if existing is not None:
+                return {"id": int(existing["id"]),
+                        "mirror_work_order_id":
+                            existing["mirror_work_order_id"],
+                        "idempotent": True}
+            item = ref_or_reject(db, actor, "expense_items",
+                                 int(values["expense_item_id"]),
+                                 "expense_item_id",
+                                 "g105.b6.work_order.create")
+            unit = None
+            if item["unit_id"] is not None:
+                unit = get(db, "units", int(item["unit_id"]))
+            building_id = int(unit["building_id"]) if unit else None
+            if building_id is None:
+                invalid("expense_item に紐付く building が必要です")
+            record_id = insert(db, actor, "work_order_records", dict(
+                expense_item_id=int(values["expense_item_id"]),
+                order_seq=int(values["order_seq"]),
+                expense_category_code=code,
+                contractor_party_id=values.get("contractor_party_id"),
+                order_amount=int(values["order_amount"]),
+                estimate_ref=values.get("estimate_ref"),
+                ordered_date=b6_pdate(values.get("ordered_date"),
+                                      "ordered_date"),
+                period_from=b6_pdate(values.get("period_from"),
+                                     "period_from"),
+                period_to=b6_pdate(values.get("period_to"),
+                                   "period_to"),
+                status="ORDERED",
+                idempotency_key=values["idempotency_key"]))
+            mirror_id = insert(db, actor, "work_orders", dict(
+                work_order_code=(f"WO-MIR-{values['expense_item_id']}"
+                                 f"-{values['order_seq']}"),
+                building_id=building_id,
+                unit_id=item["unit_id"],
+                management_contract_id=item["management_contract_id"],
+                received_date=b6_pdate(values.get("ordered_date"),
+                                       "ordered_date")
+                or b6_jst_today(),
+                category=code, urgency="NORMAL",
+                description=(f"G1-05 work order mirror: expense_item="
+                             f"{values['expense_item_id']} order_seq="
+                             f"{values['order_seq']}"),
+                contractor_party_id=values.get("contractor_party_id"),
+                estimated_amount=int(values["order_amount"]),
+                assigned_user_id=actor.user_id, status="ORDERED"))
+            record = get(db, "work_order_records", record_id, lock=True)
+            update(db, actor, "work_order_records", record, dict(
+                mirror_work_order_id=mirror_id))
+            audit105(db, actor, "g105.b6.work_order.create",
+                     "work_order_records", record_id,
+                     ref=f"mirror:{mirror_id}")
+            return {"id": record_id, "mirror_work_order_id": mirror_id}
+
+        return write(operation)
+
+    @router.get("/work-order-records/{record_id}",
+                dependencies=[Depends(b6_read)])
+    def b6_get_work_order(record_id: int):
+        with connect() as db:
+            record = get(db, "work_order_records", record_id)
+            view = dict(record)
+            view["qualification"] = b6_qualification(db, record)
+            changes = db.execute(
+                """SELECT * FROM work_order_changes WHERE tenant_id=?
+                   AND record_id=? ORDER BY change_seq""",
+                (TENANT_ID, record_id)).fetchall()
+            view["difference_items"] = [
+                {"change_id": int(c["id"]),
+                 "fund_state_check": c["fund_state_check"]}
+                for c in changes
+                if c["fund_state_check"] and
+                "difference" in str(c["fund_state_check"])]
+            return view
+
+    @router.post("/work-order-records/{record_id}/acceptances",
+                 status_code=201)
+    def b6_add_acceptance(record_id: int, payload: dict,
+                          actor=Depends(manager)):
+        values = body_of(payload, (
+            "scope_start_bp", "scope_end_bp", "result", "amount",
+            "evidence_ref", "record_kind", "cancels_acceptance_seq"),
+            required=("scope_start_bp", "scope_end_bp", "result",
+                      "amount"))
+        if values["result"] not in ("PASSED", "FAILED"):
+            invalid("result が正しくありません")
+        kind = values.get("record_kind") or "NORMAL"
+        if kind not in ("NORMAL", "CORRECTION"):
+            invalid("record_kind が正しくありません")
+
+        def operation(db):
+            record = get(db, "work_order_records", record_id, lock=True)
+            if record["status"] == "CANCELLED":
+                conflict("取消済みの発注記録に検収は記録できません")
+            effective, passed_ranges, _em, _rows = \
+                b6_effective_acceptance(db, record_id)
+            start, end = int(values["scope_start_bp"]), \
+                int(values["scope_end_bp"])
+            if kind == "NORMAL" and values["result"] == "PASSED":
+                for lo, hi in passed_ranges:
+                    if start < hi and lo < end:
+                        invalid("再検収は不合格範囲にのみ算入できます"
+                                "（合格済範囲との重複は校験で拒否）")
+                if effective + int(values["amount"]) > \
+                        int(record["order_amount"]):
+                    invalid("有効検収累計は発注額を超えられません")
+            seq = int(db.execute(
+                """SELECT COALESCE(MAX(acceptance_seq),0)+1 AS s
+                   FROM work_order_acceptances WHERE tenant_id=?
+                     AND record_id=?""",
+                (TENANT_ID, record_id)).fetchone()["s"])
+            row_id = insert_append(db, actor, "work_order_acceptances",
+                                   dict(
+                                       record_id=record_id,
+                                       acceptance_seq=seq,
+                                       scope_start_bp=start,
+                                       scope_end_bp=end,
+                                       result=values["result"],
+                                       amount=int(values["amount"]),
+                                       evidence_ref=values.get(
+                                           "evidence_ref"),
+                                       accepted_by=actor.user_id,
+                                       accepted_at=datetime.utcnow(),
+                                       record_kind=kind,
+                                       cancels_acceptance_seq=values.get(
+                                           "cancels_acceptance_seq")))
+            new_effective, _r, _e, _x = b6_effective_acceptance(
+                db, record_id)
+            status = record["status"]
+            if kind == "CORRECTION" and \
+                    new_effective < int(record["paid_amount"]):
+                difference = int(record["paid_amount"]) - new_effective
+                cseq = int(db.execute(
+                    """SELECT COALESCE(MAX(change_seq),0)+1 AS s
+                       FROM work_order_changes WHERE tenant_id=?
+                         AND record_id=?""",
+                    (TENANT_ID, record_id)).fetchone()["s"])
+                insert_append(db, actor, "work_order_changes", dict(
+                    record_id=record_id, change_seq=cseq,
+                    change_kind="AMEND",
+                    reason="支払後検収更正による差額処理項目",
+                    fund_state_check=json.dumps({
+                        "difference_item": difference,
+                        "status": "PENDING_DECISION"})))
+                update(db, actor, "work_order_records", record, dict(
+                    payment_hold_reason=(
+                        f"DIFFERENCE_PENDING:{difference}")))
+                record = get(db, "work_order_records", record_id)
+            elif values["result"] == "FAILED" and kind == "NORMAL":
+                status = "ACCEPTANCE_FAILED"
+            elif values["result"] == "PASSED":
+                status = "COMPLETED" if new_effective >= int(
+                    record["order_amount"]) else "PARTIALLY_COMPLETED"
+            if status != record["status"]:
+                update(db, actor, "work_order_records", record,
+                       dict(status=status))
+            audit105(db, actor, "g105.b6.work_order.acceptance",
+                     "work_order_acceptances", row_id,
+                     ref=f"seq:{seq} result:{values['result']}")
+            return {"id": row_id, "acceptance_seq": seq,
+                    "effective_acceptance_total": new_effective}
+
+        return write(operation)
+
+    @router.post("/work-order-records/{record_id}/rework")
+    def b6_mark_rework(record_id: int, payload: dict = None,
+                       actor=Depends(manager)):
+        def operation(db):
+            record = get(db, "work_order_records", record_id, lock=True)
+            if record["status"] != "ACCEPTANCE_FAILED":
+                conflict("ACCEPTANCE_FAILED の記録のみ返工できます")
+            update(db, actor, "work_order_records", record,
+                   dict(status="REWORK"))
+            audit105(db, actor, "g105.b6.work_order.rework",
+                     "work_order_records", record_id)
+            return {"id": record_id, "status": "REWORK"}
+
+        return write(operation)
+
+    @router.get("/work-order-records/{record_id}/payment-qualification",
+                dependencies=[Depends(b6_read)])
+    def b6_get_qualification(record_id: int):
+        with connect() as db:
+            record = get(db, "work_order_records", record_id)
+            return b6_qualification(db, record)
+
+    @router.post("/work-order-records/{record_id}/payments")
+    def b6_work_order_payment(record_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, ("amount", "action"),
+                         required=("amount", "action"))
+        action = values["action"]
+        if action not in ("APPROVE", "INSTRUCT", "EXECUTE", "FAIL",
+                          "UNKNOWN"):
+            invalid("action が正しくありません")
+        amount = int(values["amount"])
+
+        def operation(db):
+            record = get(db, "work_order_records", record_id, lock=True)
+            # consumption gate (15.6-3d): lock the CONTRACT guard row
+            # of the item's management contract and re-validate the
+            # block state at the commit point.
+            item = get(db, "expense_items",
+                       int(record["expense_item_id"]))
+            if item["management_contract_id"] is not None:
+                lock_block_guard(db, actor, "CONTRACT",
+                                 int(item["management_contract_id"]))
+                assert_not_blocked(db, actor, "CONTRACT",
+                                   int(item["management_contract_id"]))
+            qual = b6_qualification(db, record)
+            paid = int(record["paid_amount"])
+            approved = int(record["approved_unpaid_amount"])
+            inflight = int(record["inflight_amount"])
+            updates = {}
+            if action == "APPROVE":
+                if qual["qualification"] != "QUALIFIED":
+                    invalid("支払資格が NOT_QUALIFIED のため承認"
+                            "できません")
+                if amount > qual["remaining_qualification"]:
+                    invalid("承認額が残り支払資格を超えています")
+                updates["approved_unpaid_amount"] = approved + amount
+            elif action == "INSTRUCT":
+                if amount > approved:
+                    invalid("承認済未実行額を超えています")
+                updates["approved_unpaid_amount"] = approved - amount
+                updates["inflight_amount"] = inflight + amount
+            elif action == "EXECUTE":
+                if amount > inflight:
+                    invalid("試行中占用額を超えています")
+                if paid + amount > qual["effective_acceptance_total"]:
+                    invalid("支払済累計は有効検収累計を超えられません")
+                updates["inflight_amount"] = inflight - amount
+                updates["paid_amount"] = paid + amount
+            elif action == "FAIL":
+                if amount > inflight:
+                    invalid("試行中占用額を超えています")
+                updates["inflight_amount"] = inflight - amount
+            # UNKNOWN: occupation stays in the in-flight bucket.
+            if updates:
+                update(db, actor, "work_order_records", record, updates)
+            audit105(db, actor, "g105.b6.work_order.payment",
+                     "work_order_records", record_id,
+                     ref=f"{action}:{amount}")
+            record = get(db, "work_order_records", record_id)
+            return b6_qualification(db, record)
+
+        return write(operation)
+
+    @router.post("/work-order-records/{record_id}/changes",
+                 status_code=201)
+    def b6_add_change(record_id: int, payload: dict,
+                      actor=Depends(manager)):
+        values = body_of(payload, (
+            "change_kind", "after_ref", "reason", "evidence_ref",
+            "fund_state_check"),
+            required=("change_kind", "reason"))
+        if values["change_kind"] not in ("AMEND", "CANCEL"):
+            invalid("change_kind が正しくありません")
+        _check_str(values["reason"], "reason", 255)
+
+        def operation(db):
+            record = get(db, "work_order_records", record_id, lock=True)
+            before = {"order_amount": int(record["order_amount"]),
+                      "status": record["status"],
+                      "contractor_party_id":
+                          record["contractor_party_id"],
+                      "period_to": (str(record["period_to"])
+                                    if record["period_to"] else None)}
+            fund_check = values.get("fund_state_check") or {}
+            if values["change_kind"] == "CANCEL":
+                if not fund_check.get("obligation_status"):
+                    invalid("取消には関連資金義務の状態確認記録が"
+                            "必須です")
+                if int(record["inflight_amount"]) > 0:
+                    conflict("支払試行が INSTRUCTED／UNKNOWN の間は"
+                             "取消できず、保留（reservations）も"
+                             "解放しません（LC-63）")
+            seq = int(db.execute(
+                """SELECT COALESCE(MAX(change_seq),0)+1 AS s
+                   FROM work_order_changes WHERE tenant_id=?
+                     AND record_id=?""",
+                (TENANT_ID, record_id)).fetchone()["s"])
+            row_id = insert_append(db, actor, "work_order_changes", dict(
+                record_id=record_id, change_seq=seq,
+                change_kind=values["change_kind"],
+                before_ref=json.dumps(before, ensure_ascii=False),
+                after_ref=json.dumps(values.get("after_ref") or {},
+                                     ensure_ascii=False),
+                confirmed_by=actor.user_id,
+                reason=values["reason"],
+                evidence_ref=values.get("evidence_ref"),
+                fund_state_check=json.dumps(
+                    fund_check, ensure_ascii=False) if fund_check
+                else None))
+            updates = {}
+            if values["change_kind"] == "AMEND" and \
+                    values.get("after_ref"):
+                after = values["after_ref"]
+                if "order_amount" in after:
+                    effective, _r, _e, _x = b6_effective_acceptance(
+                        db, record_id)
+                    if int(after["order_amount"]) < effective:
+                        invalid("発注額は有効検収累計を下回れません")
+                    updates["order_amount"] = int(after["order_amount"])
+                if "contractor_party_id" in after:
+                    updates["contractor_party_id"] = after[
+                        "contractor_party_id"]
+                if "period_to" in after:
+                    updates["period_to"] = b6_pdate(after["period_to"],
+                                                    "period_to")
+            if values["change_kind"] == "CANCEL":
+                updates["status"] = "CANCELLED"
+                # release only the unoccupied approved remainder
+                updates["approved_unpaid_amount"] = 0
+            if updates:
+                update(db, actor, "work_order_records", record, updates)
+            audit105(db, actor, "g105.b6.work_order.change",
+                     "work_order_changes", row_id,
+                     ref=f"seq:{seq} kind:{values['change_kind']}")
+            return {"id": row_id, "change_seq": seq}
+
+        return write(operation)
+
+    @router.post("/work-order-records/{record_id}/difference-items/resolve")
+    def b6_resolve_difference(record_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, ("resolution",),
+                         required=("resolution",))
+        _check_str(values["resolution"], "resolution", 255)
+
+        def operation(db):
+            record = get(db, "work_order_records", record_id, lock=True)
+            if not record["payment_hold_reason"]:
+                conflict("差額処理項目はありません")
+            seq = int(db.execute(
+                """SELECT COALESCE(MAX(change_seq),0)+1 AS s
+                   FROM work_order_changes WHERE tenant_id=?
+                     AND record_id=?""",
+                (TENANT_ID, record_id)).fetchone()["s"])
+            insert_append(db, actor, "work_order_changes", dict(
+                record_id=record_id, change_seq=seq, change_kind="AMEND",
+                reason=f"差額処理の裁決: {values['resolution']}",
+                fund_state_check=json.dumps({
+                    "difference_item": 0,
+                    "status": "RESOLVED",
+                    "resolution": values["resolution"]})))
+            update(db, actor, "work_order_records", record,
+                   dict(payment_hold_reason=None))
+            audit105(db, actor, "g105.b6.work_order.difference_resolve",
+                     "work_order_records", record_id)
+            return {"id": record_id, "resolved": True}
+
+        return write(operation)
+
+    @router.post("/work-order-records/{record_id}/evidence-links",
+                 status_code=201)
+    def b6_work_order_evidence_link(record_id: int, payload: dict,
+                                    actor=Depends(manager)):
+        values = body_of(payload, ("file_id", "link_kind"),
+                         required=("file_id", "link_kind"))
+        if values["link_kind"] not in ("PHOTO", "EVIDENCE"):
+            invalid("link_kind は PHOTO／EVIDENCE です")
+
+        def operation(db):
+            record = get(db, "work_order_records", record_id, lock=True)
+            if record["mirror_work_order_id"] is None:
+                conflict("ミラー行のない発注記録に証拠は紐付け"
+                         "できません")
+            ref_or_reject(db, actor, "stored_files",
+                          int(values["file_id"]), "file_id",
+                          "g105.b6.work_order.evidence_link")
+            row_id = insert(db, actor, "file_links", dict(
+                entity_type="WORK_ORDER",
+                entity_id=int(record["mirror_work_order_id"]),
+                file_id=int(values["file_id"]),
+                link_role=values["link_kind"],
+                linked_by=actor.user_id))
+            audit105(db, actor, "g105.b6.work_order.evidence_link",
+                     "file_links", row_id,
+                     ref=f"mirror:{record['mirror_work_order_id']}")
+            return {"id": row_id,
+                    "entity_id": int(record["mirror_work_order_id"])}
+
+        return write(operation)
+    # -- 14.2 structured criteria consumption (PATCH-04-08) ---------------
+    B6_CRITERIA = {
+        "EXPL-READY": {"values": {"READY", "NOT_READY"}},
+        "EXPL-COMPLIANT": {"values": {"COMPLIANT", "NOT_COMPLIANT",
+                                      "UNVERIFIED"},
+                           "branches": {"A", "B", "C"}},
+        "CONCLUSION-DUTY": {"values": {
+            "DUTY_COMPLETED", "DUTY_EXEMPT", "NOT_APPLICABLE",
+            "UNKNOWN"}},
+        "REPORT-VALID": {"values": {"VALID", "INVALID"}},
+        "REPORT-COMPLETE": {"values": {"COMPLETE", "INCOMPLETE"}},
+        "REPORT-TIMELY": {"values": {"TIMELY", "LATE", "NOT_DUE"}},
+    }
+    # 05 display labels (PATCH-04-08): a 05 label is a display value
+    # only and is never presented as the 04 truth itself.
+    B6_LABELS = {
+        "INCOMPLETE": "未完",
+        "COMPLETED": "完了",
+        "NOT_APPLICABLE_04": "不適用（04判定）",
+        "EXEMPT_04": "免除（04判定）",
+        "MISSING_05": "欠落（05検出）",
+        "CORRECTION_PENDING": "更正待ち（05状態）",
+    }
+
+    def b6_display_label(criterion, result, branch, correction_pending):
+        if correction_pending:
+            return B6_LABELS["CORRECTION_PENDING"]
+        if criterion == "EXPL-READY":
+            return B6_LABELS["COMPLETED"] if result == "READY" \
+                else B6_LABELS["INCOMPLETE"]
+        if criterion == "EXPL-COMPLIANT":
+            if result == "COMPLIANT":
+                return B6_LABELS["COMPLETED"]
+            if result == "UNVERIFIED" and branch == "C":
+                return B6_LABELS["NOT_APPLICABLE_04"]
+            return B6_LABELS["INCOMPLETE"]
+        if criterion == "CONCLUSION-DUTY":
+            return {"DUTY_COMPLETED": B6_LABELS["COMPLETED"],
+                    "DUTY_EXEMPT": B6_LABELS["EXEMPT_04"],
+                    "NOT_APPLICABLE": B6_LABELS["NOT_APPLICABLE_04"],
+                    "UNKNOWN": B6_LABELS["INCOMPLETE"]}[result]
+        if criterion.startswith("REPORT-"):
+            return B6_LABELS["COMPLETED"] if result in (
+                "VALID", "COMPLETE", "TIMELY") else \
+                B6_LABELS["INCOMPLETE"]
+        return B6_LABELS["INCOMPLETE"]
+
+    @router.post("/reconciliation/criteria/consume", status_code=201)
+    def b6_consume_criterion(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "criterion", "subject_ref", "result", "branch",
+            "evaluated_at", "evidence_refs", "missing_elements",
+            "correction_pending", "record_missing"),
+            required=("criterion", "subject_ref", "result",
+                      "evaluated_at"))
+        spec = B6_CRITERIA.get(values["criterion"])
+        if spec is None:
+            invalid("criterion は PATCH-04-08 の固定値域外です")
+        if values["result"] not in spec["values"]:
+            invalid(f"result {values['result']} は "
+                    f"{values['criterion']} の値域外です")
+        branch = values.get("branch")
+        if "branches" in spec and branch is not None and \
+                branch not in spec["branches"]:
+            invalid("branch は A／B／C のみです")
+        correction_pending = bool(values.get("correction_pending"))
+
+        def operation(db):
+            label = b6_display_label(values["criterion"],
+                                     values["result"], branch,
+                                     correction_pending)
+            structured = {
+                "criterion": values["criterion"],
+                "subject_ref": values["subject_ref"],
+                "result": values["result"],
+                "branch": branch,
+                "evaluated_at": values["evaluated_at"],
+                "evidence_refs": values.get("evidence_refs") or [],
+                "missing_elements": values.get("missing_elements")
+                or [],
+                "correction_pending": correction_pending,
+                "display_label": label,
+                "label_is_04_truth": False}
+            record_id = None
+            negative = values["result"] in (
+                "NOT_READY", "NOT_COMPLIANT", "INVALID", "INCOMPLETE",
+                "LATE", "UNKNOWN") or values.get("record_missing")
+            if negative:
+                record_id = insert(db, actor,
+                                   "reconciliation_records", dict(
+                                       recon_key=(
+                                           "CRITERIA:"
+                                           + values["subject_ref"]
+                                           + ":" + values["criterion"]
+                                           + ":" + str(values[
+                                               "evaluated_at"])),
+                                       duty_kind="CRITERIA",
+                                       subject_ref=values["subject_ref"],
+                                       detail=json.dumps(
+                                           structured,
+                                           ensure_ascii=False),
+                                       status="OPEN"))
+            audit105(db, actor, "g105.b6.criteria.consume",
+                     "reconciliation_records", record_id or 0,
+                     ref=f"{values['criterion']}:{values['result']}")
+            return {"structured": structured,
+                    "reconciliation_record_id": record_id}
+
+        return write(operation)
+
+    # -- 14.1 / 14.3 reconciliation consumption surface -------------------
+    @router.get("/reconciliation/tasks", dependencies=[Depends(b6_read)])
+    def b6_reconciliation_tasks(entity_type: str = None):
+        with connect() as db:
+            query = """SELECT * FROM post_event_tasks
+                       WHERE tenant_id=?"""
+            params = [TENANT_ID]
+            if entity_type:
+                query += " AND entity_type=?"
+                params.append(entity_type)
+            query += " ORDER BY id"
+            rows = db.execute(query, params).fetchall()
+            return {"tasks": [dict(r) for r in rows]}
+
+    @router.post("/reconciliation/document-orphans")
+    def b6_document_orphan_scan(actor=Depends(manager)):
+        """Reverse reconciliation (LC-E02): formal documents without a
+        business root are detected and recorded; fictional business
+        facts are never generated."""
+
+        def operation(db):
+            rows = db.execute(
+                """SELECT id, business_root_key FROM document_instances
+                   WHERE tenant_id=? AND status='ISSUED'
+                     AND (business_root_key IS NULL
+                          OR business_root_key='')""",
+                (TENANT_ID,)).fetchall()
+            recorded = 0
+            for row in rows:
+                exists = db.execute(
+                    """SELECT id FROM reconciliation_records
+                       WHERE tenant_id=? AND recon_key=?
+                         AND status='OPEN'""",
+                    (TENANT_ID,
+                     f"ORPHAN_DOCUMENT:document:{row['id']}")).fetchone()
+                if exists is None:
+                    insert(db, actor, "reconciliation_records", dict(
+                        recon_key=(
+                            f"ORPHAN_DOCUMENT:document:{row['id']}"),
+                        duty_kind="ORPHAN_DOCUMENT",
+                        subject_ref=f"document:{row['id']}",
+                        detail=json.dumps({
+                            "issue": "formal document without a "
+                                     "business root (LC-E02)"}),
+                        status="OPEN"))
+                    recorded += 1
+            audit105(db, actor, "g105.b6.reconciliation.orphan_scan",
+                     "reconciliation_records", 0,
+                     ref=f"recorded:{recorded}")
+            return {"orphans_found": len(rows), "recorded": recorded}
+
+        return write(operation)
+    # -- 11 document-type enablement (PATCH-04-01..06, 18.3) --------------
+    B6_LEGAL_CLASS = {
+        "RENEWAL_NOTICE": "OPERATIONAL",
+        "RENEWAL_NOTICE_LEASE": "OPERATIONAL",
+        "DUNNING_REMINDER": "OPERATIONAL",
+        "DUNNING_DEMAND": "OPERATIONAL",
+        "DEPOSIT_SETTLEMENT": "FINANCIAL_STATEMENT",
+    }
+
+    def b6_subject_check(db, actor, doc_type, management_contract_id,
+                         lease_id):
+        """PATCH-04-01 subject dichotomy: exactly one subject root, the
+        referenced subject must exist, be tenant-consistent and fit
+        the document type; statutory types reject lease subjects."""
+        if (management_contract_id is None) == (lease_id is None):
+            invalid("文書の主体は管理契約か lease のいずれか一方のみ"
+                    "です（PATCH-04-01）")
+        legal_class = B6_LEGAL_CLASS.get(doc_type)
+        if lease_id is not None:
+            if legal_class == "STATUTORY":
+                invalid("法定文書は lease 主体型では発行できません"
+                        "（PATCH-04-01）")
+            lease = ref_or_reject(db, actor, "leases", int(lease_id),
+                                  "lease_id",
+                                  "g105.b6.document.subject")
+            if doc_type == "DEPOSIT_SETTLEMENT":
+                deposits = db.execute(
+                    """SELECT COUNT(*) AS c FROM deposits
+                       WHERE tenant_id=? AND lease_id=?""",
+                    (TENANT_ID, int(lease_id))).fetchone()["c"]
+                if not deposits:
+                    invalid("敷金精算書の lease 主体には敷金事実が"
+                            "必要です（種別適合校験）")
+            elif doc_type == "RENEWAL_NOTICE_LEASE":
+                if lease["status"] not in (
+                        "SIGNED", "OCCUPIED", "TERMINATION_PENDING"):
+                    invalid("更新通知（lease 主体）の対象 lease が"
+                            "更新可能な状態にありません")
+            elif doc_type in ("DUNNING_REMINDER", "DUNNING_DEMAND"):
+                charges = db.execute(
+                    """SELECT COUNT(*) AS c FROM rent_charges
+                       WHERE tenant_id=? AND lease_id=?""",
+                    (TENANT_ID, int(lease_id))).fetchone()["c"]
+                if not charges:
+                    invalid("催告文書の lease 主体には charge 事実が"
+                            "必要です（業務関係校験）")
+            return lease
+        return ref_or_reject(db, actor, "management_contracts",
+                             int(management_contract_id),
+                             "management_contract_id",
+                             "g105.b6.document.subject")
+
+    def b6_stage_role_ok(required, actor):
+        role = role_of(actor)
+        if required == "hq_finance":
+            return role == "hq_finance"
+        if required == "executive":
+            return role == "executive"
+        if required == "manager":
+            return role in ("manager", "executive")
+        return False
+
+    def b6_stage_gate(document_id, stage):
+        with connect() as db:
+            doc = get(db, "document_instances", document_id)
+        matrix = B6_DOCUMENT_MATRIX[doc["document_type"]]
+        return doc, matrix[stage]
+
+    def b6_doc_view(db, doc):
+        view = dict(doc)
+        content = doc["content_snapshot"]
+        if isinstance(content, str):
+            content = json.loads(content) if content else {}
+        view["subject_ref"] = (
+            {"type": "MANAGEMENT_CONTRACT",
+             "id": doc["management_contract_id"]}
+            if doc["management_contract_id"] is not None else
+            {"type": "LEASE", "id": doc["lease_id"]})
+        view["issue_form"] = (content or {}).get("issue_form",
+                                                "DETERMINED")
+        view["display_notice"] = (
+            "【提案・未確定】この文書は提案であり、確定した内容では"
+            "ありません。"
+            if view["issue_form"] == "PROPOSED" else None)
+        return view
+
+    def b6_provision_template(db, actor, doc_type):
+        """Resolve (creating on first use) the document_types registry
+        row and the ACTIVE default template version for a B6-enabled
+        type, so instances can be written against the real 04 schema
+        (template_version_id is NOT NULL there)."""
+        legal_class = B6_LEGAL_CLASS[doc_type]
+        row = db.execute(
+            """SELECT * FROM document_types WHERE tenant_id=?
+               AND document_type=?""",
+            (TENANT_ID, doc_type)).fetchone()
+        if row is None:
+            insert(db, actor, "document_types", dict(
+                document_type=doc_type, legal_class=legal_class,
+                status="ACTIVE"))
+            row = db.execute(
+                """SELECT * FROM document_types WHERE tenant_id=?
+                   AND document_type=?""",
+                (TENANT_ID, doc_type)).fetchone()
+        version = None
+        if row["default_template_id"] is not None:
+            version = db.execute(
+                """SELECT v.* FROM document_template_versions v
+                   JOIN document_templates t
+                     ON t.tenant_id=v.tenant_id AND t.id=v.template_id
+                   WHERE v.tenant_id=? AND t.id=?
+                     AND v.id=t.default_version_id
+                     AND v.status='ACTIVE'""",
+                (TENANT_ID, int(row["default_template_id"]))).fetchone()
+        if version is None:
+            template_id = insert(db, actor, "document_templates", dict(
+                document_type=doc_type,
+                template_name=f"B6 system template: {doc_type}",
+                description="Provisioned by G1-05 B6 for the enabled "
+                            "document type.",
+                status="ACTIVE"))
+            body = {"document_type": doc_type, "format": "SYSTEM"}
+            version_id = insert(db, actor,
+                                "document_template_versions", dict(
+                                    template_id=template_id, version_no=1,
+                                    body_definition=b5_canon(body),
+                                    content_hash=b5_hash(b5_canon(body)),
+                                    legal_source_refs="[]",
+                                    planned_from=datetime(2020, 1, 1),
+                                    status="ACTIVE",
+                                    activated_at=datetime.utcnow()))
+            template = get(db, "document_templates", template_id)
+            update(db, actor, "document_templates", template, dict(
+                default_version_id=version_id))
+            type_row = get(db, "document_types", int(row["id"]))
+            update(db, actor, "document_types", type_row, dict(
+                default_template_id=template_id))
+            version = get(db, "document_template_versions", version_id)
+        return version
+
+    def b6_insert_instance(db, actor, *, doc_type, root,
+                           management_contract_id, lease_id,
+                           recipient, content, applicability_mode=None):
+        version = b6_provision_template(db, actor, doc_type)
+        legal_class = B6_LEGAL_CLASS[doc_type]
+        legal_app = "STATUTORY" if str(legal_class).startswith(
+            "STATUTORY_") else "VOLUNTARY_EQUIVALENT"
+        subject_refs = (
+            {"type": "MANAGEMENT_CONTRACT",
+             "id": management_contract_id}
+            if management_contract_id is not None else
+            {"type": "LEASE", "id": lease_id})
+        row_id = insert(db, actor, "document_instances", dict(
+            document_type=doc_type, legal_class=legal_class,
+            legal_applicability=legal_app,
+            applicability_mode=applicability_mode,
+            intake_kind="NORMAL",
+            template_version_id=int(version["id"]),
+            management_contract_id=management_contract_id,
+            lease_id=lease_id,
+            recipient_party_id=int(recipient["id"]),
+            subject_refs=b5_canon(subject_refs),
+            business_root_key=root, revision_no=1,
+            content_snapshot=b5_canon(content),
+            content_hash=b5_hash(b5_canon(content)),
+            status="DRAFT"))
+        return row_id
+
+    @router.post("/documents", status_code=201)
+    def b6_create_document(payload: dict,
+                           actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "document_type", "business_root_key",
+            "management_contract_id", "lease_id", "recipient_party_id",
+            "issue_form", "snapshot", "snapshot_hash", "content"),
+            required=("document_type", "business_root_key",
+                      "recipient_party_id"))
+        doc_type = values["document_type"]
+        if doc_type not in B6_DOCUMENT_MATRIX:
+            invalid("document_type は B6 啓用対象外です")
+        if not b6_stage_role_ok(B6_DOCUMENT_MATRIX[doc_type]["draft"],
+                                actor):
+            raise HTTPException(
+                status_code=403,
+                detail="起票段階の実行権限がありません（18.3 矩陣）")
+        root = values["business_root_key"]
+        expected_prefix = {"RENEWAL_NOTICE": "RENEWAL:",
+                           "RENEWAL_NOTICE_LEASE": "RENEWAL:",
+                           "DUNNING_REMINDER": "DUNNING:",
+                           "DUNNING_DEMAND": "DUNNING:",
+                           "DEPOSIT_SETTLEMENT": "DEPOSIT-SETTLE:"}[
+                               doc_type]
+        if not str(root).startswith(expected_prefix):
+            invalid(f"business_root_key は {expected_prefix} 形式です")
+        if doc_type == "DEPOSIT_SETTLEMENT":
+            parts = str(root).split(":")
+            if len(parts) != 3 or not parts[1].isdigit() or \
+                    not parts[2].isdigit():
+                invalid("business_root_key は DEPOSIT-SETTLE:"
+                        "<settlement_id>:<part_id> 形式です"
+                        "（PATCH-04-02）")
+        issue_form = values.get("issue_form") or "DETERMINED"
+        if issue_form not in ("DETERMINED", "PROPOSED"):
+            invalid("issue_form が正しくありません")
+        if issue_form == "PROPOSED":
+            if doc_type not in ("RENEWAL_NOTICE",
+                                "RENEWAL_NOTICE_LEASE"):
+                invalid("擬議（提案）形式は更新通知のみです"
+                        "（PATCH-04-03 白名单）")
+            snap = values.get("snapshot")
+            if not isinstance(snap, dict) or not snap.get("ref"):
+                invalid("擬議には提案スナップショット参照が必須です")
+            if values.get("snapshot_hash") != b5_hash(b5_canon(snap)):
+                invalid("提案スナップショットの hash が一致しません")
+        if issue_form == "DETERMINED" and doc_type in (
+                "RENEWAL_NOTICE", "RENEWAL_NOTICE_LEASE") and \
+                values.get("snapshot") is not None:
+            invalid("確定発行に提案スナップショットは付けません")
+
+        def operation(db):
+            b6_subject_check(db, actor, doc_type,
+                             values.get("management_contract_id"),
+                             values.get("lease_id"))
+            recipient = ref_or_reject(
+                db, actor, "parties", int(values["recipient_party_id"]),
+                "recipient_party_id", "g105.b6.document.create")
+            existing = db.execute(
+                """SELECT * FROM document_instances WHERE tenant_id=?
+                   AND business_root_key=? AND document_type=?
+                   AND status IN ('DRAFT','ISSUED')""",
+                (TENANT_ID, root, doc_type)).fetchone()
+            if existing is not None:
+                view = b6_doc_view(db, existing)
+                view["idempotent"] = True
+                return view
+            content = {
+                "document_type": doc_type, "business_root_key": root,
+                "issue_form": issue_form,
+                "recipient_party_id": int(values["recipient_party_id"]),
+                "body": values.get("content") or {}}
+            if issue_form == "PROPOSED":
+                content["proposal_snapshot"] = values["snapshot"]
+                content["proposal_snapshot_hash"] = values[
+                    "snapshot_hash"]
+            row_id = b6_insert_instance(
+                db, actor, doc_type=doc_type, root=root,
+                management_contract_id=values.get(
+                    "management_contract_id"),
+                lease_id=values.get("lease_id"), recipient=recipient,
+                content=content)
+            audit105(db, actor, "g105.b6.document.create",
+                     "document_instances", row_id,
+                     ref=f"{doc_type}:{issue_form}")
+            return {"id": row_id}
+
+        return write(operation)
+
+    @router.get("/documents/{document_id}",
+                dependencies=[Depends(b6_read)])
+    def b6_get_document(document_id: int):
+        with connect() as db:
+            doc = get(db, "document_instances", document_id)
+            return b6_doc_view(db, doc)
+
+    @router.post("/documents/{document_id}/confirm")
+    def b6_confirm_document(document_id: int, payload: dict = None,
+                            actor=Depends(require_actor)):
+        _doc, required = b6_stage_gate(document_id, "confirm")
+        if required == "NONE" or not b6_stage_role_ok(required, actor):
+            raise HTTPException(
+                status_code=403,
+                detail="この段階の実行権限がありません（18.3 矩陣）")
+
+        def operation(db):
+            doc = get(db, "document_instances", document_id, lock=True)
+            if doc["status"] != "DRAFT":
+                conflict("DRAFT の文書のみ確認できます")
+            if int(doc["created_by"]) == actor.user_id:
+                reject_audit(actor, "g105.b6.document.confirm",
+                             "document_instances", document_id,
+                             "second-person confirmation must differ "
+                             "from the drafter")
+            update(db, actor, "document_instances", doc, dict(
+                approval_hash=b5_hash(
+                    f"{doc['content_hash']}:{actor.user_id}"),
+                second_confirmer_id=actor.user_id,
+                second_confirmed_at=datetime.utcnow()))
+            audit105(db, actor, "g105.b6.document.confirm",
+                     "document_instances", document_id)
+            return {"id": document_id, "status": "CONFIRMED"}
+
+        return write(operation)
+
+    @router.post("/documents/{document_id}/issue")
+    def b6_issue_document(document_id: int, payload: dict = None,
+                          actor=Depends(require_actor)):
+        _doc, required = b6_stage_gate(document_id, "issue")
+        if not b6_stage_role_ok(required, actor):
+            raise HTTPException(
+                status_code=403,
+                detail="この段階の実行権限がありません（18.3 矩陣）")
+
+        def operation(db):
+            doc = get(db, "document_instances", document_id, lock=True)
+            matrix = B6_DOCUMENT_MATRIX[doc["document_type"]]
+            if doc["status"] != "DRAFT":
+                conflict("DRAFT の文書のみ発行できます")
+            if matrix["confirm"] != "NONE" and \
+                    doc["second_confirmer_id"] is None:
+                # 18.3 DUNNING_DEMAND: the second confirmation is held
+                # by the issuing executive themself (発行者自身が確認を
+                # 兼ねる) - the issue act records the confirmation.
+                if doc["document_type"] == "DUNNING_DEMAND" and \
+                        matrix["confirm"] == matrix["issue"]:
+                    update(db, actor, "document_instances", doc, dict(
+                        second_confirmer_id=actor.user_id,
+                        second_confirmed_at=datetime.utcnow(),
+                        approval_hash=b5_hash(b5_canon({
+                            "document_id": int(doc["id"]),
+                            "content_hash": doc["content_hash"],
+                            "confirmer_id": actor.user_id}))))
+                    doc = get(db, "document_instances",
+                              int(doc["id"]), lock=True)
+                else:
+                    conflict("第二人確認済みの文書のみ発行できます")
+            if doc["document_type"] == "DEPOSIT_SETTLEMENT":
+                # LC-58 / PATCH-04-02 consumption: formal issuance is
+                # bound to a CONFIRMED settlement part (the B5-landed
+                # qualification); for a self-managed lease the
+                # document subject is the lease itself - no management
+                # contract or 03 source is ever fictionalised.
+                _tag, settlement_id, part_id = str(
+                    doc["business_root_key"]).split(":")
+                settlement = get(db, "deposit_settlements",
+                                 int(settlement_id))
+                part = get(db, "deposit_settlement_parts",
+                           int(part_id))
+                if int(part["settlement_id"]) != int(settlement_id):
+                    invalid("business_root_key の part が settlement "
+                            "に属していません（PATCH-04-02）")
+                if part["status"] != "CONFIRMED":
+                    invalid("敷金精算書の正式発行資格が成立して"
+                            "いません（part 未確定・PATCH-04-02）")
+                deposit = get(db, "deposits",
+                              int(settlement["deposit_id"]))
+                if doc["lease_id"] is not None and \
+                        int(doc["lease_id"]) != int(deposit["lease_id"]):
+                    invalid("文書の lease 主体が精算対象 lease と"
+                            "一致しません")
+            update(db, actor, "document_instances", doc, dict(
+                status="ISSUED", issued_by=actor.user_id,
+                issued_at=datetime.utcnow()))
+            audit105(db, actor, "g105.b6.document.issue",
+                     "document_instances", document_id)
+            return {"id": document_id, "status": "ISSUED"}
+
+        return write(operation)
+
+    @router.post("/documents/{document_id}/provide")
+    def b6_provide_document(document_id: int, payload: dict = None,
+                            actor=Depends(require_actor)):
+        _doc, required = b6_stage_gate(document_id, "provide")
+        if not b6_stage_role_ok(required, actor):
+            raise HTTPException(
+                status_code=403,
+                detail="この段階の実行権限がありません（18.3 矩陣）")
+        values = body_of(payload or {}, (
+            "method", "electronic_consent"),
+            required=("method",))
+        method = values["method"]
+        if method not in ("PAPER", "ELECTRONIC"):
+            invalid("method が正しくありません")
+
+        def operation(db):
+            doc = get(db, "document_instances", document_id, lock=True)
+            if doc["status"] != "ISSUED":
+                conflict("ISSUED の文書のみ提供開始できます")
+            consent_id = None
+            if method == "ELECTRONIC":
+                grant = db.execute(
+                    """SELECT g.consent_id FROM consent_grants g
+                       JOIN electronic_consents c
+                         ON c.tenant_id=g.tenant_id
+                        AND c.id=g.consent_id
+                       WHERE g.tenant_id=? AND g.document_type=?
+                         AND c.party_id=? AND c.status='ACTIVE'
+                         AND g.grant_status='ACTIVE'
+                       ORDER BY g.id DESC LIMIT 1""",
+                    (TENANT_ID, doc["document_type"],
+                     int(doc["recipient_party_id"]))).fetchone()
+                if grant is not None:
+                    consent_id = int(grant["consent_id"])
+                elif doc["legal_applicability"] == "STATUTORY":
+                    # LC-59: electronic provision never extends the
+                    # statutory consent scope.
+                    invalid("電子的提供は法定の承諾範囲を拡張しません"
+                            "（LC-59：承諾 grant が必要です）")
+            if doc["document_type"] in ("DUNNING_REMINDER",
+                                        "DUNNING_DEMAND"):
+                # LC-55: re-validate unpaid amount, recipient and
+                # stage immediately before provision starts.
+                case_id = int(str(doc["business_root_key"]).split(
+                    ":")[1])
+                case = get(db, "dunning_cases", case_id, lock=True)
+                charges = b6_case_charges(db, case)
+                view = b6_case_view(db, case)
+                if view["total_unpaid"] <= 0:
+                    conflict("提供開始直前の再校验で未清償額が消失して"
+                             "います。再生成が必要です（LC-55）")
+                recipient = get(db, "parties",
+                                int(doc["recipient_party_id"]))
+                content = doc["content_snapshot"]
+                if isinstance(content, str):
+                    content = json.loads(content) if content else {}
+                if int((content or {}).get("recipient_party_id") or 0) \
+                        != int(doc["recipient_party_id"]):
+                    conflict("提供開始直前の再校验で宛先が変化して"
+                             "います。再生成が必要です（LC-55）")
+                stages = [b6_stage_for(c, b6_jst_today())
+                          for c in charges
+                          if b5_charge_unpaid(db, c) > 0]
+                expected_type = "DUNNING_DEMAND" if any(
+                    s == 2 for s in stages) else "DUNNING_REMINDER"
+                if expected_type != doc["document_type"]:
+                    conflict("提供開始直前の再校验で段階が変化して"
+                             "います。再生成が必要です（LC-55）")
+            attempt_no = int(db.execute(
+                """SELECT COALESCE(MAX(attempt_no),0)+1 AS s
+                   FROM document_deliveries WHERE tenant_id=?
+                     AND instance_id=?""",
+                (TENANT_ID, document_id)).fetchone()["s"])
+            delivery_id = insert(db, actor, "document_deliveries",
+                                 dict(
+                                     instance_id=document_id,
+                                     attempt_no=attempt_no,
+                                     method=method,
+                                     destination_snapshot=b5_canon({
+                                         "recipient_party_id": int(
+                                             doc["recipient_party_id"])}),
+                                     package_hash=doc["package_hash"]
+                                     or doc["content_hash"],
+                                     consent_id=consent_id,
+                                     authorized_at=datetime.utcnow(),
+                                     method_type=method,
+                                     initiated_by=actor.user_id,
+                                     initiated_at=datetime.utcnow(),
+                                     channel=method,
+                                     execution_idempotency_key=(
+                                         f"b6-provide:{document_id}:"
+                                         f"{attempt_no}"),
+                                     status="INITIATED"))
+            audit105(db, actor, "g105.b6.document.provide",
+                     "document_instances", document_id,
+                     ref=f"method:{method} delivery:{delivery_id}")
+            return {"id": document_id, "delivery_id": delivery_id,
+                    "provision_started": True}
+
+        return write(operation)
+
+    # PATCH-04-06: renewal explanation mapping.
+    @router.post("/renewal-explanations", status_code=201)
+    def b6_create_renewal_explanation(payload: dict,
+                                      actor=Depends(manager)):
+        values = body_of(payload, (
+            "renewal_case_id", "branch", "recipient_party_id"),
+            required=("renewal_case_id", "branch",
+                      "recipient_party_id"))
+        if values["branch"] not in ("A", "B"):
+            invalid("更新説明は分支 A／B のみです。分支 C は更新手続に"
+                    "適用されません（PATCH-04-06）")
+
+        def operation(db):
+            case = ref_or_reject(db, actor, "renewal_cases",
+                                 int(values["renewal_case_id"]),
+                                 "renewal_case_id",
+                                 "g105.b6.renewal_explanation.create")
+            root = f"EXPL-RENEWAL:{values['renewal_case_id']}"
+            existing = db.execute(
+                """SELECT * FROM document_instances WHERE tenant_id=?
+                   AND business_root_key=? AND document_type=
+                   'EXPLANATION_INITIAL'""",
+                (TENANT_ID, root)).fetchone()
+            if existing is not None:
+                view = b6_doc_view(db, existing)
+                view["idempotent"] = True
+                return view
+            recipient = ref_or_reject(
+                db, actor, "parties",
+                int(values["recipient_party_id"]),
+                "recipient_party_id",
+                "g105.b6.renewal_explanation.create")
+            content = {
+                "document_type": "EXPLANATION_INITIAL",
+                "business_root_key": root, "issue_form": "DETERMINED",
+                "explanation_branch": values["branch"],
+                "explanation_scope": "FULL",
+                "recipient_party_id": int(values["recipient_party_id"])}
+            row_id = b6_insert_instance(
+                db, actor, doc_type="EXPLANATION_INITIAL", root=root,
+                management_contract_id=int(case["contract_id"]),
+                lease_id=None, recipient=recipient, content=content,
+                applicability_mode="FULL")
+            audit105(db, actor, "g105.b6.renewal_explanation.create",
+                     "document_instances", row_id, ref=root)
+            return {"id": row_id, "business_root_key": root}
+
+        return write(operation)
+    # -- 10 F-B5-5 / F-B5-6 two-stage refinement --------------------------
+    # Landing (acceptance 15.3-10): the B5 single-step entrances stay
+    # compatible; the refined two-stage entrances split the roles -
+    # resubmit draft = hq_finance, resubmit approval = executive;
+    # attempt-result verification = hq_finance, final confirmation =
+    # executive. The substantive guards are unchanged (no resubmit
+    # while UNKNOWN, not-debited bank evidence required, cap of 3
+    # resubmits plus an executive decision record).
+    def b6_last_attempt(db, refund_id):
+        return db.execute(
+            """SELECT * FROM deposit_refund_attempts
+               WHERE tenant_id=? AND deposit_refund_id=?
+               ORDER BY attempt_seq DESC LIMIT 1""",
+            (TENANT_ID, refund_id)).fetchone()
+
+    @router.post("/deposit-refunds/{refund_id}/resubmit-drafts",
+                 status_code=201)
+    def b6_resubmit_draft(refund_id: int, payload: dict,
+                          actor=Depends(hq)):
+        values = body_of(payload, (
+            "not_debited_evidence_ref", "executive_decision_ref"),
+            required=("not_debited_evidence_ref",))
+        _check_str(values["not_debited_evidence_ref"],
+                   "not_debited_evidence_ref", 191)
+
+        def operation(db):
+            if role_of(actor) != "hq_finance":
+                reject_audit(actor, "g105.b6.refund.resubmit_draft",
+                             "deposit_refunds", refund_id,
+                             "起票は hq_finance のみです（F-B5-5）")
+                raise HTTPException(
+                    403, "起票は hq_finance のみです（F-B5-5）")
+            refund = get(db, "deposit_refunds", refund_id, lock=True)
+            if refund["resubmit_draft_by"] is not None:
+                conflict("再提出の起票は既に存在します")
+            if refund["status"] == "UNKNOWN":
+                conflict("UNKNOWN の間は再送信しません。結果が確定"
+                         "してから再提出します（実質ガード不変）")
+            if refund["status"] != "OPEN":
+                conflict("再提出できる状態ではありません")
+            last = b6_last_attempt(db, refund_id)
+            if last is None or last["status"] != "FAILED" or \
+                    not last["not_debited_evidence_ref"]:
+                conflict("再試行は銀行証拠により未出金が確認できた"
+                         "場合に限ります（実質ガード不変）")
+            if int(refund["resubmit_count"]) >= 3 and \
+                    not values.get("executive_decision_ref"):
+                conflict("再提出上限 3 回に到達しました。executive "
+                         "の裁決記録が必要です（実質ガード不変）")
+            update(db, actor, "deposit_refunds", refund, dict(
+                resubmit_draft_by=actor.user_id,
+                resubmit_draft_evidence=values[
+                    "not_debited_evidence_ref"],
+                resubmit_draft_decision=values.get(
+                    "executive_decision_ref"),
+                resubmit_draft_at=datetime.utcnow()))
+            audit105(db, actor, "g105.b6.refund.resubmit_draft",
+                     "deposit_refunds", refund_id)
+            return {"id": refund_id, "stage": "DRAFTED"}
+
+        return write(operation)
+
+    @router.post("/deposit-refunds/{refund_id}/resubmit-approve")
+    def b6_resubmit_approve(refund_id: int, payload: dict = None,
+                            actor=Depends(executive)):
+        def operation(db):
+            refund = get(db, "deposit_refunds", refund_id, lock=True)
+            if refund["resubmit_draft_by"] is None:
+                conflict("起票（hq_finance）が先に必要です")
+            last = b6_last_attempt(db, refund_id)
+            seq = int(last["attempt_seq"]) + 1
+            outstanding = int(refund["amount"]) - int(
+                refund["settled_amount"])
+            attempt_id = insert_append(
+                db, actor, "deposit_refund_attempts", dict(
+                    deposit_refund_id=refund_id, attempt_seq=seq,
+                    executor_attempt_ref=(
+                        f"DEPOSIT_REFUND:{refund_id}:A{seq}"),
+                    submitted_at=datetime.utcnow(), channel="BANK",
+                    status="SUBMITTED", amount=outstanding,
+                    not_debited_evidence_ref=refund[
+                        "resubmit_draft_evidence"]))
+            b5_update(db, actor, "deposit_refunds", refund, dict(
+                status="INSTRUCTED",
+                resubmit_count=int(refund["resubmit_count"]) + 1,
+                resubmit_draft_by=None, resubmit_draft_evidence=None,
+                resubmit_draft_decision=None, resubmit_draft_at=None))
+            audit105(db, actor, "g105.b6.refund.resubmit_approve",
+                     "deposit_refunds", refund_id,
+                     ref=f"attempt:{attempt_id} seq:{seq}")
+            return {"id": refund_id, "attempt_id": attempt_id,
+                    "attempt_seq": seq, "stage": "APPROVED"}
+
+        return write(operation)
+
+    @router.post("/deposit-refund-attempts/{attempt_id}/result/verify")
+    def b6_attempt_result_verify(attempt_id: int, payload: dict,
+                                 actor=Depends(hq)):
+        values = body_of(payload, (
+            "result", "amount", "bank_evidence_ref",
+            "not_debited_evidence_ref"),
+            required=("result",))
+        if values["result"] not in ("CONFIRMED", "FAILED", "UNKNOWN"):
+            invalid("result が正しくありません（RETURNED は一段経路"
+                    "で処理します）")
+        if values["result"] == "CONFIRMED" and \
+                not values.get("bank_evidence_ref"):
+            invalid("銀行証拠参照が必須です")
+
+        def operation(db):
+            if role_of(actor) != "hq_finance":
+                reject_audit(actor, "g105.b6.refund.result_verify",
+                             "deposit_refund_attempts", attempt_id,
+                             "核実は hq_finance のみです（F-B5-6）")
+                raise HTTPException(
+                    403, "核実は hq_finance のみです（F-B5-6）")
+            attempt = get(db, "deposit_refund_attempts", attempt_id,
+                          lock=True)
+            if attempt["status"] != "SUBMITTED":
+                conflict("SUBMITTED の試行のみ核実できます")
+            if attempt["pending_result"] is not None:
+                conflict("既に核実済みです")
+            updates = dict(
+                pending_result=values["result"],
+                pending_amount=values.get("amount"),
+                pending_evidence=values.get("bank_evidence_ref"),
+                verified_by=actor.user_id)
+            if values["result"] == "FAILED" and \
+                    values.get("not_debited_evidence_ref"):
+                updates["not_debited_evidence_ref"] = values[
+                    "not_debited_evidence_ref"]
+            update(db, actor, "deposit_refund_attempts", attempt,
+                   updates)
+            audit105(db, actor, "g105.b6.refund_attempt.verify",
+                     "deposit_refund_attempts", attempt_id)
+            return {"id": attempt_id, "stage": "VERIFIED"}
+
+        return write(operation)
+
+    @router.post("/deposit-refund-attempts/{attempt_id}/result/confirm")
+    def b6_attempt_result_confirm(attempt_id: int, payload: dict = None,
+                                  actor=Depends(executive)):
+        def operation(db):
+            attempt = get(db, "deposit_refund_attempts", attempt_id,
+                          lock=True)
+            if attempt["pending_result"] is None:
+                conflict("核実（hq_finance）が先に必要です")
+            refund = get(db, "deposit_refunds",
+                         int(attempt["deposit_refund_id"]), lock=True)
+            settlement = get(db, "deposit_settlements",
+                             int(refund["settlement_id"]), lock=True)
+            deposit = get(db, "deposits", int(refund["deposit_id"]),
+                          lock=True)
+            result = attempt["pending_result"]
+            amount = int(attempt["pending_amount"] or 0)
+            if result == "CONFIRMED":
+                evidence = attempt["pending_evidence"]
+                if not evidence:
+                    invalid("銀行証拠参照が必須です")
+                clash = db.execute(
+                    """SELECT id FROM deposit_refund_attempts
+                       WHERE tenant_id=? AND bank_evidence_ref=?
+                         AND id<>?""",
+                    (TENANT_ID, evidence, attempt_id)).fetchone()
+                if clash is not None:
+                    conflict("銀行証拠は 1 件の attempt にのみ帰属"
+                             "させます（使い回し禁止）")
+                if amount <= 0 or amount > int(attempt["amount"]):
+                    invalid("確定額は試行額の範囲内です")
+                db.execute(
+                    """UPDATE deposit_refund_attempts SET
+                       status='CONFIRMED', bank_evidence_ref=?,
+                       pending_result=NULL, pending_amount=NULL,
+                       pending_evidence=NULL, verified_by=NULL
+                       WHERE tenant_id=? AND id=?""",
+                    (evidence, TENANT_ID, attempt_id))
+                if refund["custodian_type"] == "MANAGER":
+                    db.execute(
+                        """UPDATE deposits SET refunded_amount=
+                           refunded_amount+? WHERE tenant_id=?
+                             AND id=?""",
+                        (amount, TENANT_ID, deposit["id"]))
+                settled = int(refund["settled_amount"]) + amount
+                new_status = "CONFIRMED" if settled >= int(
+                    refund["amount"]) else "PARTIALLY_SETTLED"
+                b5_update(db, actor, "deposit_refunds", refund, dict(
+                    status=new_status, settled_amount=settled,
+                    bank_evidence_ref=evidence))
+                if new_status == "CONFIRMED":
+                    b5_update(db, actor, "deposit_settlements",
+                              settlement,
+                              dict(actual_completed_at=datetime
+                                   .utcnow()))
+                audit105(db, actor, "g105.b6.refund_attempt.confirm",
+                         "deposit_refund_attempts", attempt_id,
+                         ref=f"CONFIRMED:{amount}")
+                return {"id": attempt_id, "result": "CONFIRMED",
+                        "refund_status": new_status,
+                        "settled_amount": settled}
+            db.execute(
+                """UPDATE deposit_refund_attempts SET status=?,
+                   pending_result=NULL, pending_amount=NULL,
+                   pending_evidence=NULL, verified_by=NULL
+                   WHERE tenant_id=? AND id=?""",
+                (result, TENANT_ID, attempt_id))
+            if result == "UNKNOWN":
+                b5_update(db, actor, "deposit_refunds", refund, dict(
+                    status="UNKNOWN"))
+            elif result == "FAILED":
+                b5_update(db, actor, "deposit_refunds", refund, dict(
+                    status="OPEN"))
+            audit105(db, actor, "g105.b6.refund_attempt.confirm",
+                     "deposit_refund_attempts", attempt_id,
+                     ref=f"result:{result}")
+            return {"id": attempt_id, "result": result}
+
+        return write(operation)
+
+    # -- 10 permission matrix: full 15 integration ------------------------
+    B6_PERMISSION_ROWS = [
+        {"endpoint": "POST /g105/dunning/extract", "role": "manager"},
+        {"endpoint": "POST /g105/dunning-cases/{id}/contact-hold",
+         "role": "manager"},
+        {"endpoint": "POST /g105/dunning-cases/{id}/promises",
+         "role": "manager"},
+        {"endpoint": "POST /g105/inspection-plans", "role": "manager"},
+        {"endpoint": "POST /g105/insurance-policies", "role": "manager"},
+        {"endpoint": "POST /g105/vacancy-listings", "role": "manager"},
+        {"endpoint": "POST /g105/work-order-records", "role": "manager"},
+        {"endpoint": "POST /g105/documents (draft)",
+         "role": "hq_finance"},
+        {"endpoint": "POST /g105/documents/{id}/confirm (DEPOSIT_"
+                    "SETTLEMENT)", "role": "executive != drafter"},
+        {"endpoint": "POST /g105/documents/{id}/issue (DUNNING_DEMAND)",
+         "role": "executive"},
+        {"endpoint": "POST /g105/documents/{id}/provide (DEPOSIT_"
+                    "SETTLEMENT)", "role": "hq_finance"},
+        {"endpoint": "POST /g105/documents/{id}/provide (DUNNING_"
+                    "REMINDER)", "role": "manager"},
+        {"endpoint": "POST /g105/documents/{id}/provide (DUNNING_"
+                    "DEMAND)", "role": "executive"},
+        {"endpoint": "POST /g105/deposit-refunds/{id}/resubmit-drafts",
+         "role": "hq_finance"},
+        {"endpoint": "POST /g105/deposit-refunds/{id}/resubmit-approve",
+         "role": "executive"},
+        {"endpoint": "POST /g105/deposit-refund-attempts/{id}/result/"
+                    "verify", "role": "hq_finance"},
+        {"endpoint": "POST /g105/deposit-refund-attempts/{id}/result/"
+                    "confirm", "role": "executive"},
+        {"endpoint": "GET /g105/* (reads)", "role": "executive/hq_finance/manager (b6_read)"},
+    ]
+
+    @router.get("/permission-matrix", dependencies=[Depends(b6_read)])
+    def b6_permission_matrix():
+        return {"batch": "G1-05 B6",
+                "rows": B6_PERMISSION_ROWS,
+                "document_matrix": B6_DOCUMENT_MATRIX,
+                "display_labels": B6_LABELS,
+                "criteria_value_domains": {
+                    k: sorted(v["values"]) for k, v in
+                    B6_CRITERIA.items()}}
+
     app.include_router(router)

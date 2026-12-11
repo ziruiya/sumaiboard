@@ -201,15 +201,15 @@ for table in ("personal_guarantee_terms", "guarantee_fee_facts",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-h.check("B4-SCHEMA migrations registry is {1..24}",
-        versions == ",".join(str(i) for i in range(1, 25)), versions)
+h.check("B4-SCHEMA migrations registry is {1..25}",
+        versions == ",".join(str(i) for i in range(1, 26)), versions)
 total_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     # sc_m05_probe: scratch table of test_g104_schema on shared
     # regression stacks (excluded the same way as in the B1 suite).
     "AND TABLE_NAME<>'sc_m05_probe'")
-h.check("B4-SCHEMA table count 212", total_tables == "212",
+h.check("B4-SCHEMA table count 223", total_tables == "223",
         total_tables)
 
 # --------------------------------------- 1. state machine additions

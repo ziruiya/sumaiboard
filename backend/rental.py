@@ -789,7 +789,8 @@ TABLE_DEFINITIONS = {
         legal_class VARCHAR(32) NOT NULL, legal_applicability VARCHAR(24) NOT NULL,
         applicability_mode VARCHAR(8) NULL,
         intake_kind VARCHAR(24) NOT NULL DEFAULT 'NORMAL',
-        template_version_id BIGINT NOT NULL, management_contract_id BIGINT NOT NULL,
+        template_version_id BIGINT NOT NULL, management_contract_id BIGINT NULL,
+        lease_id BIGINT NULL,
         recipient_party_id BIGINT NOT NULL, subject_refs JSON NOT NULL,
         business_root_key VARCHAR(191) NOT NULL, revision_no INT NOT NULL DEFAULT 1,
         supersedes_instance_id BIGINT NULL, content_snapshot JSON NOT NULL,
@@ -801,7 +802,9 @@ TABLE_DEFINITIONS = {
         second_confirmer_id INT NULL, second_confirmed_at DATETIME(6) NULL,
         void_reason TEXT NULL, voided_by INT NULL, voided_at DATETIME(6) NULL,
         UNIQUE (tenant_id, doc_number),
-        UNIQUE (tenant_id, business_root_key, revision_no)
+        UNIQUE (tenant_id, business_root_key, revision_no),
+        CONSTRAINT ck_di_subject_xor CHECK
+            ((management_contract_id IS NOT NULL) + (lease_id IS NOT NULL) = 1)
     """,
     "document_deliveries": """
         instance_id BIGINT NOT NULL, attempt_no INT NOT NULL,
@@ -1640,10 +1643,218 @@ TABLE_DEFINITIONS = {
         CONSTRAINT ck_rc_basis CHECK
             (basis_kind IN ('AGREEMENT_EVENT','LEGAL_DETERMINATION'))
     """,
+
+    # ---- G1-05 B6: dunning / operations / document enablement (v25) ----
+    "dunning_cases": """
+        lease_id BIGINT NULL, debtor_party_id BIGINT NOT NULL,
+        debtor_snapshot JSON NOT NULL,
+        creditor_party_id BIGINT NOT NULL,
+        creditor_source VARCHAR(32) NOT NULL,
+        legal_recovery_qualification VARCHAR(40) NOT NULL DEFAULT 'STANDARD',
+        status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+        total_unpaid BIGINT NOT NULL DEFAULT 0,
+        stage VARCHAR(24) NULL,
+        extraction_snapshot JSON NULL,
+        closed_at DATETIME(6) NULL, closure_history JSON NULL,
+        contact_hold_claim_ref VARCHAR(191) NULL,
+        contact_hold_reason VARCHAR(255) NULL,
+        contact_hold_until DATE NULL, contact_hold_set_by INT NULL,
+        active_identity VARCHAR(191) GENERATED ALWAYS AS
+            (CASE WHEN status = 'OPEN' THEN CONCAT(debtor_party_id, ':',
+             creditor_party_id, ':', creditor_source, ':',
+             legal_recovery_qualification, ':', lease_id) END) STORED,
+        UNIQUE (tenant_id, active_identity),
+        CONSTRAINT ck_dc_creditor_source CHECK
+            (creditor_source IN ('ORIGINAL_LANDLORD','MANAGEMENT_COMPANY',
+             'GUARANTEE_FEE_ORIGINAL','SUBROGATION_SUCCESSOR')),
+        CONSTRAINT ck_dc_status CHECK (status IN ('OPEN','CLOSED')),
+        INDEX (tenant_id, lease_id)
+    """,
+    "dunning_contacts": """
+        case_id BIGINT NOT NULL, contact_seq INT NOT NULL,
+        contact_kind VARCHAR(24) NOT NULL,
+        contacted_at DATETIME(6) NULL, handler_user_id INT NULL,
+        promise_amount BIGINT NULL, promise_date DATE NULL,
+        charge_ids JSON NULL, note TEXT NULL,
+        reason VARCHAR(255) NULL, supersedes_contact_id BIGINT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, case_id, contact_seq),
+        CONSTRAINT ck_dct_kind CHECK
+            (contact_kind IN ('CONTACT','PROMISE','PROMISE_CORRECTION',
+             'PROMISE_WITHDRAWAL','CONTACT_HOLD','CONTACT_HOLD_RELEASE'))
+    """,
+    "dunning_promise_allocations": """
+        contact_id BIGINT NOT NULL, charge_id BIGINT NOT NULL,
+        allocation_seq INT NOT NULL DEFAULT 1,
+        allocated_amount BIGINT NOT NULL,
+        evidence_ref VARCHAR(191) NOT NULL,
+        record_kind VARCHAR(16) NOT NULL DEFAULT 'ORIGINAL',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, contact_id, charge_id, allocation_seq),
+        CONSTRAINT ck_dpa_kind CHECK
+            (record_kind IN ('ORIGINAL','REDISTRIBUTION'))
+    """,
+    "inspection_plans": """
+        plan_key VARCHAR(120) NOT NULL,
+        target_type VARCHAR(16) NOT NULL, target_id BIGINT NOT NULL,
+        inspection_kind VARCHAR(40) NOT NULL,
+        interval_months INT NOT NULL, anchor_date DATE NOT NULL,
+        lead_days INT NOT NULL DEFAULT 30,
+        valid_from DATE NULL, valid_to DATE NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        deactivated_reason VARCHAR(255) NULL,
+        deactivated_at DATETIME(6) NULL, next_due_cache DATE NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, plan_key),
+        CONSTRAINT ck_ip_target CHECK (target_type IN ('BUILDING','UNIT')),
+        CONSTRAINT ck_ip_status CHECK (status IN ('ACTIVE','DEACTIVATED')),
+        CONSTRAINT ck_ip_interval CHECK (interval_months > 0),
+        INDEX (tenant_id, target_type, target_id)
+    """,
+    "inspection_occurrences": """
+        plan_id BIGINT NOT NULL, due_period_seq INT NOT NULL,
+        due_date DATE NOT NULL, due_period VARCHAR(40) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        completed_date DATE NULL, completed_by INT NULL,
+        result VARCHAR(40) NULL, evidence_ref VARCHAR(191) NULL,
+        correction_history JSON NULL,
+        supersedes_occurrence_id BIGINT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, plan_id, due_period_seq),
+        UNIQUE (tenant_id, plan_id, due_period),
+        CONSTRAINT ck_io_status CHECK
+            (status IN ('PENDING','COMPLETED','CORRECTED'))
+    """,
+    "inspection_reminder_deliveries": """
+        plan_id BIGINT NOT NULL, occurrence_id BIGINT NULL,
+        due_period_seq INT NOT NULL,
+        recipient_user_id INT NULL, recipient_label VARCHAR(120) NULL,
+        assignment_generation INT NOT NULL DEFAULT 1,
+        status VARCHAR(16) NOT NULL DEFAULT 'SENT',
+        reminder_kind VARCHAR(24) NOT NULL DEFAULT 'DUE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, plan_id, due_period_seq, recipient_user_id,
+                assignment_generation, status),
+        CONSTRAINT ck_ird_status CHECK (status IN ('SENT','SUPERSEDED')),
+        CONSTRAINT ck_ird_kind CHECK
+            (reminder_kind IN ('LEAD','DUE','OVERDUE'))
+    """,
+    "insurance_policies": """
+        policy_key VARCHAR(120) NOT NULL,
+        target_kind VARCHAR(16) NOT NULL,
+        building_id BIGINT NULL, unit_id BIGINT NULL, lease_id BIGINT NULL,
+        insurer VARCHAR(120) NOT NULL, policy_number VARCHAR(120) NOT NULL,
+        insurance_kind VARCHAR(40) NOT NULL,
+        policyholder_party_id BIGINT NULL,
+        insured_subject VARCHAR(255) NULL,
+        premium_amount BIGINT NULL, premium_expense_ref VARCHAR(191) NULL,
+        start_date DATE NOT NULL, end_date DATE NOT NULL,
+        evidence_ref VARCHAR(191) NULL,
+        cancelled_on DATE NULL, lapse_reason VARCHAR(255) NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, insurer, policy_number),
+        UNIQUE (tenant_id, policy_key),
+        CONSTRAINT ck_ins_target CHECK
+            ((building_id IS NOT NULL) + (unit_id IS NOT NULL)
+             + (lease_id IS NOT NULL) = 1),
+        CONSTRAINT ck_ins_target_kind CHECK
+            (target_kind IN ('BUILDING','UNIT','LEASE')),
+        CONSTRAINT ck_ins_dates CHECK (end_date >= start_date)
+    """,
+    "vacancy_listings": """
+        unit_id BIGINT NOT NULL,
+        listing_status VARCHAR(16) NOT NULL DEFAULT 'NOT_LISTED',
+        asking_rent BIGINT NULL, available_from DATE NULL,
+        reserved_until DATETIME(6) NULL, reserved_by INT NULL,
+        reserve_reason VARCHAR(255) NULL,
+        drawing_file_id BIGINT NULL, snapshot JSON NULL,
+        snapshot_hash CHAR(64) NULL, snapshot_seq INT NOT NULL DEFAULT 0,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, unit_id),
+        CONSTRAINT ck_vl_status CHECK
+            (listing_status IN ('NOT_LISTED','LISTED','RESERVED','SUSPENDED'))
+    """,
+    "work_order_records": """
+        expense_item_id BIGINT NOT NULL, order_seq INT NOT NULL,
+        expense_category_code VARCHAR(32) NOT NULL,
+        mirror_work_order_id BIGINT NULL,
+        contractor_party_id BIGINT NULL,
+        order_amount BIGINT NOT NULL, estimate_ref VARCHAR(191) NULL,
+        ordered_date DATE NULL, period_from DATE NULL, period_to DATE NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'ORDERED',
+        idempotency_key VARCHAR(160) NOT NULL,
+        paid_amount BIGINT NOT NULL DEFAULT 0,
+        approved_unpaid_amount BIGINT NOT NULL DEFAULT 0,
+        inflight_amount BIGINT NOT NULL DEFAULT 0,
+        payment_hold_reason VARCHAR(255) NULL,
+        scope_units INT NOT NULL DEFAULT 10000,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, expense_item_id, order_seq),
+        UNIQUE (tenant_id, idempotency_key),
+        UNIQUE (tenant_id, mirror_work_order_id),
+        CONSTRAINT ck_wor_status CHECK
+            (status IN ('ORDERED','IN_PROGRESS','PARTIALLY_COMPLETED',
+             'COMPLETED','ACCEPTANCE_FAILED','REWORK','CANCELLED')),
+        CONSTRAINT ck_wor_category CHECK
+            (expense_category_code IN ('REPAIR','RESTORATION',
+             'EQUIPMENT_REPLACEMENT','OTHER_WORK'))
+    """,
+    "work_order_acceptances": """
+        record_id BIGINT NOT NULL, acceptance_seq INT NOT NULL,
+        scope_start_bp INT NOT NULL, scope_end_bp INT NOT NULL,
+        result VARCHAR(16) NOT NULL, amount BIGINT NOT NULL,
+        evidence_ref VARCHAR(191) NULL,
+        accepted_by INT NULL, accepted_at DATETIME(6) NULL,
+        record_kind VARCHAR(16) NOT NULL DEFAULT 'NORMAL',
+        cancels_acceptance_seq INT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, record_id, acceptance_seq),
+        CONSTRAINT ck_woa_result CHECK (result IN ('PASSED','FAILED')),
+        CONSTRAINT ck_woa_scope CHECK
+            (scope_start_bp >= 0 AND scope_end_bp <= 10000
+             AND scope_end_bp > scope_start_bp),
+        CONSTRAINT ck_woa_kind CHECK
+            (record_kind IN ('NORMAL','CORRECTION'))
+    """,
+    "work_order_changes": """
+        record_id BIGINT NOT NULL, change_seq INT NOT NULL,
+        change_kind VARCHAR(16) NOT NULL,
+        before_ref JSON NULL, after_ref JSON NULL,
+        confirmed_by INT NULL, reason VARCHAR(255) NULL,
+        evidence_ref VARCHAR(191) NULL, fund_state_check JSON NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, record_id, change_seq),
+        CONSTRAINT ck_woc_kind CHECK (change_kind IN ('AMEND','CANCEL'))
+    """,
 }
 
 RELATIONSHIPS = {
     "lifecycle_events": {"evidence_file_id": "stored_files"},
+    "dunning_cases": {
+        "lease_id": "leases", "debtor_party_id": "parties",
+        "creditor_party_id": "parties",
+    },
+    "dunning_contacts": {"case_id": "dunning_cases"},
+    "dunning_promise_allocations": {
+        "contact_id": "dunning_contacts", "charge_id": "rent_charges",
+    },
+    "inspection_occurrences": {"plan_id": "inspection_plans"},
+    "inspection_reminder_deliveries": {
+        "plan_id": "inspection_plans",
+        "occurrence_id": "inspection_occurrences",
+    },
+    "insurance_policies": {
+        "building_id": "buildings", "unit_id": "units",
+        "lease_id": "leases", "policyholder_party_id": "parties",
+    },
+    "vacancy_listings": {"unit_id": "units"},
+    "work_order_records": {
+        "expense_item_id": "expense_items",
+        "contractor_party_id": "parties",
+        "mirror_work_order_id": "work_orders",
+    },
+    "work_order_acceptances": {"record_id": "work_order_records"},
+    "work_order_changes": {"record_id": "work_order_records"},
     "succession_mappings": {
         "contract_id": "management_contracts",
         "predecessor_party_id": "parties", "successor_party_id": "parties",
@@ -3483,7 +3694,8 @@ G104_TABLE_COLUMNS = {
     "document_instances": _G104_BASE_COLUMNS + (
         "doc_number", "document_type", "legal_class", "legal_applicability",
         "applicability_mode", "intake_kind", "template_version_id",
-        "management_contract_id", "recipient_party_id", "subject_refs",
+        "management_contract_id", "lease_id", "recipient_party_id",
+        "subject_refs",
         "business_root_key", "revision_no", "supersedes_instance_id",
         "content_snapshot", "content_hash", "approval_hash",
         "package_manifest", "package_hash", "source_fact_type",
@@ -5070,6 +5282,175 @@ def verify_g105_b5_schema(db):
 
 
 
+G105_B6_NEW_TABLES = (
+    "dunning_cases", "dunning_contacts", "dunning_promise_allocations",
+    "inspection_plans", "inspection_occurrences",
+    "inspection_reminder_deliveries", "insurance_policies",
+    "vacancy_listings", "work_order_records", "work_order_acceptances",
+    "work_order_changes",
+)
+
+G105_B6_EXTRA_COLUMNS = {
+    "deposit_refunds": [
+        ("resubmit_draft_by", "resubmit_draft_by BIGINT NULL"),
+        ("resubmit_draft_evidence",
+         "resubmit_draft_evidence VARCHAR(255) NULL"),
+        ("resubmit_draft_at", "resubmit_draft_at DATETIME NULL"),
+        ("resubmit_draft_decision",
+         "resubmit_draft_decision VARCHAR(191) NULL"),
+    ],
+    "deposit_refund_attempts": [
+        ("pending_result", "pending_result VARCHAR(32) NULL"),
+        ("pending_amount", "pending_amount BIGINT NULL"),
+        ("pending_evidence", "pending_evidence VARCHAR(255) NULL"),
+        ("verified_by", "verified_by BIGINT NULL"),
+    ],
+    "inspection_occurrences": [
+        ("correction_history", "correction_history JSON NULL"),
+    ],
+}
+
+
+G105_B6_COLUMN_SPECS = (
+    ("dunning_cases", "debtor_party_id", "bigint", "NO"),
+    ("dunning_cases", "creditor_source", "varchar(32)", "NO"),
+    ("dunning_cases", "active_identity", "varchar(191)", "YES"),
+    ("dunning_contacts", "case_id", "bigint", "NO"),
+    ("dunning_promise_allocations", "evidence_ref", "varchar(191)", "NO"),
+    ("inspection_plans", "anchor_date", "date", "NO"),
+    ("inspection_occurrences", "due_period", "varchar(40)", "NO"),
+    ("inspection_occurrences", "evidence_ref", "varchar(191)", "YES"),
+    ("inspection_reminder_deliveries", "assignment_generation", "int", "NO"),
+    ("insurance_policies", "insurer", "varchar(120)", "NO"),
+    ("insurance_policies", "policy_number", "varchar(120)", "NO"),
+    ("insurance_policies", "evidence_ref", "varchar(191)", "YES"),
+    ("vacancy_listings", "unit_id", "bigint", "NO"),
+    ("vacancy_listings", "drawing_file_id", "bigint", "YES"),
+    ("work_order_records", "expense_item_id", "bigint", "NO"),
+    ("work_order_records", "order_seq", "int", "NO"),
+    ("work_order_records", "mirror_work_order_id", "bigint", "YES"),
+    ("work_order_acceptances", "evidence_ref", "varchar(191)", "YES"),
+    ("work_order_changes", "evidence_ref", "varchar(191)", "YES"),
+    ("document_instances", "lease_id", "bigint", "YES"),
+    ("document_instances", "management_contract_id", "bigint", "YES"),
+    ("deposit_refunds", "resubmit_draft_by", "bigint", "YES"),
+    ("deposit_refunds", "resubmit_draft_evidence", "varchar(255)",
+     "YES"),
+    ("deposit_refunds", "resubmit_draft_at", "datetime", "YES"),
+    ("deposit_refunds", "resubmit_draft_decision", "varchar(191)",
+     "YES"),
+    ("deposit_refund_attempts", "pending_result", "varchar(32)", "YES"),
+    ("deposit_refund_attempts", "pending_amount", "bigint", "YES"),
+    ("deposit_refund_attempts", "pending_evidence", "varchar(255)",
+     "YES"),
+    ("deposit_refund_attempts", "verified_by", "bigint", "YES"),
+    ("inspection_occurrences", "correction_history", "json", "YES"),
+)
+
+G105_B6_NAMED_CHECKS = (
+    ("dunning_cases", "ck_dc_creditor_source"),
+    ("dunning_cases", "ck_dc_status"),
+    ("dunning_contacts", "ck_dct_kind"),
+    ("dunning_promise_allocations", "ck_dpa_kind"),
+    ("inspection_plans", "ck_ip_target"),
+    ("inspection_plans", "ck_ip_status"),
+    ("inspection_plans", "ck_ip_interval"),
+    ("inspection_occurrences", "ck_io_status"),
+    ("inspection_reminder_deliveries", "ck_ird_status"),
+    ("inspection_reminder_deliveries", "ck_ird_kind"),
+    ("insurance_policies", "ck_ins_target"),
+    ("insurance_policies", "ck_ins_target_kind"),
+    ("insurance_policies", "ck_ins_dates"),
+    ("vacancy_listings", "ck_vl_status"),
+    ("work_order_records", "ck_wor_status"),
+    ("work_order_records", "ck_wor_category"),
+    ("work_order_acceptances", "ck_woa_result"),
+    ("work_order_acceptances", "ck_woa_scope"),
+    ("work_order_acceptances", "ck_woa_kind"),
+    ("work_order_changes", "ck_woc_kind"),
+    ("document_instances", "ck_di_subject_xor"),
+)
+
+G105_B6_UNIQUES = (
+    ("dunning_cases", ("tenant_id", "active_identity")),
+    ("dunning_contacts", ("tenant_id", "case_id", "contact_seq")),
+    ("dunning_promise_allocations",
+     ("tenant_id", "contact_id", "charge_id", "allocation_seq")),
+    ("inspection_plans", ("tenant_id", "plan_key")),
+    ("inspection_occurrences", ("tenant_id", "plan_id", "due_period_seq")),
+    ("inspection_occurrences", ("tenant_id", "plan_id", "due_period")),
+    ("inspection_reminder_deliveries",
+     ("tenant_id", "plan_id", "due_period_seq", "recipient_user_id",
+      "assignment_generation", "status")),
+    ("insurance_policies", ("tenant_id", "insurer", "policy_number")),
+    ("vacancy_listings", ("tenant_id", "unit_id")),
+    ("work_order_records", ("tenant_id", "expense_item_id", "order_seq")),
+    ("work_order_records", ("tenant_id", "idempotency_key")),
+    ("work_order_records", ("tenant_id", "mirror_work_order_id")),
+    ("work_order_acceptances",
+     ("tenant_id", "record_id", "acceptance_seq")),
+    ("work_order_changes", ("tenant_id", "record_id", "change_seq")),
+)
+
+
+def _g105_b6_extra_columns(db) -> None:
+    for table, columns in G105_B6_EXTRA_COLUMNS.items():
+        for _name, ddl in columns:
+            _g102_add_column(db, table, _name, ddl)
+
+
+def add_g105_b6_schema(db):
+    """G1-05 B6 migration v25: the eleven dunning / operations tables
+    (spec 12 / 13.1-13.4, 18.4) plus the PATCH-04-01 document subject
+    dichotomy on document_instances (lease_id added, management
+    contract id relaxed to NULLable, XOR CHECK; existing rows all carry
+    a management contract and keep it)."""
+    for table in G105_B6_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g105_b6_extra_columns(db)
+    _g102_add_column(db, "document_instances", "lease_id",
+                     "lease_id BIGINT NULL")
+    column = _g102_column_type(db, "document_instances",
+                               "management_contract_id")
+    if column is not None and column["IS_NULLABLE"] == "NO":
+        db.execute(
+            "ALTER TABLE document_instances MODIFY COLUMN "
+            "management_contract_id BIGINT NULL")
+    if not _g105_check_exists(db, "document_instances",
+                              "ck_di_subject_xor"):
+        db.execute(
+            "ALTER TABLE document_instances ADD CONSTRAINT "
+            "ck_di_subject_xor CHECK ((management_contract_id "
+            "IS NOT NULL) + (lease_id IS NOT NULL) = 1)")
+
+
+def verify_g105_b6_schema(db):
+    """Startup gate for the G1-05 B6 v25 objects: exact column types,
+    business-key UNIQUEs and named CHECKs are all verified (T-2)."""
+    prefix = "G1-05 B6 migration v25 blocked: "
+    missing = []
+    for table in G105_B6_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G105_B6_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G105_B6_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G105_B6_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -5099,7 +5480,8 @@ def ensure_rental_schema(db):
                              (21, add_g105_b2_schema),
                              (22, add_g105_b3_schema),
                              (23, add_g105_b4_schema),
-                             (24, add_g105_b5_schema)):
+                             (24, add_g105_b5_schema),
+                             (25, add_g105_b6_schema)):
         if version in applied:
             continue
         if migrate:
@@ -5119,6 +5501,7 @@ def ensure_rental_schema(db):
     verify_g103_b3_schema(db)
     verify_g103_b4_schema(db)
     verify_g105_b5_schema(db)
+    verify_g105_b6_schema(db)
     verify_g103_rw3_schema(db)
     verify_g103_rw4_schema(db)
     verify_g103_rw5_schema(db)
