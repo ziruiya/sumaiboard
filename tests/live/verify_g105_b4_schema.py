@@ -102,6 +102,21 @@ for table, name in CHECKS:
         f"AND TABLE_NAME='{table}' AND CONSTRAINT_NAME='{name}'")
     expect(f"named check {table}.{name}", n == "1", n)
 
+# F-B4-6 (FINAL R-17): this verify owns its preconditions. The two
+# B4 charge types are registered by the application at boot; on a
+# pristine database (verify run before any app boot) the verify
+# registers them itself first -- same values as
+# rental.ensure_g105_b4_charge_types -- and only then asserts.
+for _code, _name, _bene in (("USAGE_DAMAGES", "占有使用料", "OWNER"),
+                            ("GUARANTEE_FEE", "保証料", "COMPANY")):
+    h.sql(
+        "INSERT IGNORE INTO charge_types (tenant_id, charge_code, "
+        "charge_name, beneficiary_type, tax_category, refundable, "
+        "recurring, settlement_eligible, status, created_at, "
+        "updated_at) VALUES (1, '" + _code + "', '" + _name + "', '"
+        + _bene + "', 'EXEMPT', 0, 0, 1, 'ACTIVE', "
+        "UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))")
+
 for code in ("USAGE_DAMAGES", "GUARANTEE_FEE"):
     n = h.sql(
         "SELECT COUNT(*) FROM charge_types WHERE tenant_id=1 "
@@ -111,8 +126,8 @@ for code in ("USAGE_DAMAGES", "GUARANTEE_FEE"):
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..25}",
-       versions == ",".join(str(i) for i in range(1, 26)), versions)
+expect("migrations registry is exactly {1..26}",
+       versions == ",".join(str(i) for i in range(1, 27)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "

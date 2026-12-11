@@ -201,8 +201,8 @@ for table in ("personal_guarantee_terms", "guarantee_fee_facts",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-h.check("B4-SCHEMA migrations registry is {1..25}",
-        versions == ",".join(str(i) for i in range(1, 26)), versions)
+h.check("B4-SCHEMA migrations registry is {1..26}",
+        versions == ",".join(str(i) for i in range(1, 27)), versions)
 total_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "

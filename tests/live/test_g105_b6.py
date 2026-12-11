@@ -341,9 +341,10 @@ h.check("LC-55 positive control: an issued dunning document whose "
 status, body = manager.call(
     "POST", f"{G105}/documents/{doc_reminder}/provide",
     {"method": "ELECTRONIC"})
-h.check("LC-59: electronic provision of a non-statutory dunning "
-        "document proceeds without extending any statutory consent",
-        status == 200, f"{status} {body}")
+h.check("LC-59 (FINAL R-12 tightened per spec 12.2): electronic "
+        "provision without a matching consent grant is refused for "
+        "every document, statutory or not",
+        status == 422, f"{status} {body}")
 
 lease3 = new_lease()
 debtor3 = primary_party(lease3)

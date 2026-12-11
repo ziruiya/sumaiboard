@@ -27,6 +27,7 @@ exec1 = h.guest()            # user 4, executive
 exec2, _ = h.ex02_client()   # second executive
 manager = h.demo(2)          # user 2, manager
 hq = exec1                   # executive also carries hq_finance flows
+hqfin = h.demo(3)            # user 3, hq_finance (FINAL R-1 drafter)
 
 CONTRACT_ID = 2              # seeded ACTIVE management contract
 PARTY_ID = 2                 # seeded owner party
@@ -116,7 +117,7 @@ for table in ("termination_cases", "termination_case_items",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-h.check("B3-SCHEMA migrations include 25", versions.endswith(",25"),
+h.check("B3-SCHEMA migrations include 26", versions.endswith(",26"),
         versions)
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
@@ -571,11 +572,22 @@ h.check("LC-53 late fact of the old process reopens the OLD case as "
 kc_contract = h.clone_contract("b3kc")
 stl_kc = make_settlement(kc_contract, "2027-02-01", kind="REGULAR",
                          status="FINALIZED", created_by=2)
-s, kc = exec1.call("POST", f"{G105}/settlements/{stl_kc}/kind-correction",
-                   {"new_end_event_id": eff_ev,
-                    "basis": "終了事実の後発見（LC-44）"})
+s, draft = hqfin.call(
+    "POST", f"{G105}/settlements/{stl_kc}/kind-correction",
+    {"new_end_event_id": eff_ev, "basis": "終了事実の後発見（LC-44）"})
+kind_mid = h.sql("SELECT settlement_kind FROM owner_settlements WHERE "
+                 f"id={stl_kc}")
+h.check("FINAL R-1 stage 1: hq_finance drafts the kind correction "
+        "and the settlement row is untouched while DRAFT",
+        s == 200 and draft["status"] == "DRAFT"
+        and draft["correction_seq"] == 1 and kind_mid == "REGULAR",
+        f"{s} {draft} kind={kind_mid}")
+s, kc = exec1.call(
+    "POST", f"{G105}/settlements/{stl_kc}/kind-correction/"
+    f"{draft['correction_record_id']}/confirm", {})
 h.check("LC-44 PATCH-03-03 kind correction keeps the settlement "
-        "identity and appends the identity record",
+        "identity and appends the identity record (FINAL R-1: "
+        "two-stage draft + confirm)",
         s == 200 and kc["branch"] == "B_FINALIZED"
         and kc["snapshot_rebound"] is False
         and kc["correction_seq"] == 1, f"{s} {kc}")
@@ -584,9 +596,12 @@ snap = h.sql(
     f"terms_version_id IS NULL) FROM owner_settlements WHERE id={stl_kc}")
 h.check("LC-44 original calculation snapshot is never rebound or "
         "rewritten by the kind correction", snap == "FINAL/1/1", snap)
-s, kc2 = exec1.call(
+s, draft2 = hqfin.call(
     "POST", f"{G105}/settlements/{stl_kc}/kind-correction",
     {"new_end_event_id": eff_ev, "basis": "二代次更正"})
+s, kc2 = exec1.call(
+    "POST", f"{G105}/settlements/{stl_kc}/kind-correction/"
+    f"{draft2['correction_record_id']}/confirm", {})
 h.check("PATCH-03-03 correction_seq is monotone per settlement",
         s == 200 and kc2["correction_seq"] == 2, f"{s} {kc2}")
 # (B) predicate: identity record + FINALIZED supplementary difference
@@ -615,9 +630,12 @@ h.check("LC-44 predicate (B): identity-correction record + FINALIZED "
 # CLOSED branch (c): identity record only, no reopen
 stl_closed = make_settlement(kc_contract, "2027-04-01", kind="REGULAR",
                              status="CLOSED", created_by=2)
-s, kc3 = exec1.call(
+s, draft3 = hqfin.call(
     "POST", f"{G105}/settlements/{stl_closed}/kind-correction",
     {"new_end_event_id": eff_ev, "basis": "CLOSED 月の身份更正"})
+s, kc3 = exec1.call(
+    "POST", f"{G105}/settlements/{stl_closed}/kind-correction/"
+    f"{draft3['correction_record_id']}/confirm", {})
 h.check("PATCH-03-03 CLOSED branch without reopen authorization "
         "establishes identity by record only",
         s == 200 and kc3["branch"] == "CLOSED_IDENTITY_ONLY",

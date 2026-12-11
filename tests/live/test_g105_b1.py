@@ -93,7 +93,7 @@ for table in ("lifecycle_events", "confirmation_history",
     h.check(f"B1-SCHEMA table exists: {table}", exists == "1", exists)
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) FROM rental_schema_migrations")
-h.check("B1-SCHEMA migrations include 25 (1..20 B1 + 21 G1-05 B2 + 22 G1-05 B3 + 23 G1-05 B4 + 24 G1-05 B5 + 25 G1-05 B6)", versions.endswith(",25"),
+h.check("B1-SCHEMA migrations include 26 (1..20 B1 + 21 G1-05 B2 + 22 G1-05 B3 + 23 G1-05 B4 + 24 G1-05 B5 + 25 G1-05 B6 + 26 G1-05 FINAL)", versions.endswith(",26"),
         versions)
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
