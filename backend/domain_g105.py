@@ -2828,10 +2828,11 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                         confirmed_by=actor.user_id))
         for old in db.execute(
                 """SELECT * FROM contract_terms_versions WHERE tenant_id=?
-                   AND contract_id=? AND effective_from>=?
+                   AND contract_id=? AND (effective_from>=? OR id=?)
                    AND version_status<>'SUPERSEDED'
                    ORDER BY effective_from""",
-                (TENANT_ID, contract["id"], effective_date)).fetchall():
+                (TENANT_ID, contract["id"], effective_date,
+                 base["id"])).fetchall():
             if int(old["id"]) == int(base["id"]) and \
                     old["effective_from"] < effective_date:
                 update(db, actor, "contract_terms_versions", old,
