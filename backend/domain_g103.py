@@ -1857,6 +1857,84 @@ def register_g103_routes(app, connect, require_actor, audit,
             (TENANT_ID, file_id, txn_id)).fetchone() is not None
 
 
+    def ledger_source_binding(db, fact):
+        """B7 S-01 (DEFERRED_SPECIAL_BATCH S-01): resolve a
+        fund_ledger_entries row's DIRECTLY REGISTERED source-fact
+        correspondence from its (source_type, source_id) registration.
+        Returns (bank_txn_ids, file_ids). Per-class rules:
+          BANK_TXN / BANK_TXN_RECLASS / BANK_TXN_REVERSAL --
+              source_id IS the bank_transactions id itself.
+          fund_transfer / business_fact:* --
+              the transfer instruction (located via the entry's
+              transaction_group_id, falling back to source_id for
+              fund_transfer): its legs' bank transactions and its
+              legs' registered evidence files.
+          payment -- the bank transaction(s) converted into the
+              payment (bank_transactions.payment_id).
+          payment_allocation / payment_allocation_g103 /
+          payment_attribution -- via the row's payment_id, then as
+              payment.
+          every other source type (OPENING*, deposit, MANUAL*,
+          settlement / remittance / fee classes, raw fixtures, ...) --
+              no bank correspondence is registered for the source
+              fact, so both sets are empty and a banktxn evidence can
+              never bind to the entry."""
+        source_type = str(fact["source_type"] or "")
+        source_id = fact["source_id"]
+        bank_ids, file_ids = set(), set()
+        if source_id is None:
+            return bank_ids, file_ids
+        source_id = int(source_id)
+        if source_type in ("BANK_TXN", "BANK_TXN_RECLASS",
+                           "BANK_TXN_REVERSAL"):
+            bank_ids.add(source_id)
+        elif source_type == "fund_transfer" or \
+                source_type.startswith("business_fact:"):
+            instruction = None
+            if fact["transaction_group_id"]:
+                instruction = db.execute(
+                    """SELECT * FROM fund_transfer_instructions
+                       WHERE tenant_id=? AND transaction_group_id=?
+                       LIMIT 1""",
+                    (TENANT_ID, fact["transaction_group_id"])).fetchone()
+            if instruction is None and source_type == "fund_transfer":
+                instruction = db.execute(
+                    """SELECT * FROM fund_transfer_instructions
+                       WHERE tenant_id=? AND id=? LIMIT 1""",
+                    (TENANT_ID, source_id)).fetchone()
+            if instruction is not None:
+                for side in ("out", "in"):
+                    if instruction[f"{side}_bank_transaction_id"]:
+                        bank_ids.add(
+                            int(instruction[f"{side}_bank_transaction_id"]))
+                    if instruction[f"{side}_evidence_file_id"]:
+                        file_ids.add(
+                            int(instruction[f"{side}_evidence_file_id"]))
+        elif source_type in ("payment", "payment_allocation",
+                             "payment_allocation_g103",
+                             "payment_attribution"):
+            payment_id = source_id
+            if source_type in ("payment_allocation",
+                               "payment_allocation_g103"):
+                alloc = db.execute(
+                    "SELECT payment_id FROM payment_allocations "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, source_id)).fetchone()
+                payment_id = int(alloc["payment_id"]) if alloc else None
+            elif source_type == "payment_attribution":
+                attr = db.execute(
+                    "SELECT payment_id FROM payment_attributions "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, source_id)).fetchone()
+                payment_id = int(attr["payment_id"]) if attr else None
+            if payment_id is not None:
+                for txn in db.execute(
+                        """SELECT id FROM bank_transactions
+                           WHERE tenant_id=? AND payment_id=?""",
+                        (TENANT_ID, payment_id)).fetchall():
+                    bank_ids.add(int(txn["id"]))
+        return bank_ids, file_ids
+
     def bridge_fact_signed(db, account, row, item):
         """M-20 (spec 2.4 / R3-01): re-derive a bridge item's signed
         amount from the REAL fact -- account ownership, amount cap,
@@ -1932,6 +2010,40 @@ def register_g103_routes(app, connect, require_actor, audit,
         if fact_type == "LEDGER_ENTRY":
             if int(fact["fund_account_id"]) != int(account["id"]):
                 return 0, "橋接項目の事実が対象口座に属していません"
+            # B7 S-01: the evidence must bind to THIS entry's
+            # registered source fact -- the same fact-itself
+            # discipline as the RW-9 BANK_TRANSACTION branch and the
+            # TRANSFER leg binding. A banktxn evidence must BE the
+            # source bank fact (or its direct registered counterpart
+            # via the payment / transfer registration); a stored_file
+            # evidence must contain the source bank fact
+            # (statement_contains_fact), be the source fact's own
+            # registered evidence file (transfer legs), or be THIS
+            # reconciliation's registered statement evidence file
+            # (balance_basis file_id). Evidence with no possible
+            # binding is refused with the reason stated.
+            _src_bank, _src_files = ledger_source_binding(db, fact)
+            _ev_bank = bank_txn_id_of_ref(evidence)
+            if _ev_bank is not None:
+                if not _src_bank:
+                    return 0, ("橋接項目の台帳分録の来源事実には銀行事実の"
+                               "登記対応がないため、banktxn 証拠は分録本人に"
+                               "結び付けられません")
+                if _ev_bank not in _src_bank:
+                    return 0, ("橋接項目の証拠銀行取引が台帳分録の来源事実"
+                               "本人と一致しません")
+            elif stored:
+                _fid = int(stored.group(1))
+                _basis = _json_of(row["balance_basis"], {}) or {}
+                _stmt_file = _basis.get("file_id") \
+                    if isinstance(_basis, dict) else None
+                if _fid not in _src_files and not any(
+                        statement_contains_fact(db, _fid, _txn_id)
+                        for _txn_id in _src_bank) and \
+                        _fid != _stmt_file:
+                    return 0, ("橋接項目の証拠ファイルが台帳分録の来源事実"
+                               "にも本照合の明細証拠にも対応しません"
+                               "（来源绑定なし）")
             if amount > int(fact["amount"]):
                 return 0, "橋接項目の金額が事実額を超えています"
             if fact["posting_date"] > month_end:
@@ -6333,9 +6445,15 @@ def register_g103_routes(app, connect, require_actor, audit,
     # ------------------------------------------------------------------
     def disposition_fact_amount(db, evidence_ref):
         """Validate an EXTERNAL_RECOVERY fact reference and return its
-        effective amount. References: PAYMENT:{id} / BANK_TXN:{id} /
-        FILE:{id} (evidence file only -- amount must then be given and
-        is bounded by B-side checks only)."""
+        effective amount. References: PAYMENT:{id} / BANK_TXN:{id}.
+        B7 S-02 (downgrade, frozen spec 5.5 M-28/R2-10): a FILE:{id}
+        reference names a stored evidence file, which carries NO
+        registered amount anywhere in the frozen schema, so it can
+        never satisfy the source-fact side verification (usable only
+        within its effective amount, once). FILE references therefore
+        resolve to 0 here and are refused for EXTERNAL_RECOVERY in
+        create_disposition; a FILE remains valid as the approval
+        evidence of a WRITE_OFF."""
         if not evidence_ref:
             return None
         match = re.match(r"(PAYMENT|BANK_TXN|FILE):(\d+)$", str(evidence_ref))
@@ -6376,7 +6494,17 @@ def register_g103_routes(app, connect, require_actor, audit,
                 fact_amount = disposition_fact_amount(db, values.get("evidence_ref"))
                 if fact_amount is None:
                     blocked(["EXTERNAL_RECOVERY には有効な実回収事実への参照"
-                             "（PAYMENT:{id} / BANK_TXN:{id} / FILE:{id}）が必須です"])
+                             "（PAYMENT:{id} / BANK_TXN:{id}）が必須です"])
+                if re.match(r"FILE:\d+$", str(values.get("evidence_ref") or "")):
+                    # B7 S-02 downgrade: a stored file has no
+                    # registered amount, so it cannot be the recovery
+                    # fact of an EXTERNAL_RECOVERY (frozen 5.5: the
+                    # source fact is usable only within its effective
+                    # amount). It stays valid as WRITE_OFF approval
+                    # evidence.
+                    blocked(["FILE:{id} の証拠ファイルは登記金額を持たないため"
+                             "EXTERNAL_RECOVERY の回収事実には使えません"
+                             "（WRITE_OFF の承認証拠としてのみ利用できます）"])
                 if fact_amount:
                     used = db.execute(
                         """SELECT COALESCE(SUM(amount),0) AS s
@@ -10831,6 +10959,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                     "debit_confirmed": record["result_mark"] in ("1", "9")})
         if not isinstance(raw_lines, list) or not raw_lines:
             invalid("lines は 1 件以上の配列で指定してください")
+        lines_direct = values.get("lines") is not None
         def operation(db):
             # M-09: period locks FIRST (actual accounting months =
             # today's accounting month plus each line's bank value
@@ -10842,16 +10971,104 @@ def register_g103_routes(app, connect, require_actor, audit,
                         raw["bank_value_date"], "bank_value_date")))
             lock_periods(db, sorted(lock_months),
                          scope="remittance_result")
+            stored_row = None
             if values.get("file_id") is not None:
                 if not _is_int(values["file_id"]):
                     invalid("file_id が正しくありません")
-                get(db, "stored_files", int(values["file_id"]))
+                stored_row = get(db, "stored_files",
+                                 int(values["file_id"]))
+            # B7 S-03 (DEFERRED_SPECIAL_BATCH S-03): a lines-direct
+            # import that attaches a file must BIND to it -- the
+            # file's registered hash is verified against the physical
+            # bytes and the declared lines must equal the lines parsed
+            # from the file (zengin result records; the same
+            # derivation as the content_base64 path). The file hash
+            # and the parsed-line fingerprint are recorded in the
+            # envelope (summary / external_reference). When the file
+            # cannot bind (unreadable, hash mismatch, unparseable, or
+            # the declared lines differ), the envelope is forced down
+            # to MANUAL_CONFIRMATION and every line then requires a
+            # bank_reference (see the per-line check below). The
+            # content_base64 path is untouched: its lines are derived
+            # from the file bytes by construction.
+            effective_type = values["evidence_type"]
+            binding_summary = {}
+            binding_ref = None
+            if lines_direct and stored_row is not None:
+                bound = False
+                file_sha = None
+                lines_fp = None
+                try:
+                    _path = _os.path.join(_storage_dir(),
+                                          stored_row["storage_key"])
+                    with open(_path, "rb") as _handle:
+                        _content = _handle.read()
+                    file_sha = hashlib.sha256(_content).hexdigest()
+                    if file_sha == stored_row["sha256"]:
+                        _header, _data = parse_zengin_records(_content)
+                        _derived = []
+                        for _record in _data:
+                            _code = _record["customer_code1"]
+                            if not _code.startswith("A") or \
+                                    not _code[1:].isdigit():
+                                raise ValueError("customer code")
+                            _mapped = RESULT_MARK_MAP.get(
+                                _record["result_mark"], "UNKNOWN")
+                            _derived.append({
+                                "attempt_id": int(_code[1:]),
+                                "result": _mapped,
+                                "actual_amount": 0
+                                if _mapped == "NOT_EXECUTED"
+                                else _record["amount"],
+                                "debit_confirmed":
+                                _record["result_mark"] in ("1", "9")})
+
+                        def _norm(_line):
+                            _amt = _line.get("actual_amount")
+                            if _amt is None:
+                                _amt = 0
+                            _dc = _line.get("debit_confirmed")
+                            if _dc is None:
+                                _dc = _line.get("result") == "SUCCEEDED"
+                            return {"attempt_id": _line.get("attempt_id"),
+                                    "result": _line.get("result"),
+                                    "actual_amount": _amt,
+                                    "debit_confirmed": _dc}
+
+                        _canon = sorted(
+                            json.dumps(d, sort_keys=True)
+                            for d in _derived)
+                        if len(_derived) == len(raw_lines) and \
+                                _canon == sorted(
+                                    json.dumps(_norm(l), sort_keys=True)
+                                    for l in raw_lines
+                                    if isinstance(l, dict)):
+                            bound = True
+                            lines_fp = hashlib.sha256(
+                                "|".join(_canon).encode()).hexdigest()
+                except Exception:
+                    bound = False
+                if bound:
+                    binding_summary = {
+                        "evidence_binding": "FILE_PARSE_BOUND",
+                        "file_sha256": file_sha,
+                        "lines_fingerprint": lines_fp}
+                    binding_ref = (f"file:{int(values['file_id'])}"
+                                   f":sha256:{lines_fp[:32]}")
+                else:
+                    effective_type = "MANUAL_CONFIRMATION"
+                    binding_summary = {
+                        "evidence_binding":
+                        "FORCED_MANUAL_CONFIRMATION",
+                        "declared_evidence_type":
+                        values["evidence_type"]}
             evidence_id = insert(db, actor, "bank_evidences", dict(
-                evidence_type=values["evidence_type"],
+                evidence_type=effective_type,
                 file_id=values.get("file_id"),
                 recorded_by=actor.user_id, recorded_at=datetime.utcnow(),
-                summary=json.dumps({"lines": len(raw_lines)}),
-                external_reference=None, bank_account_ref=None,
+                summary=json.dumps({"lines": len(raw_lines),
+                                    **binding_summary}),
+                external_reference=binding_ref, bank_account_ref=None,
                 amount=None, evidence_date=None, notes=None))
             applied = []
             for raw in raw_lines:
@@ -10925,7 +11142,20 @@ def register_g103_routes(app, connect, require_actor, audit,
                             actual_amount > attempt_amount:
                         invalid("RETURNED の actual_amount は試行額の"
                                 "範囲内で指定してください")
-                if values["evidence_type"] == "MANUAL_CONFIRMATION" \
+                # B7 S-03: in the lines-direct path a
+                # MANUAL_CONFIRMATION envelope (declared as such, or
+                # forced down by an unbindable attached file) requires
+                # a bank_reference on EVERY line -- the former
+                # "and no file_id" escape is removed for this path.
+                # The content_base64 path keeps the former rule.
+                if lines_direct:
+                    if effective_type == "MANUAL_CONFIRMATION" \
+                            and not raw.get("bank_reference"):
+                        blocked(["手動確認の証拠には各行に銀行参照"
+                                 "（bank_reference）が必要です"
+                                 "（lines 直伝路径では file_id の有無を"
+                                 "問わず無条件）"])
+                elif values["evidence_type"] == "MANUAL_CONFIRMATION" \
                         and not raw.get("bank_reference") \
                         and not values.get("file_id"):
                     blocked(["手動確認の証拠には銀行参照"
