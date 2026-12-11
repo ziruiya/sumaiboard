@@ -1448,6 +1448,198 @@ TABLE_DEFINITIONS = {
             (entry_kind IN ('RECEIPT','REMITTANCE_OUT','FEE_CONVERSION',
                             'REFUND','REVERSAL'))
     """,
+# ---- G1-05 B5 move-out / deposit settlement (migration v24) ----
+    "move_out_inspections": """
+        lease_id BIGINT NOT NULL, termination_case_id BIGINT NULL,
+        scheduled_at DATETIME(6) NULL, conducted_at DATETIME(6) NULL,
+        attendees JSON NULL, checklist_result JSON NULL,
+        key_return VARCHAR(40) NULL, tenant_confirmation VARCHAR(24) NULL,
+        unavailable_reason VARCHAR(255) NULL,
+        close_basis VARCHAR(40) NULL, dispute_id BIGINT NULL,
+        evidence_ref VARCHAR(191) NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'PLANNED',
+        record_hash CHAR(64) NULL,
+        CONSTRAINT ck_moi_status CHECK
+            (status IN ('PLANNED','CONDUCTED','CLOSED')),
+        CONSTRAINT ck_moi_tenant_confirmation CHECK
+            (tenant_confirmation IS NULL OR tenant_confirmation
+             IN ('PRESENT','UNAVAILABLE')),
+        INDEX (tenant_id, lease_id, status)
+    """,
+    "move_out_inspection_revisions": """
+        inspection_id BIGINT NOT NULL, revision_seq INT NOT NULL,
+        reason VARCHAR(255) NULL, evidence_ref VARCHAR(191) NULL,
+        changed_fields JSON NOT NULL,
+        prev_revision_hash CHAR(64) NULL,
+        revision_hash CHAR(64) NOT NULL,
+        UNIQUE (tenant_id, inspection_id, revision_seq)
+    """,
+    "open_items": """
+        settlement_id BIGINT NOT NULL, item_kind VARCHAR(40) NOT NULL,
+        description VARCHAR(255) NOT NULL,
+        period_from DATE NULL, period_to DATE NULL,
+        authorized_by INT NULL, planned_route VARCHAR(120) NULL,
+        final_charge_id BIGINT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'OPEN',
+        completion_basis VARCHAR(40) NULL,
+        completion_ref VARCHAR(191) NULL,
+        CONSTRAINT ck_open_items_status CHECK
+            (status IN ('OPEN','BILLED','COMPLETED')),
+        CONSTRAINT ck_open_items_completion CHECK
+            (status<>'COMPLETED' OR completion_basis
+             IN ('RECOVERED','NOT_REQUIRED','TRANSFERRED')),
+        INDEX (tenant_id, settlement_id, status)
+    """,
+    "deposit_settlements": """
+        deposit_id BIGINT NOT NULL, lease_id BIGINT NOT NULL,
+        management_contract_id BIGINT NULL,
+        custodian_type VARCHAR(32) NOT NULL,
+        status VARCHAR(32) NOT NULL DEFAULT 'DRAFT',
+        document_instance_id BIGINT NULL, package_hash CHAR(64) NULL,
+        refund_obligation_ref VARCHAR(120) NULL,
+        confirmed_snapshot JSON NULL,
+        actual_completed_at DATETIME(6) NULL,
+        shortfall_amount BIGINT NOT NULL DEFAULT 0,
+        idempotency_key VARCHAR(120) NOT NULL,
+        UNIQUE (tenant_id, deposit_id),
+        UNIQUE (tenant_id, idempotency_key),
+        CONSTRAINT ck_ds_status CHECK
+            (status IN ('DRAFT','CONFIRMED','SHORTFALL_DETERMINED',
+                        'SHORTFALL_PRESENTED','SHORTFALL_TRACKING',
+                        'SHORTFALL_RESOLVED','ZERO_COMPLETED','CLOSED'))
+    """,
+    "deposit_settlement_parts": """
+        settlement_id BIGINT NOT NULL, settlement_part_seq INT NOT NULL,
+        part_kind VARCHAR(24) NOT NULL, premise_kind VARCHAR(40) NULL,
+        basis_ref VARCHAR(191) NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'DRAFT',
+        amount_b BIGINT NULL, amount_d BIGINT NULL,
+        amount_h BIGINT NULL, amount_r BIGINT NULL,
+        amount_a BIGINT NULL, amount_q BIGINT NULL,
+        confirmed_snapshot JSON NULL, snapshot_hash CHAR(64) NULL,
+        idempotency_key VARCHAR(120) NOT NULL,
+        drafted_by INT NULL, confirmed_by INT NULL,
+        UNIQUE (tenant_id, settlement_id, settlement_part_seq),
+        UNIQUE (tenant_id, idempotency_key),
+        CONSTRAINT ck_dsp_kind CHECK
+            (part_kind IN ('STANDARD','EARLY_RETURN')),
+        CONSTRAINT ck_dsp_status CHECK
+            (status IN ('DRAFT','CONFIRMED'))
+    """,
+    "deposit_settlement_lines": """
+        settlement_id BIGINT NOT NULL, part_id BIGINT NOT NULL,
+        revision_seq INT NOT NULL DEFAULT 0,
+        target_kind VARCHAR(24) NOT NULL, target_id BIGINT NOT NULL,
+        target_version_ref VARCHAR(120) NULL,
+        original_unpaid_amount BIGINT NOT NULL,
+        applied_amount BIGINT NOT NULL,
+        remaining_amount BIGINT NOT NULL,
+        application_id BIGINT NULL,
+        occupancy_active TINYINT NOT NULL DEFAULT 1,
+        UNIQUE (tenant_id, target_kind, target_id, part_id,
+                revision_seq),
+        CONSTRAINT ck_dsl_kind CHECK
+            (target_kind IN ('CHARGE','EXPENSE_LIABILITY')),
+        INDEX (tenant_id, part_id),
+        INDEX (tenant_id, target_kind, target_id, occupancy_active)
+    """,
+    "deposit_settlement_part_revisions": """
+        part_id BIGINT NOT NULL, revision_seq INT NOT NULL,
+        reason VARCHAR(255) NULL, evidence_ref VARCHAR(191) NULL,
+        prev_revision_hash CHAR(64) NULL,
+        revision_hash CHAR(64) NULL,
+        amount_b BIGINT NULL, amount_d BIGINT NULL,
+        amount_h BIGINT NULL, amount_r BIGINT NULL,
+        amount_a BIGINT NULL, amount_q BIGINT NULL,
+        lines_snapshot JSON NULL,
+        UNIQUE (tenant_id, part_id, revision_seq)
+    """,
+    "deposit_settlement_disputes": """
+        settlement_id BIGINT NULL, settlement_line_id BIGINT NULL,
+        target_kind VARCHAR(24) NOT NULL, target_id BIGINT NOT NULL,
+        content TEXT NULL, disputed_amount BIGINT NOT NULL,
+        agreed_amount BIGINT NOT NULL DEFAULT 0,
+        reserved_amount BIGINT NOT NULL DEFAULT 0,
+        reserve_basis_ref VARCHAR(191) NULL,
+        evidence_ref VARCHAR(191) NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'OPEN',
+        disputed_at DATETIME(6) NOT NULL,
+        resolution_ref VARCHAR(191) NULL,
+        CONSTRAINT ck_dsd_status CHECK
+            (status IN ('OPEN','AGREED','ESCALATED','RESOLVED')),
+        CONSTRAINT ck_dsd_amounts CHECK
+            (disputed_amount>=0 AND agreed_amount>=0
+             AND reserved_amount>=0),
+        INDEX (tenant_id, target_kind, target_id, status)
+    """,
+    "deposit_refunds": """
+        settlement_id BIGINT NOT NULL, part_id BIGINT NULL,
+        revision_seq INT NULL, deposit_id BIGINT NOT NULL,
+        amount BIGINT NOT NULL,
+        settled_amount BIGINT NOT NULL DEFAULT 0,
+        rights_holder_party_id BIGINT NULL,
+        payee_snapshot JSON NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'OPEN',
+        custodian_type VARCHAR(32) NOT NULL,
+        source_identity VARCHAR(120) NULL,
+        bank_evidence_ref VARCHAR(191) NULL,
+        drafted_by INT NULL, approved_by INT NULL,
+        resubmit_count INT NOT NULL DEFAULT 0,
+        conversion_group_id VARCHAR(80) NULL,
+        UNIQUE (tenant_id, source_identity),
+        UNIQUE (tenant_id, conversion_group_id),
+        CONSTRAINT ck_dr_status CHECK
+            (status IN ('OPEN','INSTRUCTED','CONFIRMED','FAILED',
+                        'UNKNOWN','CANCELLED','PARTIALLY_SETTLED',
+                        'EXTERNAL_CONFIRMED'))
+    """,
+    "deposit_refund_attempts": """
+        deposit_refund_id BIGINT NOT NULL, attempt_seq INT NOT NULL,
+        executor_attempt_ref VARCHAR(160) NULL,
+        submitted_at DATETIME(6) NULL, channel VARCHAR(40) NULL,
+        status VARCHAR(24) NOT NULL, amount BIGINT NULL,
+        bank_evidence_ref VARCHAR(191) NULL,
+        not_debited_evidence_ref VARCHAR(191) NULL,
+        UNIQUE (tenant_id, deposit_refund_id, attempt_seq),
+        UNIQUE (tenant_id, bank_evidence_ref),
+        CONSTRAINT ck_dra_status CHECK
+            (status IN ('SUBMITTED','CONFIRMED','FAILED','UNKNOWN',
+                        'RETURNED'))
+    """,
+    "restoration_determinations": """
+        expense_item_id BIGINT NOT NULL, area VARCHAR(120) NULL,
+        cause_kind VARCHAR(40) NOT NULL, years_used INT NULL,
+        repair_scope VARCHAR(255) NULL, basis TEXT NULL,
+        evidence_ref VARCHAR(191) NULL,
+        move_in_evidence_ref VARCHAR(191) NULL,
+        attribution_status VARCHAR(24) NOT NULL DEFAULT 'DETERMINED',
+        determined_by INT NULL, determined_at DATETIME(6) NULL,
+        CONSTRAINT ck_rd_cause CHECK
+            (cause_kind IN ('WEAR','NEGLIGENCE','OTHER')),
+        CONSTRAINT ck_rd_attribution CHECK
+            (attribution_status IN ('DETERMINED','UNDETERMINED')),
+        INDEX (tenant_id, expense_item_id)
+    """,
+    "recovery_claims": """
+        claim_id BIGINT NULL, settlement_part_id BIGINT NOT NULL,
+        part_revision_seq INT NOT NULL DEFAULT 0,
+        basis_kind VARCHAR(40) NOT NULL,
+        basis_ref VARCHAR(191) NOT NULL,
+        debtor_party_id BIGINT NOT NULL, debtor_snapshot JSON NULL,
+        amount BIGINT NOT NULL,
+        recovered_amount BIGINT NOT NULL DEFAULT 0,
+        offset_amount BIGINT NOT NULL DEFAULT 0,
+        source_fund_category VARCHAR(40) NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'OPEN',
+        idempotency_key VARCHAR(200) NOT NULL,
+        writeoff_reason VARCHAR(255) NULL,
+        UNIQUE (tenant_id, idempotency_key),
+        UNIQUE (tenant_id, claim_id),
+        CONSTRAINT ck_rc_status CHECK
+            (status IN ('OPEN','SETTLED','WRITTEN_OFF')),
+        CONSTRAINT ck_rc_basis CHECK
+            (basis_kind IN ('AGREEMENT_EVENT','LEGAL_DETERMINATION'))
+    """,
 }
 
 RELATIONSHIPS = {
@@ -4709,6 +4901,175 @@ def verify_g105_b3_schema(db):
                                f"on {table}")
     return True
 
+G105_B5_NEW_TABLES = (
+    "move_out_inspections", "move_out_inspection_revisions",
+    "open_items", "deposit_settlements", "deposit_settlement_lines",
+    "deposit_settlement_parts", "deposit_settlement_part_revisions",
+    "deposit_settlement_disputes", "deposit_refunds",
+    "deposit_refund_attempts", "restoration_determinations",
+    "recovery_claims",
+)
+
+# Exact column specs (name, COLUMN_TYPE, IS_NULLABLE) for the v24
+# verify gate -- business-key UNIQUEs and named CHECKs are verified
+# too (T-2 lesson). deposit_refunds is the section 9.4 / 18.4
+# refund-obligation table: it does not exist in the baseline (only a
+# snapshot dict key of that name exists in this module), so v24
+# creates it together with the eleven tables of acceptance 14.6-2.
+G105_B5_COLUMN_SPECS = (
+    ("move_out_inspections", "lease_id", "bigint", "NO"),
+    ("move_out_inspections", "termination_case_id", "bigint", "YES"),
+    ("move_out_inspections", "tenant_confirmation", "varchar(24)",
+     "YES"),
+    ("move_out_inspections", "record_hash", "char(64)", "YES"),
+    ("move_out_inspection_revisions", "inspection_id", "bigint",
+     "NO"),
+    ("move_out_inspection_revisions", "revision_seq", "int", "NO"),
+    ("move_out_inspection_revisions", "changed_fields", "json", "NO"),
+    ("open_items", "settlement_id", "bigint", "NO"),
+    ("open_items", "completion_basis", "varchar(40)", "YES"),
+    ("deposit_settlements", "deposit_id", "bigint", "NO"),
+    ("deposit_settlements", "custodian_type", "varchar(32)", "NO"),
+    ("deposit_settlements", "idempotency_key", "varchar(120)", "NO"),
+    ("deposit_settlement_parts", "settlement_part_seq", "int", "NO"),
+    ("deposit_settlement_parts", "part_kind", "varchar(24)", "NO"),
+    ("deposit_settlement_parts", "snapshot_hash", "char(64)", "YES"),
+    ("deposit_settlement_lines", "part_id", "bigint", "NO"),
+    ("deposit_settlement_lines", "revision_seq", "int", "NO"),
+    ("deposit_settlement_lines", "occupancy_active", "tinyint", "NO"),
+    ("deposit_settlement_part_revisions", "part_id", "bigint", "NO"),
+    ("deposit_settlement_part_revisions", "revision_seq", "int",
+     "NO"),
+    ("deposit_settlement_disputes", "settlement_line_id", "bigint",
+     "YES"),
+    ("deposit_settlement_disputes", "disputed_amount", "bigint",
+     "NO"),
+    ("deposit_refunds", "settlement_id", "bigint", "NO"),
+    ("deposit_refunds", "amount", "bigint", "NO"),
+    ("deposit_refunds", "payee_snapshot", "json", "NO"),
+    ("deposit_refunds", "source_identity", "varchar(120)", "YES"),
+    ("deposit_refund_attempts", "deposit_refund_id", "bigint", "NO"),
+    ("deposit_refund_attempts", "attempt_seq", "int", "NO"),
+    ("deposit_refund_attempts", "executor_attempt_ref",
+     "varchar(160)", "YES"),
+    ("restoration_determinations", "expense_item_id", "bigint",
+     "NO"),
+    ("restoration_determinations", "attribution_status",
+     "varchar(24)", "NO"),
+    ("recovery_claims", "claim_id", "bigint", "YES"),
+    ("recovery_claims", "settlement_part_id", "bigint", "NO"),
+    ("recovery_claims", "basis_ref", "varchar(191)", "NO"),
+    ("recovery_claims", "idempotency_key", "varchar(200)", "NO"),
+    ("rent_charges", "source_liability_id", "bigint", "YES"),
+    ("expense_liabilities", "converted_charge_id", "bigint", "YES"),
+)
+
+G105_B5_NAMED_CHECKS = (
+    ("move_out_inspections", "ck_moi_status"),
+    ("move_out_inspections", "ck_moi_tenant_confirmation"),
+    ("open_items", "ck_open_items_status"),
+    ("open_items", "ck_open_items_completion"),
+    ("deposit_settlements", "ck_ds_status"),
+    ("deposit_settlement_parts", "ck_dsp_kind"),
+    ("deposit_settlement_parts", "ck_dsp_status"),
+    ("deposit_settlement_lines", "ck_dsl_kind"),
+    ("deposit_settlement_disputes", "ck_dsd_status"),
+    ("deposit_settlement_disputes", "ck_dsd_amounts"),
+    ("deposit_refunds", "ck_dr_status"),
+    ("deposit_refund_attempts", "ck_dra_status"),
+    ("restoration_determinations", "ck_rd_cause"),
+    ("restoration_determinations", "ck_rd_attribution"),
+    ("recovery_claims", "ck_rc_status"),
+    ("recovery_claims", "ck_rc_basis"),
+)
+
+G105_B5_UNIQUES = (
+    ("move_out_inspection_revisions",
+     ("tenant_id", "inspection_id", "revision_seq")),
+    ("deposit_settlements", ("tenant_id", "deposit_id")),
+    ("deposit_settlements", ("tenant_id", "idempotency_key")),
+    ("deposit_settlement_parts",
+     ("tenant_id", "settlement_id", "settlement_part_seq")),
+    ("deposit_settlement_parts", ("tenant_id", "idempotency_key")),
+    ("deposit_settlement_lines",
+     ("tenant_id", "target_kind", "target_id", "part_id",
+      "revision_seq")),
+    ("deposit_settlement_part_revisions",
+     ("tenant_id", "part_id", "revision_seq")),
+    ("deposit_refunds", ("tenant_id", "source_identity")),
+    ("deposit_refunds", ("tenant_id", "conversion_group_id")),
+    ("deposit_refund_attempts",
+     ("tenant_id", "deposit_refund_id", "attempt_seq")),
+    ("deposit_refund_attempts", ("tenant_id", "bank_evidence_ref")),
+    ("recovery_claims", ("tenant_id", "idempotency_key")),
+    ("recovery_claims", ("tenant_id", "claim_id")),
+    ("rent_charges", ("tenant_id", "source_liability_id")),
+    ("expense_liabilities", ("tenant_id", "converted_charge_id")),
+)
+
+
+def _g105_b5_unique_exists(db, table, index_name):
+    return db.execute(
+        """SELECT 1 FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+             AND INDEX_NAME=?""",
+        (table, index_name)).fetchone() is not None
+
+
+def add_g105_b5_schema(db):
+    """G1-05 B5 migration v24: the twelve move-out / deposit
+    settlement tables (spec 9.2-9.7, 18.4) plus the PATCH-02-02
+    conversion fields on rent_charges / expense_liabilities (NULLable,
+    unique when set; every existing row keeps NULL)."""
+    for table in G105_B5_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g102_add_column(db, "rent_charges", "source_liability_id",
+                     "source_liability_id BIGINT NULL")
+    _g102_add_column(db, "expense_liabilities", "converted_charge_id",
+                     "converted_charge_id BIGINT NULL")
+    if not _g105_b5_unique_exists(db, "rent_charges",
+                                  "uq_rent_charges_source_liability"):
+        db.execute(
+            "ALTER TABLE rent_charges ADD UNIQUE KEY "
+            "uq_rent_charges_source_liability "
+            "(tenant_id, source_liability_id)")
+    if not _g105_b5_unique_exists(
+            db, "expense_liabilities",
+            "uq_expense_liabilities_converted_charge"):
+        db.execute(
+            "ALTER TABLE expense_liabilities ADD UNIQUE KEY "
+            "uq_expense_liabilities_converted_charge "
+            "(tenant_id, converted_charge_id)")
+
+
+def verify_g105_b5_schema(db):
+    """Startup gate for the G1-05 B5 v24 objects: exact column types,
+    business-key UNIQUEs and named CHECKs are all verified (T-2)."""
+    prefix = "G1-05 B5 migration v24 blocked: "
+    missing = []
+    for table in G105_B5_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G105_B5_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G105_B5_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G105_B5_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -4737,7 +5098,8 @@ def ensure_rental_schema(db):
                              (20, add_g105_b1_schema),
                              (21, add_g105_b2_schema),
                              (22, add_g105_b3_schema),
-                             (23, add_g105_b4_schema)):
+                             (23, add_g105_b4_schema),
+                             (24, add_g105_b5_schema)):
         if version in applied:
             continue
         if migrate:
@@ -4756,6 +5118,7 @@ def ensure_rental_schema(db):
     verify_g103_schema(db)
     verify_g103_b3_schema(db)
     verify_g103_b4_schema(db)
+    verify_g105_b5_schema(db)
     verify_g103_rw3_schema(db)
     verify_g103_rw4_schema(db)
     verify_g103_rw5_schema(db)

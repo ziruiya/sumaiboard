@@ -7483,4 +7483,2224 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
+    # ================================================================
+    # G1-05 B5: move-out / deposit settlement (spec 9.1-9.7, 15;
+    # PATCH-02-02 / 03-01 / 03-09 / 03-10 / 04-02)
+    # ================================================================
+    hq_finance = require_roles("hq_finance")
+    finance_or_exec = require_roles("hq_finance", "executive")
+    b5_read = require_roles("executive", "hq_finance", "manager",
+                            "owner")
+
+    def b5_canon(obj):
+        return json.dumps(obj, ensure_ascii=False, sort_keys=True)
+
+    def b5_hash(text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def b5_update(db, actor, table, row, values):
+        """update() + local version tracking: several B5 flows update
+        the same row more than once inside one transaction, and the
+        shared update() guard keys on the in-memory version."""
+        update(db, actor, table, row, values)
+        row.update(values)
+        row["version"] = int(row["version"]) + 1
+
+    # -- money derivations (single normative formulas) ----------------
+    def b5_applied(db, deposit_id=None, kind=None, target_id=None):
+        """Active deposit_applications total (originals that carry a
+        reversal row are excluded on both sides)."""
+        sql = ("""SELECT COALESCE(SUM(amount),0) AS s
+                  FROM deposit_applications da
+                  WHERE da.tenant_id=? AND da.reversal_of_id IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM deposit_applications r
+                                    WHERE r.tenant_id=da.tenant_id
+                                      AND r.reversal_of_id=da.id)""")
+        params = [TENANT_ID]
+        if deposit_id is not None:
+            sql += " AND da.deposit_id=?"
+            params.append(int(deposit_id))
+        if kind is not None:
+            sql += " AND da.applied_to_kind=? AND da.applied_to_id=?"
+            params += [kind, int(target_id)]
+        row = db.execute(sql, params).fetchone()
+        return int(row["s"])
+
+    def b5_deposit_balance(db, deposit):
+        """Effective deposit balance B: received minus money already
+        out (refunded / transferred) minus active applications."""
+        return (int(deposit["received_amount"])
+                - int(deposit["refunded_amount"])
+                - int(deposit["transferred_amount"])
+                - b5_applied(db, deposit_id=deposit["id"]))
+
+    def b5_charge_unpaid(db, charge):
+        paid = db.execute(
+            """SELECT COALESCE(SUM(amount),0) AS s
+               FROM payment_allocations pa
+               WHERE pa.tenant_id=? AND pa.charge_id=?
+                 AND pa.reversal_of_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM payment_allocations r
+                                 WHERE r.tenant_id=pa.tenant_id
+                                   AND r.reversal_of_id=pa.id)""",
+            (TENANT_ID, charge["id"])).fetchone()["s"]
+        return (int(charge["amount"]) - int(paid)
+                - b5_applied(db, kind="CHARGE",
+                             target_id=charge["id"]))
+
+    def b5_liability_unpaid(db, liability):
+        done = db.execute(
+            """SELECT COALESCE(SUM(amount),0) AS s
+               FROM liability_fulfillments lf
+               WHERE lf.tenant_id=? AND lf.liability_id=?
+                 AND lf.reversal_of_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM liability_fulfillments r
+                                 WHERE r.tenant_id=lf.tenant_id
+                                   AND r.reversal_of_id=lf.id)""",
+            (TENANT_ID, liability["id"])).fetchone()["s"]
+        return (int(liability["amount"]) - int(done)
+                - b5_applied(db, kind="EXPENSE_LIABILITY",
+                             target_id=liability["id"]))
+
+    def b5_target(db, kind, target_id):
+        table = "rent_charges" if kind == "CHARGE" \
+            else "expense_liabilities"
+        return get(db, table, int(target_id))
+
+    def b5_target_unpaid(db, kind, row):
+        return b5_charge_unpaid(db, row) if kind == "CHARGE" \
+            else b5_liability_unpaid(db, row)
+
+    def b5_occupancy(db, kind, target_id, exclude_part_id=None):
+        sql = ("""SELECT COALESCE(SUM(applied_amount),0) AS s
+                  FROM deposit_settlement_lines
+                  WHERE tenant_id=? AND target_kind=? AND target_id=?
+                    AND occupancy_active=1""")
+        params = [TENANT_ID, kind, int(target_id)]
+        if exclude_part_id is not None:
+            sql += " AND part_id<>?"
+            params.append(int(exclude_part_id))
+        return int(db.execute(sql, params).fetchone()["s"])
+
+    def b5_outstanding_h(db, settlement_id, exclude_refund_id=None):
+        sql = ("""SELECT COALESCE(SUM(amount - settled_amount),0) AS s
+                  FROM deposit_refunds WHERE tenant_id=?
+                    AND settlement_id=? AND status<>'CANCELLED'""")
+        params = [TENANT_ID, int(settlement_id)]
+        if exclude_refund_id is not None:
+            sql += " AND id<>?"
+            params.append(int(exclude_refund_id))
+        return int(db.execute(sql, params).fetchone()["s"])
+
+    def b5_reserve_r(db, settlement_id):
+        row = db.execute(
+            """SELECT COALESCE(SUM(reserved_amount),0) AS s
+               FROM deposit_settlement_disputes WHERE tenant_id=?
+                 AND settlement_id=? AND status='OPEN'
+                 AND reserve_basis_ref IS NOT NULL""",
+            (TENANT_ID, int(settlement_id))).fetchone()
+        return int(row["s"])
+
+    def b5_lock_fund_accounts(db):
+        db.execute(
+            """SELECT id FROM fund_accounts WHERE tenant_id=?
+               ORDER BY id FOR UPDATE""", (TENANT_ID,)).fetchall()
+        db.execute(
+            """SELECT id FROM fund_account_holds WHERE tenant_id=?
+               ORDER BY id FOR UPDATE""", (TENANT_ID,)).fetchall()
+
+    def b5_lock_targets(db, lines):
+        """PATCH-03-09 order positions: charges ascending, then
+        expense_liabilities ascending (rows locked, values re-read
+        under the lock at the commit point)."""
+        charges = sorted({int(l["target_id"]) for l in lines
+                          if l["target_kind"] == "CHARGE"})
+        liabilities = sorted({int(l["target_id"]) for l in lines
+                              if l["target_kind"]
+                              == "EXPENSE_LIABILITY"})
+        for cid in charges:
+            get(db, "rent_charges", cid, lock=True)
+        for lid in liabilities:
+            get(db, "expense_liabilities", lid, lock=True)
+
+    def b5_assert_no_correction_hold(db, actor, contract_id,
+                                     settlement_id):
+        """Acceptance 14.6-3 (a)/(b): at the real commit points the
+        consumer gate locks the permanent guard rows (PATCH-02-06 /
+        03-08 / 04-04) and re-validates the block state under the
+        lock -- a correction hold (section 6.5, B3) therefore bars
+        settlement confirmation and refund execution here."""
+        if contract_id:
+            guard = lock_block_guard(db, actor, "CONTRACT",
+                                     int(contract_id))
+            if guard["is_blocked"]:
+                conflict("更正ホールド中です（CONTRACT:"
+                         f"{contract_id} reason="
+                         f"{guard['block_reason']}）")
+        if settlement_id:
+            guard = lock_block_guard(db, actor, "SETTLEMENT",
+                                     int(settlement_id))
+            if guard["is_blocked"]:
+                conflict("消費闸门で阻断中です（SETTLEMENT:"
+                         f"{settlement_id} reason="
+                         f"{guard['block_reason']}）")
+
+    def b5_premise_event(db, lease_id):
+        for kind in ("MOVE_OUT_COMPLETED", "TERMINATION_EFFECTIVE"):
+            row = db.execute(
+                """SELECT * FROM lifecycle_events WHERE tenant_id=?
+                   AND subject_type='LEASE' AND subject_id=?
+                   AND event_kind=? AND confirmation_status='CONFIRMED'
+                   ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, int(lease_id), kind)).fetchone()
+            if row is not None:
+                return row
+        return db.execute(
+            """SELECT * FROM lifecycle_events WHERE tenant_id=?
+               AND subject_type='LEASE' AND subject_id=?
+               AND confirmation_status='CONFIRMED'
+               ORDER BY id DESC LIMIT 1""",
+            (TENANT_ID, int(lease_id))).fetchone()
+
+    def b5_validate_premise(db, part, lease):
+        if part["part_kind"] == "EARLY_RETURN":
+            if not part["basis_ref"]:
+                invalid("EARLY_RETURN は根拠となる合意・法律事実の"
+                        "記録が必須です")
+            return
+        if b4_legal_end(db, lease["id"]) is None:
+            conflict("最終精算の前提: 法律終了が確定していません")
+        premise = part["premise_kind"]
+        if premise == "MOVE_OUT":
+            row = db.execute(
+                """SELECT id FROM lifecycle_events WHERE tenant_id=?
+                   AND subject_type='LEASE' AND subject_id=?
+                   AND event_kind='MOVE_OUT_COMPLETED'
+                   AND confirmation_status='CONFIRMED' LIMIT 1""",
+                (TENANT_ID, lease["id"])).fetchone()
+            if row is None:
+                conflict("最終精算の前提 (i): MOVE_OUT_COMPLETED "
+                         "事実がありません（立会の実施だけでは"
+                         "確定できません）")
+        elif premise == "RECONTRACT":
+            row = db.execute(
+                """SELECT id FROM audit_logs
+                   WHERE action='g105.b4.handover_arrangement'
+                     AND target_type='leases' AND target_id=?
+                   LIMIT 1""", (lease["id"],)).fetchone()
+            if row is None:
+                conflict("最終精算の前提 (ii): 引継ぎ安排の記録が"
+                         "ありません")
+        elif premise == "NEVER_OCCUPIED":
+            if not part["basis_ref"]:
+                invalid("前提 (iii): 占有が発生しなかったことの"
+                        "確認記録（鍵未交付／返還証拠）が必須です")
+        else:
+            invalid("premise_kind が正しくありません")
+
+    def b5_line_check(db, settlement, lease, line, exclude_part_id):
+        kind = line["target_kind"]
+        if kind not in ("CHARGE", "EXPENSE_LIABILITY"):
+            invalid("target_kind が正しくありません")
+        row = b5_target(db, kind, line["target_id"])
+        applied = int(line["applied_amount"])
+        if applied < 0:
+            invalid("applied_amount は 0 以上です")
+        if kind == "CHARGE":
+            if int(row["lease_id"]) != int(lease["id"]):
+                invalid("対象 charge が当該 lease のものでは"
+                        "ありません")
+            if row["status"] == "CANCELLED":
+                invalid("取消済みの charge は控除対象外です")
+            if row["debtor_party_id"] is not None and \
+                    int(row["debtor_party_id"]) != \
+                    int(lease["tenant_party_id"]):
+                invalid("控除適格性: 当該借主に対する債務では"
+                        "ありません")
+            if str(row["due_date"]) > str(
+                    datetime.utcnow().date()):
+                invalid("控除適格性: 支払期限が到来していません")
+            if row["source_liability_id"] is not None:
+                pass  # converted charge IS the normative debt
+        else:
+            if int(row["cost_bearer_party_id"] or 0) != \
+                    int(lease["tenant_party_id"]):
+                invalid("控除適格性: 当該借主の負担ではありません")
+            if row["converted_charge_id"] is not None:
+                conflict("規範債務は変換先 charge です。liability は"
+                         "参照専用であり控除対象にできません"
+                         "（PATCH-02-02）")
+            det = db.execute(
+                """SELECT attribution_status FROM
+                   restoration_determinations WHERE tenant_id=?
+                   AND expense_item_id=? ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, row["expense_item_id"])).fetchone()
+            if det is not None and \
+                    det["attribution_status"] == "UNDETERMINED":
+                conflict("帰責未確定の責任は敷金控除の対象に"
+                         "なりません（§9.6）")
+        dispute = db.execute(
+            """SELECT id FROM deposit_settlement_disputes
+               WHERE tenant_id=? AND target_kind=? AND target_id=?
+                 AND status='OPEN' LIMIT 1""",
+            (TENANT_ID, kind, int(line["target_id"]))).fetchone()
+        if dispute is not None:
+            conflict("異議が OPEN の項目は確定対象から外れます"
+                     "（§9.5）")
+        unpaid = b5_target_unpaid(db, kind, row)
+        occupied = b5_occupancy(db, kind, int(line["target_id"]),
+                                exclude_part_id)
+        if applied > unpaid - occupied:
+            conflict("対象債務の有効未清償額（占用控除後）を"
+                     "超える控除はできません。試算をやり直して"
+                     "ください")
+        return row, unpaid
+
+    def b5_part_view(db, part):
+        view = dict(part)
+        rev = db.execute(
+            """SELECT COALESCE(MAX(revision_seq),0) AS s FROM
+               deposit_settlement_part_revisions WHERE tenant_id=?
+               AND part_id=?""", (TENANT_ID, part["id"])).fetchone()
+        view["effective_revision_seq"] = int(rev["s"])
+        return view
+
+    def b5_settlement_view(db, settlement):
+        view = dict(settlement)
+        deposit = get(db, "deposits", settlement["deposit_id"])
+        view["balance_b"] = b5_deposit_balance(db, deposit)
+        view["outstanding_h"] = b5_outstanding_h(db, settlement["id"])
+        view["reserve_r"] = b5_reserve_r(db, settlement["id"])
+        parts = db.execute(
+            """SELECT * FROM deposit_settlement_parts
+               WHERE tenant_id=? AND settlement_id=? ORDER BY
+               settlement_part_seq""",
+            (TENANT_ID, settlement["id"])).fetchall()
+        view["parts"] = [b5_part_view(db, p) for p in parts]
+        view["refunds"] = db.execute(
+            """SELECT * FROM deposit_refunds WHERE tenant_id=?
+               AND settlement_id=? ORDER BY id""",
+            (TENANT_ID, settlement["id"])).fetchall()
+        view["open_items"] = db.execute(
+            """SELECT * FROM open_items WHERE tenant_id=?
+               AND settlement_id=? ORDER BY id""",
+            (TENANT_ID, settlement["id"])).fetchall()
+        return view
+
+    def b5_recompute_settlement_status(db, actor, settlement, lease,
+                                       deposit):
+        remaining = 0
+        for charge in db.execute(
+                """SELECT * FROM rent_charges WHERE tenant_id=?
+                   AND lease_id=? AND status<>'CANCELLED'""",
+                (TENANT_ID, lease["id"])).fetchall():
+            remaining += max(0, b5_charge_unpaid(db, charge))
+        for liability in db.execute(
+                """SELECT el.* FROM expense_liabilities el
+                   WHERE el.tenant_id=? AND el.cost_bearer_party_id=?
+                     AND el.converted_charge_id IS NULL""",
+                (TENANT_ID, lease["tenant_party_id"])).fetchall():
+            remaining += max(0, b5_liability_unpaid(db, liability))
+        balance = b5_deposit_balance(db, deposit)
+        if int(deposit["agreed_amount"]) == 0 and remaining == 0 \
+                and balance == 0:
+            status, shortfall = "ZERO_COMPLETED", 0
+        elif remaining > balance:
+            status, shortfall = "SHORTFALL_DETERMINED", \
+                remaining - balance
+        else:
+            status, shortfall = "CONFIRMED", 0
+        if settlement["status"] != status or \
+                int(settlement["shortfall_amount"] or 0) != shortfall:
+            b5_update(db, actor, "deposit_settlements", settlement,
+                      dict(status=status,
+                           shortfall_amount=shortfall))
+        return status, shortfall
+
+    def b5_apply_part_lines(db, actor, settlement, part, lease,
+                            deposit, lines, revision_seq):
+        """Creates the lines + deposit_applications of one confirmed
+        revision inside the caller's transaction."""
+        created = []
+        for line in lines:
+            row, unpaid = b5_line_check(
+                db, settlement, lease, line, part["id"])
+            app_id = None
+            if int(line["applied_amount"]) > 0:
+                path = "OWNER_HELD" if settlement["custodian_type"] \
+                    == "OWNER" else "COMPANY_HELD"
+                app_id = insert(db, actor, "deposit_applications", dict(
+                    deposit_id=deposit["id"], application_path=path,
+                    applied_to_kind=line["target_kind"],
+                    applied_to_id=int(line["target_id"]),
+                    amount=int(line["applied_amount"]),
+                    settlement_ref=settlement["id"],
+                    accounting_month=str(
+                        datetime.utcnow().date())[:7] + "-01",
+                    idempotency_key=(
+                        f"b5-app:{part['id']}:{revision_seq}:"
+                        f"{line['target_kind']}:{line['target_id']}")))
+            line_id = insert(db, actor, "deposit_settlement_lines",
+                             dict(
+                    settlement_id=settlement["id"],
+                    part_id=part["id"], revision_seq=revision_seq,
+                    target_kind=line["target_kind"],
+                    target_id=int(line["target_id"]),
+                    target_version_ref=f"v{row['version']}",
+                    original_unpaid_amount=unpaid,
+                    applied_amount=int(line["applied_amount"]),
+                    remaining_amount=unpaid
+                    - int(line["applied_amount"]),
+                    application_id=app_id, occupancy_active=1))
+            created.append(line_id)
+        return created
+
+    def b5_confirm_core(db, actor, part, lines, authorized, meter,
+                        open_items_payload, external_evidence_ref):
+        settlement = get(db, "deposit_settlements",
+                         part["settlement_id"], lock=True)
+        lease = get(db, "leases", settlement["lease_id"], lock=True)
+        b5_lock_fund_accounts(db)
+        deposit = get(db, "deposits", settlement["deposit_id"],
+                      lock=True)
+        b5_lock_targets(db, lines)
+        settlement = get(db, "deposit_settlements",
+                         settlement["id"], lock=True)
+        part = get(db, "deposit_settlement_parts", part["id"],
+                   lock=True)
+        b5_assert_no_correction_hold(
+            db, actor, settlement["management_contract_id"],
+            settlement["id"])
+        b5_validate_premise(db, part, lease)
+        if settlement["custodian_type"] == "OWNER" and lines and \
+                not external_evidence_ref:
+            conflict("OWNER_HELD の控除は房东側の実際の控除証拠"
+                     "（外部控除の確認記録）が必須です（LC-50）")
+        if meter not in ("FINAL_BILLED", "EXCLUDED",
+                         "NOT_APPLICABLE"):
+            invalid("final_meter_status が正しくありません")
+        if meter == "EXCLUDED" and not open_items_payload:
+            invalid("未確定の変動費を控除対象外とする場合は "
+                    "open_items の実体保存が必須です（§9.3）")
+        suspect = None
+        d_total = 0
+        for line in lines:
+            b5_line_check(db, settlement, lease, line, part["id"])
+            d_total += int(line["applied_amount"])
+        balance_b = b5_deposit_balance(db, deposit)
+        hold_h = b5_outstanding_h(db, settlement["id"])
+        reserve_r = b5_reserve_r(db, settlement["id"])
+        q = min(balance_b - d_total - hold_h - reserve_r,
+                int(authorized))
+        if q < 0:
+            conflict("Q が負になります。対账異常として確定を"
+                     "拒否します（ゼロへの切り捨てで隠しません）")
+        line_ids = b5_apply_part_lines(
+            db, actor, settlement, part, lease, deposit, lines, 0)
+        open_item_ids = []
+        for item in open_items_payload or []:
+            open_item_ids.append(insert(db, actor, "open_items", dict(
+                settlement_id=settlement["id"],
+                item_kind=item.get("item_kind", "FINAL_METER"),
+                description=item["description"],
+                period_from=item.get("period_from"),
+                period_to=item.get("period_to"),
+                authorized_by=actor.user_id,
+                planned_route=item.get("planned_route"),
+                status="OPEN")))
+        snapshot = {
+            "settlement_id": settlement["id"], "part_id": part["id"],
+            "revision_seq": 0, "amount_b": balance_b,
+            "amount_d": d_total, "amount_h": hold_h,
+            "amount_r": reserve_r, "amount_a": int(authorized),
+            "amount_q": q, "line_ids": line_ids,
+            "auto_link_evidence": False,
+        }
+        snap_hash = b5_hash(b5_canon(snapshot))
+        snapshot["snapshot_hash"] = snap_hash
+        b5_update(db, actor, "deposit_settlement_parts", part, dict(
+            status="CONFIRMED", amount_b=balance_b, amount_d=d_total,
+            amount_h=hold_h, amount_r=reserve_r,
+            amount_a=int(authorized), amount_q=q,
+            confirmed_snapshot=b5_canon(snapshot),
+            snapshot_hash=snap_hash, confirmed_by=actor.user_id))
+        refund_id = None
+        if q > 0:
+            party = db.execute(
+                """SELECT * FROM parties WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, lease["tenant_party_id"])).fetchone()
+            payee_snapshot = {
+                "rights_holder_party_id": int(
+                    lease["tenant_party_id"]),
+                "rights_holder_name": (party or {}).get(
+                    "display_name") if party else None,
+                "fixed_at_confirmation": True,
+                "auto_link_evidence": False,
+            }
+            refund_id = insert(db, actor, "deposit_refunds", dict(
+                settlement_id=settlement["id"], part_id=part["id"],
+                revision_seq=0, deposit_id=deposit["id"], amount=q,
+                settled_amount=0,
+                rights_holder_party_id=int(
+                    lease["tenant_party_id"]),
+                payee_snapshot=b5_canon(payee_snapshot),
+                status="OPEN",
+                custodian_type=settlement["custodian_type"]))
+            db.execute(
+                """UPDATE deposit_refunds SET source_identity=?
+                   WHERE tenant_id=? AND id=?""",
+                (f"DEPOSIT_REFUND:{refund_id}", TENANT_ID, refund_id))
+            b5_update(db, actor, "deposit_settlements", settlement,
+                   dict(refund_obligation_ref=(
+                       f"DEPOSIT_REFUND:{refund_id}")))
+            event = b5_premise_event(db, lease["id"])
+            if event is not None:
+                try:
+                    insert(db, actor, "post_event_tasks", dict(
+                        source_event_id=event["id"],
+                        task_kind="DEPOSIT_REFUND_TRACKING",
+                        status="PENDING"))
+                except IntegrityError:
+                    insert(db, actor, "post_event_tasks", dict(
+                        source_event_id=event["id"],
+                        task_kind=(f"DEPOSIT_REFUND_TRACKING:"
+                                   f"{part['id']}"),
+                        status="PENDING"))
+        b5_update(db, actor, "deposit_settlements", settlement, dict(
+            confirmed_snapshot=b5_canon(snapshot),
+            package_hash=snap_hash))
+        status_now, _shortfall = b5_recompute_settlement_status(
+            db, actor, settlement, lease, deposit)
+        audit105(db, actor, "g105.b5.settlement_part.confirm",
+                 "deposit_settlement_parts", part["id"],
+                 ref=f"Q:{q} D:{d_total} B:{balance_b}")
+        return {"part_id": part["id"], "settlement_id":
+                settlement["id"], "amount_b": balance_b,
+                "amount_d": d_total, "amount_h": hold_h,
+                "amount_r": reserve_r, "amount_a": int(authorized),
+                "amount_q": q, "refund_id": refund_id,
+                "open_item_ids": open_item_ids,
+                "settlement_status": status_now,
+                "snapshot_hash": snap_hash}
+
+    # -- 9.1 three-layer verification ---------------------------------
+    @router.get("/deposits/{deposit_id}/three-layer",
+                dependencies=[Depends(b5_read)])
+    def b5_three_layer(deposit_id: int):
+        with connect() as db:
+            deposit = get(db, "deposits", deposit_id)
+            lease = get(db, "leases", deposit["lease_id"])
+            ledger = db.execute(
+                """SELECT COALESCE(SUM(amount),0) AS s FROM
+                   fund_ledger_entries WHERE tenant_id=?
+                   AND fund_category='DEPOSIT' AND source_id=?""",
+                (TENANT_ID, deposit_id)).fetchone()["s"]
+            received = int(deposit["received_amount"])
+            agreed = int(deposit["agreed_amount"])
+            state = "FULL" if agreed and received >= agreed else \
+                "PARTIAL" if received > 0 else "NONE"
+            return {
+                "agreed": {"amount": agreed,
+                           "custodian_type":
+                           deposit["custodian_type"],
+                           "lease_deposit_amount":
+                           int(lease["deposit_amount"])},
+                "plan": {"amount": agreed,
+                         "received_amount": received},
+                "received": {"amount": received, "state": state,
+                             "ledger_amount": int(ledger),
+                             "note": "未到账・分割受入も正常な状態"
+                             "として記録する（§9.1）"},
+            }
+
+    # -- 9.2 move-out inspections --------------------------------------
+    @router.post("/move-out-inspections", status_code=201)
+    def b5_create_inspection(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "lease_id", "termination_case_id", "scheduled_at",
+            "evidence_ref"),
+            required=("lease_id", "termination_case_id",
+                      "scheduled_at"))
+
+        def operation(db):
+            get(db, "leases", int(values["lease_id"]))
+            row_id = insert(db, actor, "move_out_inspections", dict(
+                lease_id=int(values["lease_id"]),
+                termination_case_id=int(
+                    values["termination_case_id"]),
+                scheduled_at=_pdt(values["scheduled_at"],
+                                  "scheduled_at"),
+                evidence_ref=values.get("evidence_ref"),
+                status="PLANNED"))
+            audit105(db, actor, "g105.b5.inspection.create",
+                     "move_out_inspections", row_id)
+            return {"id": row_id, "status": "PLANNED"}
+
+        return write(operation)
+
+    @router.post("/move-out-inspections/{row_id}/conduct")
+    def b5_conduct_inspection(row_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, (
+            "conducted_at", "attendees", "checklist_result",
+            "key_return", "tenant_confirmation", "unavailable_reason",
+            "conductor_user_id", "evidence_ref"),
+            required=("conducted_at", "attendees", "checklist_result",
+                      "key_return", "tenant_confirmation",
+                      "conductor_user_id"))
+        if int(values["conductor_user_id"]) != actor.user_id:
+            raise HTTPException(
+                403, "立会の実施記録は実施者本人が行います（§15）")
+        if values["tenant_confirmation"] not in ("PRESENT",
+                                                 "UNAVAILABLE"):
+            invalid("tenant_confirmation が正しくありません")
+        if values["tenant_confirmation"] == "UNAVAILABLE" and \
+                not values.get("unavailable_reason"):
+            invalid("UNAVAILABLE の場合は理由（不在・拒否・連絡不能"
+                    "等）が必須です")
+
+        def operation(db):
+            row = get(db, "move_out_inspections", row_id, lock=True)
+            if row["status"] != "PLANNED":
+                conflict("PLANNED の立会のみ実施できます")
+            record = {
+                "conducted_at": str(_pdt(values["conducted_at"],
+                                         "conducted_at")),
+                "attendees": values["attendees"],
+                "checklist_result": values["checklist_result"],
+                "key_return": values["key_return"],
+                "tenant_confirmation":
+                values["tenant_confirmation"],
+                "unavailable_reason": values.get(
+                    "unavailable_reason"),
+            }
+            b5_update(db, actor, "move_out_inspections", row, dict(
+                conducted_at=record["conducted_at"],
+                attendees=b5_canon(values["attendees"]),
+                checklist_result=b5_canon(
+                    values["checklist_result"]),
+                key_return=values["key_return"],
+                tenant_confirmation=values["tenant_confirmation"],
+                unavailable_reason=values.get("unavailable_reason"),
+                evidence_ref=values.get("evidence_ref"),
+                record_hash=b5_hash(b5_canon(record)),
+                status="CONDUCTED"))
+            audit105(db, actor, "g105.b5.inspection.conduct",
+                     "move_out_inspections", row_id,
+                     ref="UNAVAILABLE は明渡しの証拠にしない"
+                     if values["tenant_confirmation"] == "UNAVAILABLE"
+                     else "PRESENT")
+            return {"id": row_id, "status": "CONDUCTED"}
+
+        return write(operation)
+
+    @router.post("/move-out-inspections/{row_id}/revise",
+                 status_code=201)
+    def b5_revise_inspection(row_id: int, payload: dict,
+                             actor=Depends(manager)):
+        values = body_of(payload, ("reason", "changed_fields",
+                                   "evidence_ref"),
+                         required=("changed_fields",))
+
+        def operation(db):
+            row = get(db, "move_out_inspections", row_id, lock=True)
+            if row["status"] == "PLANNED":
+                conflict("CONDUCTED 以後の記録のみ revision で"
+                         "更正します")
+            last = db.execute(
+                """SELECT * FROM move_out_inspection_revisions
+                   WHERE tenant_id=? AND inspection_id=?
+                   ORDER BY revision_seq DESC LIMIT 1""",
+                (TENANT_ID, row_id)).fetchone()
+            seq = (int(last["revision_seq"]) + 1) if last else 1
+            prev_hash = last["revision_hash"] if last \
+                else row["record_hash"]
+            changed = values["changed_fields"]
+            rev_hash = b5_hash(
+                (prev_hash or "") + b5_canon(changed) + f":{seq}")
+            rev_id = insert_append(
+                db, actor, "move_out_inspection_revisions", dict(
+                    inspection_id=row_id, revision_seq=seq,
+                    reason=values.get("reason"),
+                    evidence_ref=values.get("evidence_ref"),
+                    changed_fields=b5_canon(changed),
+                    prev_revision_hash=prev_hash,
+                    revision_hash=rev_hash))
+            audit105(db, actor, "g105.b5.inspection.revise",
+                     "move_out_inspections", row_id,
+                     ref=f"seq:{seq}")
+            return {"id": rev_id, "revision_seq": seq}
+
+        return write(operation)
+
+    @router.get("/move-out-inspections/{row_id}/current",
+                dependencies=[Depends(b5_read)])
+    def b5_inspection_current(row_id: int):
+        with connect() as db:
+            row = get(db, "move_out_inspections", row_id)
+            current = {
+                "conducted_at": str(row["conducted_at"]),
+                "attendees": _jload(row["attendees"]),
+                "checklist_result": _jload(row["checklist_result"]),
+                "key_return": row["key_return"],
+                "tenant_confirmation": row["tenant_confirmation"],
+                "unavailable_reason": row["unavailable_reason"],
+            }
+            revs = db.execute(
+                """SELECT * FROM move_out_inspection_revisions
+                   WHERE tenant_id=? AND inspection_id=?
+                   ORDER BY revision_seq""",
+                (TENANT_ID, row_id)).fetchall()
+            prev_hash = row["record_hash"]
+            for expect_seq, rev in enumerate(revs, start=1):
+                changed = _jload(rev["changed_fields"], {}) or {}
+                expect_hash = b5_hash(
+                    (prev_hash or "") + b5_canon(changed)
+                    + f":{expect_seq}")
+                if int(rev["revision_seq"]) != expect_seq or \
+                        rev["prev_revision_hash"] != prev_hash or \
+                        rev["revision_hash"] != expect_hash:
+                    raise HTTPException(
+                        409, "revision チェーンが壊れています。"
+                        "現在値として採用しません（異常）")
+                for key, val in changed.items():
+                    current[key] = val
+                prev_hash = rev["revision_hash"]
+            return {"id": row_id, "status": row["status"],
+                    "current": current,
+                    "revision_count": len(revs)}
+
+    @router.post("/move-out-inspections/{row_id}/close")
+    def b5_close_inspection(row_id: int, payload: dict,
+                            actor=Depends(manager)):
+        values = body_of(payload, ("reason_reconfirmed", "dispute_id"))
+
+        def operation(db):
+            row = get(db, "move_out_inspections", row_id, lock=True)
+            if row["status"] != "CONDUCTED":
+                conflict("CONDUCTED の立会のみ閉鎖できます")
+            basis = None
+            if row["tenant_confirmation"] == "UNAVAILABLE":
+                if values.get("reason_reconfirmed"):
+                    basis = "REASON_RECONFIRMED"
+                elif values.get("dispute_id"):
+                    dispute = get(db, "deposit_settlement_disputes",
+                                  int(values["dispute_id"]))
+                    if dispute["status"] != "OPEN":
+                        conflict("係属中の異議参照が必要です")
+                    basis = "DISPUTE_PENDING"
+                else:
+                    conflict("UNAVAILABLE のまま閉じるには理由の"
+                             "再確認又は係属中の異議参照が必須です"
+                             "（未確定のまま閉じない）")
+            b5_update(db, actor, "move_out_inspections", row, dict(
+                status="CLOSED", close_basis=basis,
+                dispute_id=values.get("dispute_id")))
+            audit105(db, actor, "g105.b5.inspection.close",
+                     "move_out_inspections", row_id, ref=basis or "")
+            return {"id": row_id, "status": "CLOSED"}
+
+        return write(operation)
+
+    # -- normative debt view (PATCH-02-02 judgement surface) ----------
+    @router.get("/leases/{lease_id}/settlement-debts",
+                dependencies=[Depends(b5_read)])
+    def b5_settlement_debts(lease_id: int, suspect_charge_id:
+                            int = None, suspect_liability_id:
+                            int = None):
+        with connect() as db:
+            lease = get(db, "leases", lease_id)
+            debts = []
+            for charge in db.execute(
+                    """SELECT * FROM rent_charges WHERE tenant_id=?
+                       AND lease_id=? AND status<>'CANCELLED'
+                       ORDER BY id""",
+                    (TENANT_ID, lease_id)).fetchall():
+                debts.append({
+                    "target_kind": "CHARGE", "target_id": charge["id"],
+                    "amount": int(charge["amount"]),
+                    "unpaid": b5_charge_unpaid(db, charge),
+                    "normative": True,
+                    "converted_from_liability":
+                    charge["source_liability_id"]})
+            for liability in db.execute(
+                    """SELECT el.* FROM expense_liabilities el
+                       WHERE el.tenant_id=?
+                         AND el.cost_bearer_party_id=? ORDER BY el.id""",
+                    (TENANT_ID, lease["tenant_party_id"])).fetchall():
+                debts.append({
+                    "target_kind": "EXPENSE_LIABILITY",
+                    "target_id": liability["id"],
+                    "amount": int(liability["amount"]),
+                    "unpaid": b5_liability_unpaid(db, liability),
+                    "normative":
+                    liability["converted_charge_id"] is None,
+                    "converted_charge_id":
+                    liability["converted_charge_id"]})
+            out = {"lease_id": lease_id, "debts": debts}
+            if suspect_charge_id and suspect_liability_id:
+                charge = get(db, "rent_charges", suspect_charge_id)
+                liability = get(db, "expense_liabilities",
+                                suspect_liability_id)
+                established = (
+                    charge["source_liability_id"] is not None
+                    and int(charge["source_liability_id"])
+                    == int(suspect_liability_id)
+                    and liability["converted_charge_id"] is not None
+                    and int(liability["converted_charge_id"])
+                    == int(suspect_charge_id))
+                out["suspected_pair_status"] = "CONVERTED" if \
+                    established else "CONFIRMATION_QUEUE"
+            return out
+
+    # -- settlements / parts -------------------------------------------
+    @router.post("/deposit-settlements", status_code=201)
+    def b5_create_settlement(payload: dict, actor=Depends(hq_finance)):
+        values = body_of(payload, ("deposit_id", "idempotency_key"),
+                         required=("deposit_id", "idempotency_key"))
+
+        def operation(db):
+            existing = db.execute(
+                """SELECT * FROM deposit_settlements WHERE tenant_id=?
+                   AND idempotency_key=?""",
+                (TENANT_ID, values["idempotency_key"])).fetchone()
+            if existing is not None:
+                if int(existing["deposit_id"]) != \
+                        int(values["deposit_id"]):
+                    conflict("冪等キーが別の deposit で使われて"
+                             "います")
+                return {"id": existing["id"], "replayed": True}
+            deposit = get(db, "deposits", int(values["deposit_id"]))
+            row_id = insert(db, actor, "deposit_settlements", dict(
+                deposit_id=deposit["id"], lease_id=deposit["lease_id"],
+                management_contract_id=
+                deposit["management_contract_id"],
+                custodian_type=deposit["custodian_type"],
+                status="DRAFT",
+                idempotency_key=values["idempotency_key"]))
+            audit105(db, actor, "g105.b5.settlement.create",
+                     "deposit_settlements", row_id)
+            return {"id": row_id, "status": "DRAFT"}
+
+        return write(operation)
+
+    @router.get("/deposit-settlements/{row_id}",
+                dependencies=[Depends(b5_read)])
+    def b5_get_settlement(row_id: int):
+        with connect() as db:
+            settlement = get(db, "deposit_settlements", row_id)
+            return b5_settlement_view(db, settlement)
+
+    @router.post("/deposit-settlements/{row_id}/parts",
+                 status_code=201)
+    def b5_draft_part(row_id: int, payload: dict,
+                      actor=Depends(hq_finance)):
+        values = body_of(payload, (
+            "part_kind", "premise_kind", "basis_ref",
+            "idempotency_key"),
+            required=("part_kind", "premise_kind", "idempotency_key"))
+        if values["part_kind"] not in ("STANDARD", "EARLY_RETURN"):
+            invalid("part_kind が正しくありません")
+
+        def operation(db):
+            settlement = get(db, "deposit_settlements", row_id,
+                             lock=True)
+            existing = db.execute(
+                """SELECT * FROM deposit_settlement_parts
+                   WHERE tenant_id=? AND idempotency_key=?""",
+                (TENANT_ID, values["idempotency_key"])).fetchone()
+            if existing is not None:
+                return {"id": existing["id"], "replayed": True}
+            seq = db.execute(
+                """SELECT COALESCE(MAX(settlement_part_seq),0)+1
+                   AS s FROM deposit_settlement_parts
+                   WHERE tenant_id=? AND settlement_id=?""",
+                (TENANT_ID, row_id)).fetchone()["s"]
+            part_id = insert(db, actor, "deposit_settlement_parts",
+                             dict(
+                    settlement_id=row_id,
+                    settlement_part_seq=int(seq),
+                    part_kind=values["part_kind"],
+                    premise_kind=values["premise_kind"],
+                    basis_ref=values.get("basis_ref"),
+                    status="DRAFT",
+                    idempotency_key=values["idempotency_key"],
+                    drafted_by=actor.user_id))
+            audit105(db, actor, "g105.b5.part.draft",
+                     "deposit_settlement_parts", part_id)
+            return {"id": part_id, "settlement_part_seq": int(seq)}
+
+        return write(operation)
+
+    @router.post("/deposit-settlement-parts/{part_id}/trial")
+    def b5_trial_part(part_id: int, payload: dict,
+                      actor=Depends(require_roles(
+                          "manager", "hq_finance", "executive"))):
+        values = body_of(payload, ("lines",), required=("lines",))
+        with connect() as db:
+            part = get(db, "deposit_settlement_parts", part_id)
+            settlement = get(db, "deposit_settlements",
+                             part["settlement_id"])
+            lease = get(db, "leases", settlement["lease_id"])
+            deposit = get(db, "deposits", settlement["deposit_id"])
+            lines = []
+            for line in values["lines"]:
+                row = b5_target(db, line["target_kind"],
+                                line["target_id"])
+                lines.append({
+                    "target_kind": line["target_kind"],
+                    "target_id": int(line["target_id"]),
+                    "original_unpaid_amount": b5_target_unpaid(
+                        db, line["target_kind"], row),
+                    "occupied_amount": b5_occupancy(
+                        db, line["target_kind"],
+                        int(line["target_id"]), part_id),
+                    "applied_amount": int(line["applied_amount"]),
+                    "trial_only": True})
+            return {"part_id": part_id, "lines": lines,
+                    "amount_b": b5_deposit_balance(db, deposit),
+                    "amount_h": b5_outstanding_h(
+                        db, settlement["id"]),
+                    "amount_r": b5_reserve_r(db, settlement["id"]),
+                    "marked": "試算"}
+
+    @router.post("/deposit-settlement-parts/{part_id}/confirm")
+    def b5_confirm_part(part_id: int, payload: dict,
+                        actor=Depends(executive)):
+        values = body_of(payload, (
+            "lines", "authorized_amount", "final_meter_status",
+            "open_items", "external_evidence_ref",
+            "suspect_liability_id"),
+            required=("lines", "authorized_amount",
+                      "final_meter_status"))
+
+        def operation(db):
+            part = get(db, "deposit_settlement_parts", part_id)
+            if part["status"] == "CONFIRMED":
+                snap = _jload(part["confirmed_snapshot"], {}) or {}
+                req = snap.get("request") or {}
+                same = (req.get("authorized_amount")
+                        == values["authorized_amount"]
+                        and req.get("lines") == values["lines"])
+                if not same:
+                    conflict("確定済み part の再確定は revision で"
+                             "行います（内容の異なる再送は冪等再生"
+                             "ではありません）")
+                refund = db.execute(
+                    """SELECT id FROM deposit_refunds WHERE tenant_id=?
+                       AND part_id=? AND revision_seq=?""",
+                    (TENANT_ID, part_id,
+                     snap.get("revision_seq", 0))).fetchone()
+                return {"part_id": part_id,
+                        "amount_b": snap.get("amount_b"),
+                        "amount_d": snap.get("amount_d"),
+                        "amount_h": snap.get("amount_h"),
+                        "amount_r": snap.get("amount_r"),
+                        "amount_a": snap.get("amount_a"),
+                        "amount_q": snap.get("amount_q"),
+                        "refund_id": refund["id"] if refund else None,
+                        "replayed": True}
+            if part["drafted_by"] is not None and \
+                    int(part["drafted_by"]) == actor.user_id:
+                raise HTTPException(
+                    403, "確定は起票者以外の executive が行います"
+                    "（§15）")
+            if values.get("suspect_liability_id"):
+                for line in values["lines"]:
+                    if line["target_kind"] != "CHARGE":
+                        continue
+                    charge = get(db, "rent_charges",
+                                 int(line["target_id"]))
+                    liability = get(db, "expense_liabilities",
+                                    int(values[
+                                        "suspect_liability_id"]))
+                    if charge["source_liability_id"] is None and \
+                            liability[
+                                "converted_charge_id"] is None:
+                        conflict("変換関係がどちらの字段にも記録"
+                                 "されておらず同一性だけが疑われる"
+                                 "ため、確定を止めて確認キューへ"
+                                 "回します（LC-49）")
+            result = b5_confirm_core(
+                db, actor, part, values["lines"],
+                values["authorized_amount"],
+                values["final_meter_status"], values.get("open_items"),
+                values.get("external_evidence_ref"))
+            part_now = get(db, "deposit_settlement_parts", part_id)
+            snap = _jload(part_now["confirmed_snapshot"], {}) or {}
+            snap["request"] = {
+                "lines": values["lines"],
+                "authorized_amount": values["authorized_amount"]}
+            db.execute(
+                """UPDATE deposit_settlement_parts
+                   SET confirmed_snapshot=? WHERE tenant_id=? AND id=?""",
+                (b5_canon(snap), TENANT_ID, part_id))
+            return result
+
+        return write(operation)
+
+    @router.post("/deposit-settlement-parts/{part_id}/revise")
+    def b5_revise_part(part_id: int, payload: dict,
+                       actor=Depends(executive)):
+        values = body_of(payload, (
+            "lines", "authorized_amount", "reason", "evidence_ref"),
+            required=("lines", "authorized_amount", "reason"))
+
+        def operation(db):
+            part = get(db, "deposit_settlement_parts", part_id,
+                       lock=True)
+            if part["status"] != "CONFIRMED":
+                conflict("確定済み part のみ revision できます")
+            settlement = get(db, "deposit_settlements",
+                             part["settlement_id"], lock=True)
+            lease = get(db, "leases", settlement["lease_id"],
+                        lock=True)
+            b5_lock_fund_accounts(db)
+            deposit = get(db, "deposits", settlement["deposit_id"],
+                          lock=True)
+            b5_lock_targets(db, values["lines"])
+            part = get(db, "deposit_settlement_parts", part_id,
+                       lock=True)
+            refund = db.execute(
+                """SELECT * FROM deposit_refunds WHERE tenant_id=?
+                   AND part_id=? ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, part_id)).fetchone()
+            if refund is not None and refund["status"] in (
+                    "INSTRUCTED", "UNKNOWN"):
+                conflict("返還義務が INSTRUCTED／UNKNOWN の間は"
+                         "占用を更正で先行解放しません（§9.5 (v)）")
+            old_lines = db.execute(
+                """SELECT * FROM deposit_settlement_lines
+                   WHERE tenant_id=? AND part_id=? AND
+                   occupancy_active=1""",
+                (TENANT_ID, part_id)).fetchall()
+            for old in old_lines:
+                if old["application_id"]:
+                    insert(db, actor, "deposit_applications", dict(
+                        deposit_id=deposit["id"],
+                        application_path="COMPANY_HELD",
+                        applied_to_kind=old["target_kind"],
+                        applied_to_id=old["target_id"],
+                        amount=int(old["applied_amount"]),
+                        settlement_ref=settlement["id"],
+                        reversal_of_id=int(old["application_id"]),
+                        idempotency_key=(
+                            f"b5-app-rev:{old['application_id']}")))
+                db.execute(
+                    """UPDATE deposit_settlement_lines
+                       SET occupancy_active=0 WHERE tenant_id=?
+                         AND id=?""", (TENANT_ID, old["id"]))
+            last_rev = db.execute(
+                """SELECT COALESCE(MAX(revision_seq),0) AS s FROM
+                   deposit_settlement_part_revisions
+                   WHERE tenant_id=? AND part_id=?""",
+                (TENANT_ID, part_id)).fetchone()["s"]
+            new_seq = int(last_rev) + 1
+            d_total = 0
+            for line in values["lines"]:
+                b5_line_check(db, settlement, lease, line, part_id)
+                d_total += int(line["applied_amount"])
+            # The revision recomputes THIS part's obligation from
+            # the balance attributable to it: money already settled
+            # under the part's own refund obligation is added back
+            # (the over-settled difference is exactly what a
+            # recovery claim then pursues, section 9.5).
+            balance_b = b5_deposit_balance(db, deposit) + (
+                int(refund["settled_amount"]) if refund else 0)
+            hold_h = b5_outstanding_h(
+                db, settlement["id"],
+                exclude_refund_id=refund["id"] if refund else None)
+            reserve_r = b5_reserve_r(db, settlement["id"])
+            q = min(balance_b - d_total - hold_h - reserve_r,
+                    int(values["authorized_amount"]))
+            if q < 0:
+                conflict("Q が負になります。対账異常として更正を"
+                         "拒否します")
+            b5_apply_part_lines(db, actor, settlement, part, lease,
+                                deposit, values["lines"], new_seq)
+            snapshot = {
+                "settlement_id": settlement["id"],
+                "part_id": part_id, "revision_seq": new_seq,
+                "amount_b": balance_b, "amount_d": d_total,
+                "amount_h": hold_h, "amount_r": reserve_r,
+                "amount_a": int(values["authorized_amount"]),
+                "amount_q": q, "auto_link_evidence": False,
+                "request": {"lines": values["lines"],
+                            "authorized_amount":
+                            values["authorized_amount"]},
+            }
+            snap_hash = b5_hash(b5_canon(snapshot))
+            snapshot["snapshot_hash"] = snap_hash
+            insert_append(db, actor,
+                          "deposit_settlement_part_revisions", dict(
+                    part_id=part_id, revision_seq=new_seq,
+                    reason=values["reason"],
+                    evidence_ref=values.get("evidence_ref"),
+                    prev_revision_hash=part["snapshot_hash"],
+                    revision_hash=snap_hash, amount_b=balance_b,
+                    amount_d=d_total, amount_h=hold_h,
+                    amount_r=reserve_r,
+                    amount_a=int(values["authorized_amount"]),
+                    amount_q=q,
+                    lines_snapshot=b5_canon(values["lines"])))
+            b5_update(db, actor, "deposit_settlement_parts", part, dict(
+                amount_b=balance_b, amount_d=d_total, amount_h=hold_h,
+                amount_r=reserve_r,
+                amount_a=int(values["authorized_amount"]),
+                amount_q=q, confirmed_snapshot=b5_canon(snapshot),
+                snapshot_hash=snap_hash))
+            if refund is not None:
+                new_amount = max(q, int(refund["settled_amount"]))
+                db.execute(
+                    """UPDATE deposit_refunds SET amount=?,
+                       revision_seq=? WHERE tenant_id=? AND id=?""",
+                    (new_amount, new_seq, TENANT_ID, refund["id"]))
+            b5_recompute_settlement_status(db, actor, settlement,
+                                           lease, deposit)
+            audit105(db, actor, "g105.b5.part.revise",
+                     "deposit_settlement_parts", part_id,
+                     ref=f"rev:{new_seq} Q:{q}")
+            return {"part_id": part_id, "revision_seq": new_seq,
+                    "amount_b": balance_b, "amount_d": d_total,
+                    "amount_h": hold_h, "amount_r": reserve_r,
+                    "amount_q": q, "snapshot_hash": snap_hash}
+
+        return write(operation)
+
+    # -- shortfall state machine ----------------------------------------
+    @router.post("/deposit-settlements/{row_id}/shortfall-present")
+    def b5_shortfall_present(row_id: int, payload: dict,
+                             actor=Depends(manager)):
+        def operation(db):
+            settlement = get(db, "deposit_settlements", row_id,
+                             lock=True)
+            if settlement["status"] != "SHORTFALL_DETERMINED":
+                conflict("SHORTFALL_DETERMINED の精算のみ提示"
+                         "できます")
+            b5_update(db, actor, "deposit_settlements", settlement,
+                   dict(status="SHORTFALL_PRESENTED"))
+            audit105(db, actor, "g105.b5.shortfall.present",
+                     "deposit_settlements", row_id,
+                     ref=f"amount:{settlement['shortfall_amount']}")
+            return {"id": row_id, "status": "SHORTFALL_PRESENTED"}
+
+        return write(operation)
+
+    @router.post("/deposit-settlements/{row_id}/shortfall-transfer")
+    def b5_shortfall_transfer(row_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, ("target_ref",),
+                         required=("target_ref",))
+
+        def operation(db):
+            settlement = get(db, "deposit_settlements", row_id,
+                             lock=True)
+            if settlement["status"] not in (
+                    "SHORTFALL_DETERMINED", "SHORTFALL_PRESENTED"):
+                conflict("不足確定済みの精算のみ移管できます")
+            case = db.execute(
+                """SELECT * FROM termination_cases WHERE tenant_id=?
+                   AND subject_type='LEASE' AND subject_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, settlement["lease_id"])).fetchone()
+            if case is None:
+                conflict("移管記録には termination case が必要です")
+            transfer_id = insert(db, actor, "responsibility_transfers",
+                                 dict(
+                    transfer_id=0, case_id=int(case["case_id"]),
+                    item_key="DEPOSIT_SHORTFALL",
+                    transfer_kind="DEPOSIT_SHORTFALL_COLLECTION",
+                    target_ref=values["target_ref"],
+                    amount=int(settlement["shortfall_amount"]),
+                    status="PENDING_ACCEPTANCE"))
+            db.execute(
+                """UPDATE responsibility_transfers SET transfer_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (transfer_id, TENANT_ID, transfer_id))
+            b5_update(db, actor, "deposit_settlements", settlement,
+                   dict(status="SHORTFALL_TRACKING"))
+            audit105(db, actor, "g105.b5.shortfall.transfer",
+                     "deposit_settlements", row_id,
+                     ref=f"transfer:{transfer_id}")
+            return {"id": row_id, "status": "SHORTFALL_TRACKING",
+                    "transfer_id": transfer_id}
+
+        return write(operation)
+
+    @router.post("/deposit-settlements/{row_id}/shortfall-resolve")
+    def b5_shortfall_resolve(row_id: int, payload: dict,
+                             actor=Depends(executive)):
+        def operation(db):
+            settlement = get(db, "deposit_settlements", row_id,
+                             lock=True)
+            if settlement["status"] not in (
+                    "SHORTFALL_DETERMINED", "SHORTFALL_PRESENTED",
+                    "SHORTFALL_TRACKING"):
+                conflict("不足状態の精算のみ解消できます")
+            b5_update(db, actor, "deposit_settlements", settlement,
+                   dict(status="SHORTFALL_RESOLVED",
+                        shortfall_amount=0))
+            audit105(db, actor, "g105.b5.shortfall.resolve",
+                     "deposit_settlements", row_id)
+            return {"id": row_id, "status": "SHORTFALL_RESOLVED"}
+
+        return write(operation)
+
+    # -- 9.3 open items ---------------------------------------------------
+    @router.post("/open-items/{row_id}/complete")
+    def b5_complete_open_item(row_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, (
+            "completion_basis", "final_charge_id", "completion_ref",
+            "target_ref"),
+            required=("completion_basis",))
+        if values["completion_basis"] not in (
+                "RECOVERED", "NOT_REQUIRED", "TRANSFERRED"):
+            invalid("完了謂述は (i) 回収完了 (ii) 正式に不要 "
+                    "(iii) 責任移転 のいずれかです")
+
+        def operation(db):
+            item = get(db, "open_items", row_id, lock=True)
+            if item["status"] == "COMPLETED":
+                conflict("完了済みの open_item です")
+            if values["completion_basis"] == "RECOVERED":
+                if not values.get("final_charge_id"):
+                    conflict("完了謂述 (i): 最終請求の生成と回収"
+                             "完了（消込済み）が必要です。"
+                             "「請求済み」は完了ではありません")
+                charge = get(db, "rent_charges",
+                             int(values["final_charge_id"]),
+                             lock=True)
+                if b5_charge_unpaid(db, charge) != 0:
+                    conflict("完了謂述 (i): 最終請求の回収が"
+                             "完了していません")
+            elif values["completion_basis"] == "NOT_REQUIRED":
+                if not values.get("completion_ref"):
+                    invalid("完了謂述 (ii): 正式に不要と確定した"
+                            "根拠記録が必須です")
+            else:
+                if not values.get("target_ref"):
+                    invalid("完了謂述 (iii): 責任移転記録の移管先"
+                            "参照が必須です")
+                settlement = get(db, "deposit_settlements",
+                                 item["settlement_id"])
+                case = db.execute(
+                    """SELECT * FROM termination_cases
+                       WHERE tenant_id=? AND subject_type='LEASE'
+                         AND subject_id=? ORDER BY id DESC LIMIT 1""",
+                    (TENANT_ID, settlement["lease_id"])).fetchone()
+                if case is not None:
+                    tid = insert(db, actor,
+                                 "responsibility_transfers", dict(
+                            transfer_id=0,
+                            case_id=int(case["case_id"]),
+                            item_key="OPEN_ITEM",
+                            transfer_kind=(
+                                "RESIDUAL_RECEIVABLE_COLLECTION"),
+                            target_ref=values["target_ref"],
+                            status="PENDING_ACCEPTANCE"))
+                    db.execute(
+                        """UPDATE responsibility_transfers
+                           SET transfer_id=? WHERE tenant_id=?
+                             AND id=?""",
+                        (tid, TENANT_ID, tid))
+            b5_update(db, actor, "open_items", item, dict(
+                status="COMPLETED",
+                completion_basis=values["completion_basis"],
+                completion_ref=values.get("completion_ref")
+                or values.get("target_ref"),
+                final_charge_id=values.get("final_charge_id")))
+            audit105(db, actor, "g105.b5.open_item.complete",
+                     "open_items", row_id,
+                     ref=values["completion_basis"])
+            return {"id": row_id, "status": "COMPLETED"}
+
+        return write(operation)
+
+    @router.get("/deposit-settlements/{row_id}/meter-closure",
+                dependencies=[Depends(b5_read)])
+    def b5_meter_closure(row_id: int):
+        with connect() as db:
+            settlement = get(db, "deposit_settlements", row_id)
+            items = db.execute(
+                """SELECT status FROM open_items WHERE tenant_id=?
+                   AND settlement_id=?""",
+                (TENANT_ID, row_id)).fetchall()
+            complete = all(i["status"] == "COMPLETED" for i in items)
+            return {"settlement_id": row_id,
+                    "meter_complete": complete,
+                    "open_item_count": len(items),
+                    "completed_count": sum(
+                        1 for i in items
+                        if i["status"] == "COMPLETED"),
+                    "note": "§6.4 敷金精算項目の判定材料"
+                    "（判定面は B3 実装を消費）"}
+
+    # -- 9.5 disputes ------------------------------------------------------
+    @router.post("/deposit-settlement-disputes", status_code=201)
+    def b5_create_dispute(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "settlement_id", "settlement_line_id", "target_kind",
+            "target_id", "content", "disputed_amount", "agreed_amount",
+            "reserved_amount", "reserve_basis_ref", "evidence_ref"),
+            required=("target_kind", "target_id", "content",
+                      "disputed_amount"))
+
+        def operation(db):
+            row = b5_target(db, values["target_kind"],
+                            values["target_id"])
+            total_item = int(row["amount"])
+            existing = db.execute(
+                """SELECT COALESCE(SUM(disputed_amount +
+                   agreed_amount),0) AS s FROM
+                   deposit_settlement_disputes WHERE tenant_id=?
+                   AND target_kind=? AND target_id=?
+                   AND status IN ('OPEN','AGREED')""",
+                (TENANT_ID, values["target_kind"],
+                 int(values["target_id"]))).fetchone()["s"]
+            # Section 9.5 four-amount model: the item amount is
+            # split into agreed + disputed; the reserve is the
+            # hold-back OF the disputed slice (it feeds R in the Q
+            # formula), not a third additive slice.
+            split = (int(values["disputed_amount"])
+                     + int(values.get("agreed_amount") or 0))
+            if int(existing) + split > total_item:
+                invalid("合意済金額＋争点金額は項目金額を分割する"
+                        "関係にあり、合計は項目金額を超えません")
+            if int(values.get("reserved_amount") or 0) \
+                    > int(values["disputed_amount"]):
+                invalid("保留額は争点金額の内数であり、争点金額を"
+                        "超えません")
+            row_id = insert(db, actor, "deposit_settlement_disputes",
+                            dict(
+                    settlement_id=values.get("settlement_id"),
+                    settlement_line_id=values.get(
+                        "settlement_line_id"),
+                    target_kind=values["target_kind"],
+                    target_id=int(values["target_id"]),
+                    content=values["content"],
+                    disputed_amount=int(values["disputed_amount"]),
+                    agreed_amount=int(
+                        values.get("agreed_amount") or 0),
+                    reserved_amount=int(
+                        values.get("reserved_amount") or 0),
+                    reserve_basis_ref=values.get("reserve_basis_ref"),
+                    evidence_ref=values.get("evidence_ref"),
+                    status="OPEN",
+                    disputed_at=datetime.utcnow()))
+            audit105(db, actor, "g105.b5.dispute.create",
+                     "deposit_settlement_disputes", row_id)
+            return {"id": row_id, "status": "OPEN",
+                    "settlement_line_id":
+                    values.get("settlement_line_id")}
+
+        return write(operation)
+
+    @router.post("/deposit-settlement-disputes/{row_id}/resolve")
+    def b5_resolve_dispute(row_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, ("resolution_ref",),
+                         required=("resolution_ref",))
+
+        def operation(db):
+            row = get(db, "deposit_settlement_disputes", row_id,
+                      lock=True)
+            if row["status"] == "RESOLVED":
+                conflict("解決済みの異議です")
+            b5_update(db, actor, "deposit_settlement_disputes", row,
+                   dict(status="RESOLVED",
+                        resolution_ref=values["resolution_ref"]))
+            audit105(db, actor, "g105.b5.dispute.resolve",
+                     "deposit_settlement_disputes", row_id,
+                     ref=values["resolution_ref"])
+            return {"id": row_id, "status": "RESOLVED"}
+
+        return write(operation)
+
+    @router.post("/deposit-settlement-disputes/{row_id}/escalate")
+    def b5_escalate_dispute(row_id: int, payload: dict,
+                            actor=Depends(manager)):
+        def operation(db):
+            row = get(db, "deposit_settlement_disputes", row_id,
+                      lock=True)
+            if row["status"] != "OPEN":
+                conflict("OPEN の異議のみ升级できます")
+            b5_update(db, actor, "deposit_settlement_disputes", row,
+                   dict(status="ESCALATED"))
+            return {"id": row_id, "status": "ESCALATED"}
+
+        return write(operation)
+
+    # -- PATCH-04-02 document qualification --------------------------------
+    @router.get("/deposit-settlement-parts/{part_id}/"
+                "document-qualification",
+                dependencies=[Depends(b5_read)])
+    def b5_document_qualification(part_id: int, revision_seq:
+                                  int = None):
+        with connect() as db:
+            part = get(db, "deposit_settlement_parts", part_id)
+            view = b5_part_view(db, part)
+            effective = view["effective_revision_seq"]
+            disputed = db.execute(
+                """SELECT COALESCE(SUM(d.reserved_amount),0) AS s
+                   FROM deposit_settlement_disputes d
+                   JOIN deposit_settlement_lines l
+                     ON l.tenant_id=d.tenant_id
+                    AND l.target_kind=d.target_kind
+                    AND l.target_id=d.target_id
+                   WHERE d.tenant_id=? AND l.part_id=?
+                     AND d.status='OPEN'""",
+                (TENANT_ID, part_id)).fetchone()["s"]
+            eligible = part["status"] == "CONFIRMED"
+            reason = None
+            if not eligible:
+                reason = "PART_NOT_CONFIRMED"
+            elif revision_seq is not None and \
+                    int(revision_seq) != effective:
+                eligible, reason = False, "REVISION_SUPERSEDED"
+            return {
+                "eligible": eligible, "reason": reason,
+                "business_root_key": (
+                    f"DEPOSIT-SETTLE:{part['settlement_id']}:{part_id}"),
+                "source_fact_ref": {
+                    "settlement_part_id": part_id,
+                    "revision_seq": effective,
+                    "snapshot_hash": part["snapshot_hash"]},
+                "disputed_amount": int(disputed),
+                "note": "確定と返還実績は別の事実であり、実際の"
+                "返還前に支払完了とは表示しない"}
+
+    @router.post("/deposit-settlements/{row_id}/attach-document")
+    def b5_attach_document(row_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, (
+            "part_id", "revision_seq", "snapshot_hash",
+            "document_instance_id"),
+            required=("part_id", "revision_seq", "snapshot_hash",
+                      "document_instance_id"))
+
+        def operation(db):
+            settlement = get(db, "deposit_settlements", row_id,
+                             lock=True)
+            part = get(db, "deposit_settlement_parts",
+                       int(values["part_id"]), lock=True)
+            view = b5_part_view(db, part)
+            if part["status"] != "CONFIRMED" or \
+                    int(values["revision_seq"]) != \
+                    view["effective_revision_seq"] or \
+                    values["snapshot_hash"] != part["snapshot_hash"]:
+                conflict("精算書の発行資格は具体的な part＋有効な "
+                         "revision＋不可変スナップショットに绑定"
+                         "します（PATCH-04-02）")
+            b5_update(db, actor, "deposit_settlements", settlement, dict(
+                document_instance_id=int(
+                    values["document_instance_id"]),
+                package_hash=values["snapshot_hash"]))
+            audit105(db, actor, "g105.b5.settlement.attach_document",
+                     "deposit_settlements", row_id,
+                     ref=f"part:{part['id']}")
+            return {"id": row_id,
+                    "document_instance_id":
+                    int(values["document_instance_id"])}
+
+        return write(operation)
+
+    # -- 9.6 restoration determinations -------------------------------------
+    @router.post("/restoration-determinations", status_code=201)
+    def b5_create_restoration(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "expense_item_id", "area", "cause_kind", "years_used",
+            "repair_scope", "basis", "evidence_ref",
+            "move_in_evidence_ref"),
+            required=("expense_item_id", "cause_kind"))
+        if values["cause_kind"] not in ("WEAR", "NEGLIGENCE",
+                                        "OTHER"):
+            invalid("損傷の原因区分が正しくありません")
+
+        def operation(db):
+            get(db, "expense_items", int(values["expense_item_id"]))
+            attribution = "DETERMINED" if values.get(
+                "move_in_evidence_ref") else "UNDETERMINED"
+            row_id = insert(db, actor, "restoration_determinations",
+                            dict(
+                    expense_item_id=int(values["expense_item_id"]),
+                    area=values.get("area"),
+                    cause_kind=values["cause_kind"],
+                    years_used=values.get("years_used"),
+                    repair_scope=values.get("repair_scope"),
+                    basis=values.get("basis"),
+                    evidence_ref=values.get("evidence_ref"),
+                    move_in_evidence_ref=values.get(
+                        "move_in_evidence_ref"),
+                    attribution_status=attribution,
+                    determined_by=actor.user_id,
+                    determined_at=datetime.utcnow()))
+            audit105(db, actor, "g105.b5.restoration.create",
+                     "restoration_determinations", row_id,
+                     ref=attribution)
+            return {"id": row_id, "attribution_status": attribution}
+
+        return write(operation)
+
+    @router.get("/expense-items/{item_id}/restoration-determination",
+                dependencies=[Depends(b5_read)])
+    def b5_get_restoration(item_id: int):
+        with connect() as db:
+            row = db.execute(
+                """SELECT * FROM restoration_determinations
+                   WHERE tenant_id=? AND expense_item_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, item_id)).fetchone()
+            if row is None:
+                raise HTTPException(404, "負担確定記録がありません")
+            return row
+
+    # -- PATCH-03-01 refund execution ---------------------------------------
+    @router.get("/deposit-refunds/{row_id}",
+                dependencies=[Depends(b5_read)])
+    def b5_get_refund(row_id: int):
+        with connect() as db:
+            row = get(db, "deposit_refunds", row_id)
+            view = dict(row)
+            view["outstanding_amount"] = int(row["amount"]) \
+                - int(row["settled_amount"])
+            view["attempts"] = db.execute(
+                """SELECT * FROM deposit_refund_attempts
+                   WHERE tenant_id=? AND deposit_refund_id=?
+                   ORDER BY attempt_seq""",
+                (TENANT_ID, row_id)).fetchall()
+            return view
+
+    @router.post("/deposit-refunds/{row_id}/instruct")
+    def b5_instruct_refund(row_id: int, payload: dict,
+                           actor=Depends(hq_finance)):
+        def operation(db):
+            row = get(db, "deposit_refunds", row_id, lock=True)
+            if row["status"] not in ("OPEN", "PARTIALLY_SETTLED"):
+                conflict("起票できる状態の返還義務ではありません")
+            b5_update(db, actor, "deposit_refunds", row,
+                   dict(drafted_by=actor.user_id))
+            audit105(db, actor, "g105.b5.refund.instruct",
+                     "deposit_refunds", row_id)
+            return {"id": row_id, "drafted_by": actor.user_id}
+
+        return write(operation)
+
+    def b5_handover_blocked(db, lease_id):
+        arrangement = db.execute(
+            """SELECT id FROM audit_logs
+               WHERE action='g105.b4.handover_arrangement'
+                 AND target_type='leases' AND target_id=? LIMIT 1""",
+            (lease_id,)).fetchone()
+        if arrangement is None:
+            return False
+        event = db.execute(
+            """SELECT id FROM lifecycle_events WHERE tenant_id=?
+               AND subject_type='LEASE' AND subject_id=?
+               AND event_kind='RECONTRACT_HANDOVER'
+               AND confirmation_status='CONFIRMED' LIMIT 1""",
+            (TENANT_ID, lease_id)).fetchone()
+        return event is None
+
+    @router.post("/deposit-refunds/{row_id}/execute")
+    def b5_execute_refund(row_id: int, payload: dict,
+                          actor=Depends(executive)):
+        values = body_of(payload, ("external_evidence_ref",
+                                   "legal_basis_ref"))
+
+        def operation(db):
+            row = get(db, "deposit_refunds", row_id, lock=True)
+            settlement = get(db, "deposit_settlements",
+                             row["settlement_id"], lock=True)
+            lease = get(db, "leases", settlement["lease_id"],
+                        lock=True)
+            b5_lock_fund_accounts(db)
+            deposit = get(db, "deposits", row["deposit_id"],
+                          lock=True)
+            row = get(db, "deposit_refunds", row_id, lock=True)
+            if row["drafted_by"] is None:
+                conflict("返還実行は起票（hq_finance）が先行します")
+            if int(row["drafted_by"]) == actor.user_id:
+                raise HTTPException(
+                    403, "承認は起票者以外の executive が行います"
+                    "（§15）")
+            if row["status"] not in ("OPEN", "PARTIALLY_SETTLED"):
+                conflict("実行できる状態の返還義務ではありません")
+            b5_assert_no_correction_hold(
+                db, actor, settlement["management_contract_id"],
+                settlement["id"])
+            if b5_handover_blocked(db, lease["id"]):
+                conflict("交接前の返還義務は実行資格を持ちません"
+                         "（§8.2／PATCH-03-01）")
+            outstanding = int(row["amount"]) - int(
+                row["settled_amount"])
+            seq = db.execute(
+                """SELECT COALESCE(MAX(attempt_seq),0)+1 AS s FROM
+                   deposit_refund_attempts WHERE tenant_id=?
+                   AND deposit_refund_id=?""",
+                (TENANT_ID, row_id)).fetchone()["s"]
+            if row["custodian_type"] == "OWNER":
+                if not values.get("external_evidence_ref"):
+                    invalid("OWNER 保管の返還は外部事実の確認記録"
+                            "が必須です（実出口は作りません）")
+                attempt_id = insert_append(
+                    db, actor, "deposit_refund_attempts", dict(
+                        deposit_refund_id=row_id,
+                        attempt_seq=int(seq),
+                        executor_attempt_ref=(
+                            f"DEPOSIT_REFUND:{row_id}:A{seq}"),
+                        submitted_at=datetime.utcnow(),
+                        channel="EXTERNAL_CONFIRMATION",
+                        status="CONFIRMED", amount=outstanding,
+                        bank_evidence_ref=values[
+                            "external_evidence_ref"]))
+                b5_update(db, actor, "deposit_refunds", row, dict(
+                    status="EXTERNAL_CONFIRMED",
+                    settled_amount=int(row["amount"]),
+                    approved_by=actor.user_id))
+                audit105(db, actor, "g105.b5.refund.execute_external",
+                         "deposit_refunds", row_id)
+                return {"id": row_id, "attempt_id": attempt_id,
+                        "source_identity":
+                        f"DEPOSIT_REFUND:{row_id}",
+                        "external_confirmation": True}
+            if row["custodian_type"] == "OTHER" and \
+                    not values.get("legal_basis_ref"):
+                invalid("OTHER 保管の返還は独立した合法処置の根拠"
+                        "記録が必須です")
+            hold_total = b5_outstanding_h(db, settlement["id"])
+            balance = b5_deposit_balance(db, deposit)
+            if hold_total > balance:
+                conflict("資金資格は特定 deposit の未占用残額に"
+                         "限定されます（自義務の占用は実行を"
+                         "妨げません）")
+            attempt_id = insert_append(
+                db, actor, "deposit_refund_attempts", dict(
+                    deposit_refund_id=row_id, attempt_seq=int(seq),
+                    executor_attempt_ref=(
+                        f"DEPOSIT_REFUND:{row_id}:A{seq}"),
+                    submitted_at=datetime.utcnow(), channel="BANK",
+                    status="SUBMITTED", amount=outstanding))
+            b5_update(db, actor, "deposit_refunds", row, dict(
+                status="INSTRUCTED", approved_by=actor.user_id))
+            audit105(db, actor, "g105.b5.refund.execute",
+                     "deposit_refunds", row_id,
+                     ref=f"attempt:{seq}")
+            return {"id": row_id, "attempt_id": attempt_id,
+                    "source_identity": f"DEPOSIT_REFUND:{row_id}",
+                    "status": "INSTRUCTED"}
+
+        return write(operation)
+
+    @router.post("/deposit-refund-attempts/{attempt_id}/result")
+    def b5_refund_attempt_result(attempt_id: int, payload: dict,
+                                 actor=Depends(finance_or_exec)):
+        values = body_of(payload, (
+            "result", "amount", "bank_evidence_ref",
+            "not_debited_evidence_ref"),
+            required=("result",))
+        if values["result"] not in ("CONFIRMED", "FAILED",
+                                     "UNKNOWN", "RETURNED"):
+            invalid("result が正しくありません")
+
+        def operation(db):
+            # Positive control (acceptance 14.6-3): registering a
+            # bank result that has actually occurred is NEVER
+            # blocked by a hold or a consumer gate.
+            attempt = get(db, "deposit_refund_attempts", attempt_id,
+                          lock=True)
+            refund = get(db, "deposit_refunds",
+                         attempt["deposit_refund_id"], lock=True)
+            settlement = get(db, "deposit_settlements",
+                             refund["settlement_id"], lock=True)
+            deposit = get(db, "deposits", refund["deposit_id"],
+                          lock=True)
+            result = values["result"]
+            amount = int(values.get("amount") or 0)
+            if result == "CONFIRMED":
+                if not values.get("bank_evidence_ref"):
+                    invalid("銀行証拠参照が必須です")
+                clash = db.execute(
+                    """SELECT id FROM deposit_refund_attempts
+                       WHERE tenant_id=? AND bank_evidence_ref=?
+                         AND id<>?""",
+                    (TENANT_ID, values["bank_evidence_ref"],
+                     attempt_id)).fetchone()
+                if clash is not None:
+                    conflict("銀行証拠は 1 件の attempt にのみ"
+                             "帰属させます（使い回し禁止）")
+                if amount <= 0 or amount > int(attempt["amount"]):
+                    invalid("確定額は試行額の範囲内です")
+                db.execute(
+                    """UPDATE deposit_refund_attempts SET status=
+                       'CONFIRMED', bank_evidence_ref=? WHERE
+                       tenant_id=? AND id=?""",
+                    (values["bank_evidence_ref"], TENANT_ID,
+                     attempt_id))
+                if refund["custodian_type"] == "MANAGER":
+                    db.execute(
+                        """UPDATE deposits SET refunded_amount=
+                           refunded_amount+? WHERE tenant_id=?
+                             AND id=?""",
+                        (amount, TENANT_ID, deposit["id"]))
+                settled = int(refund["settled_amount"]) + amount
+                new_status = "CONFIRMED" if settled >= int(
+                    refund["amount"]) else "PARTIALLY_SETTLED"
+                b5_update(db, actor, "deposit_refunds", refund, dict(
+                    status=new_status, settled_amount=settled,
+                    bank_evidence_ref=values["bank_evidence_ref"]))
+                if new_status == "CONFIRMED":
+                    b5_update(db, actor, "deposit_settlements",
+                           settlement,
+                           dict(actual_completed_at=datetime
+                                .utcnow()))
+                audit105(db, actor, "g105.b5.refund.result_confirmed",
+                         "deposit_refund_attempts", attempt_id,
+                         ref=f"amount:{amount}")
+                return {"attempt_id": attempt_id,
+                        "refund_status": new_status,
+                        "settled_amount": settled}
+            if result == "RETURNED":
+                if not values.get("bank_evidence_ref"):
+                    invalid("組戻しは銀行証拠が必須です")
+                if int(refund["settled_amount"]) < amount \
+                        or amount <= 0:
+                    invalid("戻入額は清償済額の範囲内です")
+                rev_id = insert(db, actor, "reversal_records", dict(
+                    reversal_id=0, reversal_of=attempt_id,
+                    reversal_kind="DEPOSIT_REFUND_RETURN",
+                    amount=amount,
+                    bank_evidence_ref=values["bank_evidence_ref"],
+                    basis_ref=f"DEPOSIT_REFUND:{refund['id']}",
+                    idempotency_key=(
+                        f"b5-return:{attempt_id}:"
+                        f"{values['bank_evidence_ref']}")))
+                db.execute(
+                    """UPDATE reversal_records SET reversal_id=?
+                       WHERE tenant_id=? AND id=?""",
+                    (rev_id, TENANT_ID, rev_id))
+                if refund["custodian_type"] == "MANAGER":
+                    db.execute(
+                        """UPDATE deposits SET refunded_amount=
+                           refunded_amount-? WHERE tenant_id=?
+                             AND id=?""",
+                        (amount, TENANT_ID, deposit["id"]))
+                settled = int(refund["settled_amount"]) - amount
+                b5_update(db, actor, "deposit_refunds", refund, dict(
+                    status="PARTIALLY_SETTLED",
+                    settled_amount=settled))
+                audit105(db, actor, "g105.b5.refund.result_returned",
+                         "deposit_refund_attempts", attempt_id,
+                         ref=f"reversal:{rev_id}")
+                return {"attempt_id": attempt_id,
+                        "reversal_record_id": rev_id,
+                        "settled_amount": settled}
+            if result == "FAILED":
+                if not values.get("not_debited_evidence_ref"):
+                    invalid("FAILED の確定には未出金の銀行証拠確認"
+                            "が必須です")
+                db.execute(
+                    """UPDATE deposit_refund_attempts SET status=
+                       'FAILED', not_debited_evidence_ref=? WHERE
+                       tenant_id=? AND id=?""",
+                    (values["not_debited_evidence_ref"], TENANT_ID,
+                     attempt_id))
+                b5_update(db, actor, "deposit_refunds", refund,
+                       dict(status="OPEN"))
+                audit105(db, actor, "g105.b5.refund.result_failed",
+                         "deposit_refund_attempts", attempt_id)
+                return {"attempt_id": attempt_id,
+                        "refund_status": "OPEN"}
+            db.execute(
+                """UPDATE deposit_refund_attempts SET status=
+                   'UNKNOWN' WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, attempt_id))
+            b5_update(db, actor, "deposit_refunds", refund,
+                   dict(status="UNKNOWN"))
+            audit105(db, actor, "g105.b5.refund.result_unknown",
+                     "deposit_refund_attempts", attempt_id)
+            return {"attempt_id": attempt_id,
+                    "refund_status": "UNKNOWN"}
+
+        return write(operation)
+
+    @router.post("/deposit-refunds/{row_id}/resubmit")
+    def b5_resubmit_refund(row_id: int, payload: dict,
+                           actor=Depends(executive)):
+        values = body_of(payload, (
+            "not_debited_evidence_ref", "executive_decision_ref"),
+            required=("not_debited_evidence_ref",))
+
+        def operation(db):
+            row = get(db, "deposit_refunds", row_id, lock=True)
+            if row["status"] == "UNKNOWN":
+                conflict("UNKNOWN の間は再送信しません。結果が"
+                         "確定してから再提出します")
+            if row["status"] != "OPEN":
+                conflict("再提出できる状態ではありません")
+            last = db.execute(
+                """SELECT * FROM deposit_refund_attempts
+                   WHERE tenant_id=? AND deposit_refund_id=?
+                   ORDER BY attempt_seq DESC LIMIT 1""",
+                (TENANT_ID, row_id)).fetchone()
+            if last is None or last["status"] != "FAILED" or \
+                    not last["not_debited_evidence_ref"]:
+                conflict("再試行は銀行証拠により未出金が確認"
+                         "できた場合に限ります")
+            if int(row["resubmit_count"]) >= 3 and \
+                    not values.get("executive_decision_ref"):
+                conflict("再提出上限 3 回に到達しました。"
+                         "executive の裁決記録が必要です")
+            seq = int(last["attempt_seq"]) + 1
+            outstanding = int(row["amount"]) - int(
+                row["settled_amount"])
+            attempt_id = insert_append(
+                db, actor, "deposit_refund_attempts", dict(
+                    deposit_refund_id=row_id, attempt_seq=seq,
+                    executor_attempt_ref=(
+                        f"DEPOSIT_REFUND:{row_id}:A{seq}"),
+                    submitted_at=datetime.utcnow(), channel="BANK",
+                    status="SUBMITTED", amount=outstanding,
+                    not_debited_evidence_ref=values[
+                        "not_debited_evidence_ref"]))
+            b5_update(db, actor, "deposit_refunds", row, dict(
+                status="INSTRUCTED",
+                resubmit_count=int(row["resubmit_count"]) + 1))
+            audit105(db, actor, "g105.b5.refund.resubmit",
+                     "deposit_refunds", row_id, ref=f"seq:{seq}")
+            return {"id": row_id, "attempt_id": attempt_id,
+                    "attempt_seq": seq}
+
+        return write(operation)
+
+    @router.post("/deposit-refunds/{row_id}/convert")
+    def b5_convert_refund(row_id: int, payload: dict,
+                          actor=Depends(executive)):
+        values = body_of(payload, ("new_deposit_id",),
+                         required=("new_deposit_id",))
+
+        def operation(db):
+            row = get(db, "deposit_refunds", row_id, lock=True)
+            settlement = get(db, "deposit_settlements",
+                             row["settlement_id"], lock=True)
+            lease = get(db, "leases", settlement["lease_id"],
+                        lock=True)
+            b5_lock_fund_accounts(db)
+            old_deposit = get(db, "deposits", row["deposit_id"],
+                              lock=True)
+            new_deposit = get(db, "deposits",
+                              int(values["new_deposit_id"]), lock=True)
+            row = get(db, "deposit_refunds", row_id, lock=True)
+            arrangement = db.execute(
+                """SELECT detail FROM audit_logs
+                   WHERE action='g105.b4.handover_arrangement'
+                     AND target_type='leases' AND target_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (lease["id"],)).fetchone()
+            detail = (_jload(arrangement["detail"], {})
+                      if arrangement else {}) or {}
+            ref = detail.get("ref") or {}
+            if ref.get("deposit_path") != "CONVERSION":
+                conflict("変換は引継ぎ安排で経路 (b) が記録された"
+                         "場合にのみ成立します（§9.7）")
+            # Acceptance 14.6-3 (b): conversion settles the old
+            # obligation fragment -- same consumer gate as the
+            # refund-execution and recovery-consumption points.
+            b5_assert_no_correction_hold(
+                db, actor, settlement["management_contract_id"],
+                settlement["id"])
+            if row["status"] != "OPEN" or \
+                    int(row["settled_amount"]) != 0:
+                conflict("変換の対象は未清償の残額片段のみです"
+                         "（実行状態・清償済み片段は変換不可）")
+            if old_deposit["custodian_type"] != "MANAGER" or \
+                    new_deposit["custodian_type"] != "MANAGER":
+                conflict("変換は同一保管主体（MANAGER→MANAGER）"
+                         "の場合にのみ成立します")
+            amount = int(row["amount"])
+            group_id = f"CG:{lease['id']}:{new_deposit['lease_id']}"
+            try:
+                db.execute(
+                    """UPDATE deposit_refunds SET
+                       conversion_group_id=?, settled_amount=?,
+                       status='CONFIRMED' WHERE tenant_id=? AND id=?""",
+                    (group_id, amount, TENANT_ID, row_id))
+            except IntegrityError:
+                conflict("同一引継ぎ安排からは conversion_group "
+                         "は 1 件のみです")
+            db.execute(
+                """UPDATE deposits SET transferred_amount=
+                   transferred_amount+? WHERE tenant_id=? AND id=?""",
+                (amount, TENANT_ID, old_deposit["id"]))
+            db.execute(
+                """UPDATE deposits SET received_amount=
+                   received_amount+? WHERE tenant_id=? AND id=?""",
+                (amount, TENANT_ID, new_deposit["id"]))
+            account = db.execute(
+                """SELECT id FROM fund_accounts WHERE tenant_id=?
+                   ORDER BY id LIMIT 1""", (TENANT_ID,)).fetchone()
+            if account is not None:
+                for direction, dep in (("OUT", old_deposit),
+                                       ("IN", new_deposit)):
+                    insert(db, actor, "fund_ledger_entries", dict(
+                        entry_code=(f"B5-CG-{row_id}-{direction}"),
+                        transaction_group_id=group_id,
+                        fund_account_id=int(account["id"]),
+                        management_contract_id=
+                        dep["management_contract_id"],
+                        fund_category="DEPOSIT",
+                        entry_type="CONVERSION",
+                        direction=direction, amount=amount,
+                        posting_date=datetime.utcnow().date(),
+                        accounting_month=str(
+                            datetime.utcnow().date())[:7] + "-01",
+                        source_type="DEPOSIT_CONVERSION",
+                        source_id=row_id))
+            audit105(db, actor, "g105.b5.refund.convert",
+                     "deposit_refunds", row_id, ref=group_id)
+            return {"id": row_id, "conversion_group_id": group_id,
+                    "amount": amount,
+                    "old_decrease": amount, "offset_amount": amount,
+                    "new_increase": amount}
+
+        return write(operation)
+
+    # -- 9.5 recovery claims + PATCH-03-10 -----------------------------------
+    def b5_claim_view(db, claim):
+        view = dict(claim)
+        view["remaining_amount"] = int(claim["amount"]) \
+            - int(claim["recovered_amount"]) \
+            - int(claim["offset_amount"])
+        last_off = db.execute(
+            """SELECT id FROM reversal_records WHERE tenant_id=?
+               AND reversal_kind='RECOVERY_OFFSET'
+               AND basis_ref LIKE ? ORDER BY id DESC LIMIT 1""",
+            (TENANT_ID, f"claim:{claim['id']}:%")).fetchone()
+        view["last_offset_record_id"] = last_off["id"] \
+            if last_off else None
+        return view
+
+    @router.post("/recovery-claims", status_code=201)
+    def b5_generate_claim(payload: dict,
+                          actor=Depends(service_only)):
+        values = body_of(payload, (
+            "part_id", "revision_seq", "basis_kind", "basis_id",
+            "amount", "debtor_party_id", "source_fund_category"),
+            required=("part_id", "revision_seq", "basis_kind",
+                      "basis_id", "amount", "debtor_party_id",
+                      "source_fund_category"))
+        if values["basis_kind"] not in ("AGREEMENT_EVENT",
+                                        "LEGAL_DETERMINATION"):
+            invalid("回収債権の生成根拠は新しい合意事実又は "
+                    "CONFIRMED の legal_determinations のみです")
+
+        def operation(db):
+            part = get(db, "deposit_settlement_parts",
+                       int(values["part_id"]))
+            if part["status"] != "CONFIRMED":
+                conflict("確定済み part の更正事務からのみ生成"
+                         "します")
+            if values["basis_kind"] == "AGREEMENT_EVENT":
+                basis = get(db, "lifecycle_events",
+                            int(values["basis_id"]))
+                if basis["event_kind"] != "RECOVERY_CLAIM_BASIS" \
+                        or basis[
+                            "confirmation_status"] != "CONFIRMED":
+                    conflict("根拠の合意事実が CONFIRMED では"
+                             "ありません")
+            else:
+                basis = get(db, "legal_determinations",
+                            int(values["basis_id"]))
+                if basis["determination_status"] != "CONFIRMED":
+                    conflict("根拠の legal_determinations が "
+                             "CONFIRMED ではありません")
+            idem = (f"{values['part_id']}:{values['revision_seq']}:"
+                    f"{values['basis_kind']}:{values['basis_id']}")
+            try:
+                claim_id = insert(db, actor, "recovery_claims", dict(
+                    settlement_part_id=int(values["part_id"]),
+                    part_revision_seq=int(values["revision_seq"]),
+                    basis_kind=values["basis_kind"],
+                    basis_ref=(f"{values['basis_kind']}:"
+                               f"{values['basis_id']}"),
+                    debtor_party_id=int(values["debtor_party_id"]),
+                    debtor_snapshot=b5_canon({
+                        "party_id": int(values["debtor_party_id"]),
+                        "fixed_at_generation": True}),
+                    amount=int(values["amount"]), recovered_amount=0,
+                    offset_amount=0,
+                    source_fund_category=values[
+                        "source_fund_category"],
+                    status="OPEN", idempotency_key=idem))
+            except IntegrityError:
+                conflict("同一の（対象精算 revision＋根拠記録）"
+                         "からは回収債権を二重に生成しません")
+            db.execute(
+                """UPDATE recovery_claims SET claim_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (claim_id, TENANT_ID, claim_id))
+            audit105(db, actor, "g105.b5.recovery.generate",
+                     "recovery_claims", claim_id, ref=idem)
+            return {"id": claim_id, "claim_id": claim_id,
+                    "idempotency_key": idem}
+
+        return write(operation)
+
+    @router.get("/recovery-claims/{row_id}",
+                dependencies=[Depends(b5_read)])
+    def b5_get_claim(row_id: int):
+        with connect() as db:
+            claim = get(db, "recovery_claims", row_id)
+            return b5_claim_view(db, claim)
+
+    @router.post("/recovery-claims/{row_id}/apply-payment")
+    def b5_apply_payment(row_id: int, payload: dict,
+                         actor=Depends(hq_finance)):
+        values = body_of(payload, (
+            "payment_id", "amount", "attribution_fund_account_id"),
+            required=("payment_id", "amount",
+                      "attribution_fund_account_id"))
+
+        def operation(db):
+            claim = get(db, "recovery_claims", row_id, lock=True)
+            settlement_part = get(db, "deposit_settlement_parts",
+                                  claim["settlement_part_id"])
+            settlement = get(db, "deposit_settlements",
+                             settlement_part["settlement_id"])
+            lease = get(db, "leases", settlement["lease_id"],
+                        lock=True)
+            b5_assert_no_correction_hold(
+                db, actor, settlement["management_contract_id"],
+                settlement["id"])
+            account = get(db, "fund_accounts",
+                          int(values["attribution_fund_account_id"]),
+                          lock=True)
+            payment = get(db, "payments", int(values["payment_id"]),
+                          lock=True)
+            if claim["status"] != "OPEN":
+                conflict("OPEN の回収債権のみ消込できます")
+            if payment["payer_party_id"] is None or int(
+                    payment["payer_party_id"]) != int(
+                    claim["debtor_party_id"]):
+                conflict("消込の三者対応が取れません（入金の"
+                         "支払者と債権の債務主体スナップショット"
+                         "が一致しません）")
+            if int(payment["fund_account_id"]) != int(account["id"]):
+                conflict("消込の三者対応が取れません（入金口座と"
+                         "帰属資金口座が一致しません）")
+            amount = int(values["amount"])
+            remaining = int(claim["amount"]) - int(
+                claim["recovered_amount"]) - int(
+                claim["offset_amount"])
+            if amount <= 0 or amount > remaining:
+                conflict("消込累計は有効債権額を超えません")
+            seq = db.execute(
+                """SELECT COUNT(*) AS n FROM reversal_records
+                   WHERE tenant_id=? AND
+                   reversal_kind='RECOVERY_APPLICATION'
+                   AND reversal_of=?""",
+                (TENANT_ID, row_id)).fetchone()["n"]
+            rec_id = insert(db, actor, "reversal_records", dict(
+                reversal_id=0, reversal_of=row_id,
+                reversal_kind="RECOVERY_APPLICATION", amount=amount,
+                basis_ref=f"payment:{payment['id']}",
+                idempotency_key=(
+                    f"b5-rcapp:{row_id}:{payment['id']}:{seq}")))
+            db.execute(
+                """UPDATE reversal_records SET reversal_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (rec_id, TENANT_ID, rec_id))
+            recovered = int(claim["recovered_amount"]) + amount
+            new_status = "SETTLED" if recovered + int(
+                claim["offset_amount"]) >= int(
+                claim["amount"]) else "OPEN"
+            b5_update(db, actor, "recovery_claims", claim, dict(
+                recovered_amount=recovered, status=new_status))
+            audit105(db, actor, "g105.b5.recovery.apply_payment",
+                     "recovery_claims", row_id,
+                     ref=f"payment:{payment['id']}")
+            return {"id": row_id, "recovered_amount": recovered,
+                    "remaining_amount": int(claim["amount"])
+                    - recovered - int(claim["offset_amount"]),
+                    "status": new_status,
+                    "record_id": rec_id,
+                    "source_fund_category":
+                    claim["source_fund_category"]}
+
+        return write(operation)
+
+    @router.post("/recovery-claims/{row_id}/offset")
+    def b5_offset_claim(row_id: int, payload: dict,
+                        actor=Depends(executive)):
+        values = body_of(payload, (
+            "liability_refund_id", "amount", "legal_basis_ref",
+            "drafted_by"),
+            required=("liability_refund_id", "amount",
+                      "legal_basis_ref", "drafted_by"))
+        if int(values["drafted_by"]) == actor.user_id:
+            raise HTTPException(
+                403, "相殺の承認は起票者以外の executive が行い"
+                "ます（§15）")
+
+        def operation(db):
+            claim = get(db, "recovery_claims", row_id, lock=True)
+            refund = get(db, "deposit_refunds",
+                         int(values["liability_refund_id"]),
+                         lock=True)
+            if claim["status"] != "OPEN":
+                conflict("OPEN の回収債権のみ相殺できます")
+            # Acceptance 14.6-3 (b): the offset is a recovery
+            # consumption commit point too -- the consumer gate
+            # locks the guard rows of the liability-side settlement
+            # and re-validates under the lock before any amount is
+            # settled on either side.
+            liability_settlement = get(
+                db, "deposit_settlements", refund["settlement_id"],
+                lock=True)
+            b5_assert_no_correction_hold(
+                db, actor,
+                liability_settlement["management_contract_id"],
+                liability_settlement["id"])
+            if int(refund["rights_holder_party_id"] or 0) != int(
+                    claim["debtor_party_id"]):
+                conflict("相殺は同一当事者に対して当社が負う金額"
+                         "との間でのみ行います")
+            c_remain = int(claim["amount"]) - int(
+                claim["recovered_amount"]) - int(
+                claim["offset_amount"])
+            l_remain = int(refund["amount"]) - int(
+                refund["settled_amount"])
+            h_existing = 0
+            for rec in db.execute(
+                    """SELECT * FROM reversal_records
+                       WHERE tenant_id=? AND
+                       reversal_kind='RECOVERY_OFFSET'
+                       AND reversal_of=?""",
+                    (TENANT_ID, refund["id"])).fetchall():
+                reversed_amt = db.execute(
+                    """SELECT COALESCE(SUM(amount),0) AS s FROM
+                       reversal_records WHERE tenant_id=? AND
+                       reversal_kind='RECOVERY_REVERSAL'
+                       AND reversal_of=?""",
+                    (TENANT_ID, rec["id"])).fetchone()["s"]
+                h_existing += int(rec["amount"]) - int(reversed_amt)
+            cap = min(c_remain, l_remain - h_existing)
+            amount = min(int(values["amount"]), cap)
+            if amount <= 0:
+                conflict("相殺上限 S ≤ min(C, L−H) が 0 以下です")
+            seq = db.execute(
+                """SELECT COUNT(*) AS n FROM reversal_records
+                   WHERE tenant_id=? AND
+                   reversal_kind='RECOVERY_OFFSET' AND reversal_of=?""",
+                (TENANT_ID, refund["id"])).fetchone()["n"]
+            rec_id = insert(db, actor, "reversal_records", dict(
+                reversal_id=0, reversal_of=int(refund["id"]),
+                reversal_kind="RECOVERY_OFFSET", amount=amount,
+                basis_ref=f"claim:{row_id}:{values['legal_basis_ref']}",
+                idempotency_key=(
+                    f"b5-rcoff:{row_id}:{refund['id']}:{seq}")))
+            db.execute(
+                """UPDATE reversal_records SET reversal_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (rec_id, TENANT_ID, rec_id))
+            offset_total = int(claim["offset_amount"]) + amount
+            new_status = "SETTLED" if offset_total + int(
+                claim["recovered_amount"]) >= int(
+                claim["amount"]) else "OPEN"
+            b5_update(db, actor, "recovery_claims", claim, dict(
+                offset_amount=offset_total, status=new_status))
+            settled = int(refund["settled_amount"]) + amount
+            b5_update(db, actor, "deposit_refunds", refund, dict(
+                settled_amount=settled,
+                status="CONFIRMED" if settled >= int(
+                    refund["amount"]) else "PARTIALLY_SETTLED"))
+            audit105(db, actor, "g105.b5.recovery.offset",
+                     "recovery_claims", row_id,
+                     ref=f"S:{amount} cap:{cap}")
+            return {"id": row_id, "offset_amount": amount,
+                    "offset_total": offset_total,
+                    "remaining_amount": int(claim["amount"])
+                    - int(claim["recovered_amount"]) - offset_total,
+                    "cap": cap, "record_id": rec_id}
+
+        return write(operation)
+
+    @router.post("/recovery-claims/{row_id}/reverse")
+    def b5_reverse_claim(row_id: int, payload: dict,
+                         actor=Depends(executive)):
+        values = body_of(payload, ("record_id", "amount"),
+                         required=("record_id", "amount"))
+
+        def operation(db):
+            claim = get(db, "recovery_claims", row_id, lock=True)
+            record = get(db, "reversal_records",
+                         int(values["record_id"]), lock=True)
+            already = db.execute(
+                """SELECT COALESCE(SUM(amount),0) AS s FROM
+                   reversal_records WHERE tenant_id=? AND
+                   reversal_kind='RECOVERY_REVERSAL'
+                   AND reversal_of=?""",
+                (TENANT_ID, record["id"])).fetchone()["s"]
+            amount = int(values["amount"])
+            if amount <= 0 or amount > int(record["amount"]) \
+                    - int(already):
+                conflict("逆向額は原実行額から既逆向額を差し引い"
+                         "た残額を超えません")
+            rev_id = insert(db, actor, "reversal_records", dict(
+                reversal_id=0, reversal_of=int(record["id"]),
+                reversal_kind="RECOVERY_REVERSAL", amount=amount,
+                basis_ref=f"claim:{row_id}",
+                idempotency_key=(
+                    f"b5-rcrev:{record['id']}:{int(already)}")))
+            db.execute(
+                """UPDATE reversal_records SET reversal_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (rev_id, TENANT_ID, rev_id))
+            recovered = int(claim["recovered_amount"])
+            offset = int(claim["offset_amount"])
+            if record["reversal_kind"] == "RECOVERY_APPLICATION":
+                recovered -= amount
+                b5_update(db, actor, "recovery_claims", claim, dict(
+                    recovered_amount=recovered, status="OPEN"))
+            elif record["reversal_kind"] == "RECOVERY_OFFSET":
+                offset -= amount
+                b5_update(db, actor, "recovery_claims", claim, dict(
+                    offset_amount=offset, status="OPEN"))
+                refund = get(db, "deposit_refunds",
+                             int(record["reversal_of"]), lock=True)
+                settled = int(refund["settled_amount"]) - amount
+                b5_update(db, actor, "deposit_refunds", refund, dict(
+                    settled_amount=settled,
+                    status="PARTIALLY_SETTLED" if settled > 0
+                    else "OPEN"))
+            else:
+                invalid("逆向対象の記録種別が正しくありません")
+            audit105(db, actor, "g105.b5.recovery.reverse",
+                     "recovery_claims", row_id,
+                     ref=f"record:{record['id']}")
+            return {"id": row_id,
+                    "remaining_amount": int(claim["amount"])
+                    - recovered - offset}
+
+        return write(operation)
+
+    @router.post("/recovery-claims/{row_id}/writeoff")
+    def b5_writeoff_claim(row_id: int, payload: dict,
+                          actor=Depends(executive)):
+        values = body_of(payload, ("reason",), required=("reason",))
+
+        def operation(db):
+            claim = get(db, "recovery_claims", row_id, lock=True)
+            if claim["status"] != "OPEN":
+                conflict("OPEN の回収債権のみ WRITTEN_OFF できます")
+            b5_update(db, actor, "recovery_claims", claim, dict(
+                status="WRITTEN_OFF",
+                writeoff_reason=values["reason"]))
+            audit105(db, actor, "g105.b5.recovery.writeoff",
+                     "recovery_claims", row_id)
+            return {"id": row_id, "status": "WRITTEN_OFF"}
+
+        return write(operation)
+
+
     app.include_router(router)
