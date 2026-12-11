@@ -78,9 +78,25 @@ def check_tamper(name, tamper, restore, verifier, expected):
         h.sql(restore)
 
 
+# PATCH-04-09 (G1-05 B1): the conclusion_events precision CHECK
+# references fact_at/fact_date, and MySQL refuses to rename a column
+# a CHECK depends on; the probe drops the CHECK for the rename and
+# re-adds it verbatim on restore.
+_CE_CHECK = ("((fact_precision = 'DATETIME' AND fact_at IS NOT NULL "
+             "AND fact_date IS NULL) OR (fact_precision = 'DATE' "
+             "AND fact_at IS NULL AND fact_date IS NOT NULL) OR "
+             "(fact_precision = 'UNKNOWN' AND fact_at IS NULL "
+             "AND fact_date IS NULL))")
+
+
 def check_column_tamper(table, column, definition, expected):
     # Keep the original values and their indexes intact during the type probe.
     backup = f"rw6_{column}_{uuid.uuid4().hex[:8]}"
+    guarded = table == "conclusion_events" and column in (
+        "fact_at", "fact_date")
+    if guarded:
+        h.sql("ALTER TABLE conclusion_events DROP CHECK "
+              "ck_conclusion_events_fact_precision")
     h.sql(f"ALTER TABLE {table} RENAME COLUMN {column} TO {backup}")
     try:
         check_tamper(
@@ -91,6 +107,41 @@ def check_column_tamper(table, column, definition, expected):
         )
     finally:
         h.sql(f"ALTER TABLE {table} RENAME COLUMN {backup} TO {column}")
+        if guarded:
+            h.sql("ALTER TABLE conclusion_events ADD CONSTRAINT "
+                  "ck_conclusion_events_fact_precision "
+                  f"CHECK {_CE_CHECK}")
+            # T-4(b): self-assert the re-added CHECK -- read its clause
+            # back from information_schema instead of trusting the ALTER
+            # succeeded. The readback is MySQL-normalized (charset
+            # introducers like _utf8mb4, escaped quotes, full
+            # parenthesization, lowercase connectives), so a verbatim
+            # string compare is invalid (acceptance ledger T-4(a)
+            # correction); compare existence + the canonical token
+            # sequence, which is invariant under that normalization and
+            # still changes if any literal, column, nullness or
+            # connective of the clause changes.
+            clause = h.sql("""
+                SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS
+                WHERE CONSTRAINT_SCHEMA=DATABASE()
+                  AND CONSTRAINT_NAME='ck_conclusion_events_fact_precision'
+            """)
+            import re as _re
+
+            def _canon_check(text):
+                # Backslashes in the readback are pure escape
+                # artifacts (the clause body contains none); drop
+                # them all, then the charset introducers.
+                s = (text or "").replace("\\", "")
+                s = _re.sub(r"_[a-z0-9]+(?=')", "", s)
+                s = s.replace("`", "")
+                return _re.sub(r"[\s()]+", "", s).lower()
+
+            h.check("T-4b re-added fact CHECK readback: exists and "
+                    "logically equivalent (normalized compare)",
+                    bool(clause)
+                    and _canon_check(clause) == _canon_check(_CE_CHECK),
+                    f"readback={clause!r}")
 
 
 def schema_checks():

@@ -306,7 +306,7 @@ def precision_comparison():
         h.check(f"M19 {material_at!r} precedes {conclusion_at!r}", actual["compliant"] is expected
                 and (expected or any("事前" in reason for reason in actual.get("reasons", []))), repr(actual))
         if expected and precision == "DATETIME":
-            h.sql(f"UPDATE conclusion_events SET fact_precision='UNKNOWN' WHERE id={ce['id']}")
+            h.sql(f"UPDATE conclusion_events SET fact_precision='UNKNOWN', fact_at=NULL, fact_date=NULL WHERE id={ce['id']}")
             result = fixtures.get(f"/criteria/expl-compliant?contract_id={contract}&conclusion_event_id={ce['id']}")
             h.check("M19 known facts cannot precede an unknown conclusion time",
                     result["compliant"] is False and any("事前" in reason for reason in result["reasons"]),

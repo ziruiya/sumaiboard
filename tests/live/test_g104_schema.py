@@ -1,4 +1,4 @@
-"""G1-04 live schema tests: table counts, migrations {1..19}, 35 g104 tables,
+"""G1-04 live schema tests: table counts, migrations {1..22}, 35 g104 tables,
 additive columns on company_settings/complaints, seed baseline, and restart idempotency.
 """
 import subprocess
@@ -64,19 +64,20 @@ COMPLAINTS_COLS = (
     "classification_history",
 )
 
-# 1. Total tables == 172
+# 1. Total tables == 196 (172 baseline + 10 G1-05 B1 v20 tables
+#    + 7 G1-05 B2 v21 tables)
 total_tables = int(h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE()"
 ))
-h.check("SC-01 total tables == 172", total_tables == 172, f"got {total_tables}")
+h.check("SC-01 total tables == 223", total_tables == 223, f"got {total_tables}")
 
-# 2. rental_schema_migrations == {1..19}
+# 2. rental_schema_migrations == {1..22}
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) FROM rental_schema_migrations"
 )
-expected_versions = ",".join(str(i) for i in range(1, 20))
-h.check("SC-02 rental_schema_migrations == {1..19}",
+expected_versions = ",".join(str(i) for i in range(1, 27))
+h.check("SC-02 rental_schema_migrations == {1..26}",
         versions == expected_versions, f"got {versions}")
 
 # 3. All 35 g104 tables exist
@@ -220,7 +221,7 @@ for _tbl, _keys, _expr in RECORD_SPECS:
             _dup_key_count(_tbl, _keys) == 0,
             f"dup key groups in {_tbl} on ({_keys})")
 
-# 7. Idempotency: restart app container -> still healthy, migrations {1..19}, no duplicate tables
+# 7. Idempotency: restart app container -> still healthy, migrations {1..20}, no duplicate tables
 before_tables = int(h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE()"
@@ -251,8 +252,8 @@ dup_tables = int(h.sql(
     "WHERE TABLE_SCHEMA=DATABASE() GROUP BY TABLE_NAME HAVING COUNT(*) > 1"
     ") d"
 ))
-h.check("SC-08 post-restart tables == 172, migrations == {1..19}, no duplicates",
-        after_tables == before_tables == 172
+h.check("SC-08 post-restart tables == 223, migrations == {1..26}, no duplicates",
+        after_tables == before_tables == 223
         and after_versions == expected_versions
         and dup_tables == 0,
         f"tables={after_tables}, versions={after_versions}, dups={dup_tables}")

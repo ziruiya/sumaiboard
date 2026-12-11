@@ -38,6 +38,7 @@ from backend import rental
 from backend import domain_g102
 from backend import domain_g103
 from backend import domain_g104
+from backend import domain_g105
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,7 +56,7 @@ DB_CONFIG = {
 REFERRAL_STORAGE_DIR = Path(os.getenv(
     "REFERRAL_STORAGE_DIR", "/app/private_storage/referral-documents"
 ))
-APP_VERSION = os.getenv("APP_VERSION", "3.4.0").strip() or "3.4.0"
+APP_VERSION = os.getenv("APP_VERSION", "3.5.0").strip() or "3.5.0"
 MAINTENANCE_FLAG_FILE = Path(
     os.getenv("MAINTENANCE_FLAG_FILE", "/app/run/maintenance.flag").strip()
     or "/app/run/maintenance.flag"
@@ -8373,6 +8374,8 @@ domain_g103.register_g103_routes(app, connect, require_actor, audit,
                                  step_up_check=_g103_step_up_check,
                                  verify_audit_chain=verify_audit_chain)
 domain_g104.register_g104_routes(app, connect, require_actor, audit,
+                                 normalize_role=_normalized_role)
+domain_g105.register_g105_routes(app, connect, require_actor, audit,
                                  normalize_role=_normalized_role)
 
 

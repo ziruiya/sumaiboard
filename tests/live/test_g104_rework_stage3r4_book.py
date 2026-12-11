@@ -803,11 +803,14 @@ h.sql(f"UPDATE management_contracts SET branch_id={b3}, "
       f"start_date='2025-06-01', end_date=NULL WHERE id={c3}")
 ev3 = []
 try:
-    h.sql("ALTER TABLE conclusion_events MODIFY fact_at DATETIME(6) NULL")
+    # PATCH-04-09 (G1-05 B1): fact_at is nullable by design and an
+    # unknown-date event takes the UNKNOWN form (both values NULL).
     for kind in ("INITIAL", "CHANGE"):
         h.sql("INSERT INTO conclusion_events (tenant_id, contract_id, "
-              "event_kind, fact_at, fact_precision, source, recorded_by) "
-              f"VALUES (1, {c3}, '{kind}', NULL, 'DATE', 'MANUAL', 2)")
+              "event_kind, fact_at, fact_date, fact_precision, source, "
+              "recorded_by) "
+              f"VALUES (1, {c3}, '{kind}', NULL, NULL, 'UNKNOWN', "
+              "'MANUAL', 2)")
         ev3.append(int(h.sql(
             f"SELECT id FROM conclusion_events WHERE contract_id={c3} "
             "AND fact_at IS NULL ORDER BY id DESC LIMIT 1")))
@@ -847,8 +850,8 @@ try:
 finally:
     for eid in ev3:
         h.sql(f"DELETE FROM conclusion_events WHERE id={eid}")
-    h.sql("ALTER TABLE conclusion_events MODIFY fact_at DATETIME(6) "
-          "NOT NULL")
+    # PATCH-04-09: fact_at stays nullable by design; nothing to
+    # restore beyond removing the fixture rows above.
 
 print(f"stage3r4_book N03: PASS={h.PASS_COUNT} FAIL={len(h.FAILURES)} "
       f"{h.FAILURES}")

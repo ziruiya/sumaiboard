@@ -59,6 +59,87 @@ def blocked(blockers):
     raise HTTPException(422, {"blockers": list(blockers)})
 
 
+def execution_gate_or_409(db, obligation_id):
+    """G1-05 PATCH-03-02 / section 3.5 execution gate (M-2 wiring):
+    while a remittance obligation carries any ACTIVE execution_blocks
+    row, no new execution may be authorised for it. Following the
+    layer-1 precedent (g105_version_blocked), a hit refuses with 409
+    and names the spec clause. Result registration does NOT call
+    this: an already-occurred bank result is recorded as a fact
+    (PATCH-03-08) and only disclosed in the import response."""
+    from backend.rental import g105_active_execution_blocks
+    rows = g105_active_execution_blocks(db, obligation_id)
+    if rows:
+        reasons = ", ".join(str(r["reason"]) for r in rows)
+        raise HTTPException(
+            409, f"義務 {obligation_id} には ACTIVE な実行阻断"
+                 f"（{reasons}）があるため実行できません"
+                 "（G1-05 PATCH-03-02／§3.5）")
+
+
+def settlement_block_gate_or_409(db, obligation_ids):
+    """G1-05 PATCH-03-08 (B3 wiring): at every remittance submission
+    point the block_registry guard rows for the obligations'
+    settlements and their contracts are locked (SELECT FOR UPDATE via
+    the shared rental helper) and the block state is re-validated
+    under the lock before submission. This is the same serialisation
+    point the correction-intake side locks when it sets a hold, so no
+    window exists between check and commit. Result registration does
+    NOT call this (an already-occurred bank result is a fact)."""
+    from backend.rental import g105_blocked_targets
+    targets = set()
+    for oid in obligation_ids:
+        obl = db.execute(
+            """SELECT settlement_id FROM remittance_obligations
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(oid))).fetchone()
+        if obl is None:
+            continue
+        targets.add(("SETTLEMENT", int(obl["settlement_id"])))
+        st = db.execute(
+            """SELECT management_contract_id FROM owner_settlements
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(obl["settlement_id"]))).fetchone()
+        if st is not None:
+            targets.add(("CONTRACT", int(st["management_contract_id"])))
+    blocked_rows = g105_blocked_targets(db, targets)
+    if blocked_rows:
+        names = ", ".join(
+            f"{r['target_type']}:{r['target_id']} "
+            f"({r['block_reason']})" for r in blocked_rows)
+        raise HTTPException(
+            409, f"阻断中の対象が含まれます（{names}）。"
+                 "提交点で guard 行ロックの下で再校験しました"
+                 "（G1-05 PATCH-03-08／§6.5）")
+
+
+def settlement_guard_gate_or_409(db, settlement_id):
+    """G1-05 PATCH-03-08 (B3 wiring, settlement-direct variant): the
+    g103 settlement-determination entrances (submit / approve /
+    finalize / generate-obligation) re-validate the SETTLEMENT and
+    CONTRACT guard rows under their locks at the submission point --
+    a correction hold (CORRECTION_PENDING) freezes determination and
+    obligation issuance for the held settlement (spec 6.5 wiring
+    list: settlement determination / obligation issuance)."""
+    from backend.rental import g105_blocked_targets
+    st = db.execute(
+        """SELECT management_contract_id FROM owner_settlements
+           WHERE tenant_id=? AND id=?""",
+        (TENANT_ID, int(settlement_id))).fetchone()
+    targets = {("SETTLEMENT", int(settlement_id))}
+    if st is not None and st["management_contract_id"]:
+        targets.add(("CONTRACT", int(st["management_contract_id"])))
+    blocked_rows = g105_blocked_targets(db, targets)
+    if blocked_rows:
+        names = ", ".join(
+            f"{r['target_type']}:{r['target_id']} "
+            f"({r['block_reason']})" for r in blocked_rows)
+        raise HTTPException(
+            409, f"阻断中の対象が含まれます（{names}）。"
+                 "提交点で guard 行ロックの下で再校験しました"
+                 "（G1-05 PATCH-03-08／§6.5）")
+
+
 def period_locked(message):
     raise HTTPException(423, message)
 
@@ -1776,6 +1857,84 @@ def register_g103_routes(app, connect, require_actor, audit,
             (TENANT_ID, file_id, txn_id)).fetchone() is not None
 
 
+    def ledger_source_binding(db, fact):
+        """B7 S-01 (DEFERRED_SPECIAL_BATCH S-01): resolve a
+        fund_ledger_entries row's DIRECTLY REGISTERED source-fact
+        correspondence from its (source_type, source_id) registration.
+        Returns (bank_txn_ids, file_ids). Per-class rules:
+          BANK_TXN / BANK_TXN_RECLASS / BANK_TXN_REVERSAL --
+              source_id IS the bank_transactions id itself.
+          fund_transfer / business_fact:* --
+              the transfer instruction (located via the entry's
+              transaction_group_id, falling back to source_id for
+              fund_transfer): its legs' bank transactions and its
+              legs' registered evidence files.
+          payment -- the bank transaction(s) converted into the
+              payment (bank_transactions.payment_id).
+          payment_allocation / payment_allocation_g103 /
+          payment_attribution -- via the row's payment_id, then as
+              payment.
+          every other source type (OPENING*, deposit, MANUAL*,
+          settlement / remittance / fee classes, raw fixtures, ...) --
+              no bank correspondence is registered for the source
+              fact, so both sets are empty and a banktxn evidence can
+              never bind to the entry."""
+        source_type = str(fact["source_type"] or "")
+        source_id = fact["source_id"]
+        bank_ids, file_ids = set(), set()
+        if source_id is None:
+            return bank_ids, file_ids
+        source_id = int(source_id)
+        if source_type in ("BANK_TXN", "BANK_TXN_RECLASS",
+                           "BANK_TXN_REVERSAL"):
+            bank_ids.add(source_id)
+        elif source_type == "fund_transfer" or \
+                source_type.startswith("business_fact:"):
+            instruction = None
+            if fact["transaction_group_id"]:
+                instruction = db.execute(
+                    """SELECT * FROM fund_transfer_instructions
+                       WHERE tenant_id=? AND transaction_group_id=?
+                       LIMIT 1""",
+                    (TENANT_ID, fact["transaction_group_id"])).fetchone()
+            if instruction is None and source_type == "fund_transfer":
+                instruction = db.execute(
+                    """SELECT * FROM fund_transfer_instructions
+                       WHERE tenant_id=? AND id=? LIMIT 1""",
+                    (TENANT_ID, source_id)).fetchone()
+            if instruction is not None:
+                for side in ("out", "in"):
+                    if instruction[f"{side}_bank_transaction_id"]:
+                        bank_ids.add(
+                            int(instruction[f"{side}_bank_transaction_id"]))
+                    if instruction[f"{side}_evidence_file_id"]:
+                        file_ids.add(
+                            int(instruction[f"{side}_evidence_file_id"]))
+        elif source_type in ("payment", "payment_allocation",
+                             "payment_allocation_g103",
+                             "payment_attribution"):
+            payment_id = source_id
+            if source_type in ("payment_allocation",
+                               "payment_allocation_g103"):
+                alloc = db.execute(
+                    "SELECT payment_id FROM payment_allocations "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, source_id)).fetchone()
+                payment_id = int(alloc["payment_id"]) if alloc else None
+            elif source_type == "payment_attribution":
+                attr = db.execute(
+                    "SELECT payment_id FROM payment_attributions "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, source_id)).fetchone()
+                payment_id = int(attr["payment_id"]) if attr else None
+            if payment_id is not None:
+                for txn in db.execute(
+                        """SELECT id FROM bank_transactions
+                           WHERE tenant_id=? AND payment_id=?""",
+                        (TENANT_ID, payment_id)).fetchall():
+                    bank_ids.add(int(txn["id"]))
+        return bank_ids, file_ids
+
     def bridge_fact_signed(db, account, row, item):
         """M-20 (spec 2.4 / R3-01): re-derive a bridge item's signed
         amount from the REAL fact -- account ownership, amount cap,
@@ -1851,6 +2010,40 @@ def register_g103_routes(app, connect, require_actor, audit,
         if fact_type == "LEDGER_ENTRY":
             if int(fact["fund_account_id"]) != int(account["id"]):
                 return 0, "橋接項目の事実が対象口座に属していません"
+            # B7 S-01: the evidence must bind to THIS entry's
+            # registered source fact -- the same fact-itself
+            # discipline as the RW-9 BANK_TRANSACTION branch and the
+            # TRANSFER leg binding. A banktxn evidence must BE the
+            # source bank fact (or its direct registered counterpart
+            # via the payment / transfer registration); a stored_file
+            # evidence must contain the source bank fact
+            # (statement_contains_fact), be the source fact's own
+            # registered evidence file (transfer legs), or be THIS
+            # reconciliation's registered statement evidence file
+            # (balance_basis file_id). Evidence with no possible
+            # binding is refused with the reason stated.
+            _src_bank, _src_files = ledger_source_binding(db, fact)
+            _ev_bank = bank_txn_id_of_ref(evidence)
+            if _ev_bank is not None:
+                if not _src_bank:
+                    return 0, ("橋接項目の台帳分録の来源事実には銀行事実の"
+                               "登記対応がないため、banktxn 証拠は分録本人に"
+                               "結び付けられません")
+                if _ev_bank not in _src_bank:
+                    return 0, ("橋接項目の証拠銀行取引が台帳分録の来源事実"
+                               "本人と一致しません")
+            elif stored:
+                _fid = int(stored.group(1))
+                _basis = _json_of(row["balance_basis"], {}) or {}
+                _stmt_file = _basis.get("file_id") \
+                    if isinstance(_basis, dict) else None
+                if _fid not in _src_files and not any(
+                        statement_contains_fact(db, _fid, _txn_id)
+                        for _txn_id in _src_bank) and \
+                        _fid != _stmt_file:
+                    return 0, ("橋接項目の証拠ファイルが台帳分録の来源事実"
+                               "にも本照合の明細証拠にも対応しません"
+                               "（来源绑定なし）")
             if amount > int(fact["amount"]):
                 return 0, "橋接項目の金額が事実額を超えています"
             if fact["posting_date"] > month_end:
@@ -5558,6 +5751,20 @@ def register_g103_routes(app, connect, require_actor, audit,
         rewrite the price of an already-frozen segment. The tiling is
         validated to be complete and non-overlapping."""
         next_month = (month.replace(day=28) + _timedelta(days=4)).replace(day=1)
+        # G1-05 spec 3.4 layer-1: a terms version under
+        # VERSION_UNDER_REVIEW must not feed fee calculation
+        # (consumption block at the 02/03 calculation entries).
+        from backend.rental import g105_version_blocked
+        for _seg_version in db.execute(
+                """SELECT id FROM contract_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                     AND version_status<>'SUPERSEDED'
+                     AND effective_from < ? AND (effective_to IS NULL OR effective_to > ?)""",
+                (TENANT_ID, contract_id, next_month, month)).fetchall():
+            if g105_version_blocked(db, _seg_version["id"]) is not None:
+                raise HTTPException(
+                    409, "VERSION_UNDER_REVIEW の条項版本は管理費計算に"
+                         "消費できません（G1-05 §3.4 層1）")
         versions = db.execute(
             """SELECT * FROM contract_terms_versions WHERE tenant_id=?
                AND contract_id=? AND version_status<>'SUPERSEDED'
@@ -6238,9 +6445,15 @@ def register_g103_routes(app, connect, require_actor, audit,
     # ------------------------------------------------------------------
     def disposition_fact_amount(db, evidence_ref):
         """Validate an EXTERNAL_RECOVERY fact reference and return its
-        effective amount. References: PAYMENT:{id} / BANK_TXN:{id} /
-        FILE:{id} (evidence file only -- amount must then be given and
-        is bounded by B-side checks only)."""
+        effective amount. References: PAYMENT:{id} / BANK_TXN:{id}.
+        B7 S-02 (downgrade, frozen spec 5.5 M-28/R2-10): a FILE:{id}
+        reference names a stored evidence file, which carries NO
+        registered amount anywhere in the frozen schema, so it can
+        never satisfy the source-fact side verification (usable only
+        within its effective amount, once). FILE references therefore
+        resolve to 0 here and are refused for EXTERNAL_RECOVERY in
+        create_disposition; a FILE remains valid as the approval
+        evidence of a WRITE_OFF."""
         if not evidence_ref:
             return None
         match = re.match(r"(PAYMENT|BANK_TXN|FILE):(\d+)$", str(evidence_ref))
@@ -6281,7 +6494,17 @@ def register_g103_routes(app, connect, require_actor, audit,
                 fact_amount = disposition_fact_amount(db, values.get("evidence_ref"))
                 if fact_amount is None:
                     blocked(["EXTERNAL_RECOVERY には有効な実回収事実への参照"
-                             "（PAYMENT:{id} / BANK_TXN:{id} / FILE:{id}）が必須です"])
+                             "（PAYMENT:{id} / BANK_TXN:{id}）が必須です"])
+                if re.match(r"FILE:\d+$", str(values.get("evidence_ref") or "")):
+                    # B7 S-02 downgrade: a stored file has no
+                    # registered amount, so it cannot be the recovery
+                    # fact of an EXTERNAL_RECOVERY (frozen 5.5: the
+                    # source fact is usable only within its effective
+                    # amount). It stays valid as WRITE_OFF approval
+                    # evidence.
+                    blocked(["FILE:{id} の証拠ファイルは登記金額を持たないため"
+                             "EXTERNAL_RECOVERY の回収事実には使えません"
+                             "（WRITE_OFF の承認証拠としてのみ利用できます）"])
                 if fact_amount:
                     used = db.execute(
                         """SELECT COALESCE(SUM(amount),0) AS s
@@ -8597,6 +8820,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "DRAFT":
                 conflict(f"状態 {settlement['status']} では提出できません")
+            settlement_guard_gate_or_409(db, row_id)
             snapshot = _json_of(settlement["calculation_snapshot"], {}) or {}
             if snapshot.get("gate", {}).get("unverifiable_freeze"):
                 blocked(["UNVERIFIABLE のため正式計算・提出はできません"
@@ -8622,6 +8846,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "SUBMITTED":
                 conflict(f"状態 {settlement['status']} では承認できません")
+            settlement_guard_gate_or_409(db, row_id)
             if int(settlement["submitted_by"] or 0) == actor.user_id:
                 invalid("精算の提出者と承認者は同一人物ではいけません")
             snapshot = _json_of(settlement["calculation_snapshot"], {}) or {}
@@ -8710,6 +8935,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "APPROVED":
                 conflict(f"状態 {settlement['status']} では確定できません")
+            settlement_guard_gate_or_409(db, row_id)
             contract = get(db, "management_contracts",
                            int(settlement["management_contract_id"]), lock=True)
             month = settlement["settlement_month"]
@@ -9186,6 +9412,24 @@ def register_g103_routes(app, connect, require_actor, audit,
         facts (ACTIVE destination / payout account) are missing the
         result carries blockers and the finalize caller rolls the
         whole transaction back (B5 strict section 7.2 semantics)."""
+        # G1-05 spec 3.4 layer-1: the terms version applicable to the
+        # settlement month must not be under VERSION_UNDER_REVIEW when
+        # a remittance obligation is derived from the settlement.
+        from backend.rental import g105_version_blocked
+        _obl_month = settlement["settlement_month"]
+        if isinstance(_obl_month, str):
+            _obl_month = _check_month(_obl_month, "settlement_month")
+        _obl_version = db.execute(
+            """SELECT * FROM contract_terms_versions WHERE tenant_id=?
+               AND contract_id=? AND version_status<>'SUPERSEDED'
+               AND effective_from<=? AND (effective_to IS NULL OR effective_to>?)
+               ORDER BY effective_from DESC, terms_version DESC LIMIT 1""",
+            (TENANT_ID, contract["id"], _obl_month, _obl_month)).fetchone()
+        if _obl_version is not None and g105_version_blocked(
+                db, _obl_version["id"]) is not None:
+            raise HTTPException(
+                409, "VERSION_UNDER_REVIEW の条項版本から送金義務は"
+                     "派生できません（G1-05 §3.4 層1）")
         payable = int(settlement["payable_amount"])
         key = f"remit-obligation:{settlement['id']}"
         existing = db.execute(
@@ -9364,6 +9608,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             settlement = get(db, "owner_settlements", row_id, lock=True)
             if settlement["status"] != "FINALIZED":
                 conflict("FINALIZED 精算のみ義務生成できます")
+            settlement_guard_gate_or_409(db, row_id)
             contract = get(db, "management_contracts",
                            int(settlement["management_contract_id"]), lock=True)
             result = create_remittance_obligation103(
@@ -9798,6 +10043,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                              "一致しません（複数口座混在バッチ不可）"])
                 if obligation.get("frozen_at"):
                     blocked([f"義務 {oid} は重複検知で凍結されています"])
+                # G1-05 PATCH-03-02 / §3.5 (M-2): the execution gate
+                # binds at INSTRUCT, alongside the other per-obligation
+                # refusals. Deliberate口径 difference: the gate follows
+                # the layer-1 precedent and refuses with 409, not with
+                # the blocked() 422 used by the neighbouring checks.
+                execution_gate_or_409(db, int(oid))
+                settlement_block_gate_or_409(db, [int(oid)])
                 if obligation["status"] not in ("OPEN", "FAILED"):
                     blocked([f"義務 {oid} は状態 {obligation['status']} のため"
                              "バッチに組み入れできません"])
@@ -10025,6 +10277,14 @@ def register_g103_routes(app, connect, require_actor, audit,
             if batch["version_hash"] != batch_content_hash(db, batch):
                 conflict("承認内容ハッシュと現在の明細が一致しません"
                          "（承認拘束違反・§8.3）")
+            # G1-05 PATCH-03-02 / §3.5 (M-2): EXECUTE gate -- every
+            # obligation on the batch is consulted before the bank
+            # file is built.
+            for _line in batch_lines(db, row_id):
+                execution_gate_or_409(db, int(_line["obligation_id"]))
+            settlement_block_gate_or_409(
+                db, [int(_l["obligation_id"])
+                     for _l in batch_lines(db, row_id)])
             content, errs = build_zengin_file(db, batch)
             if errs:
                 blocked(errs)
@@ -10163,6 +10423,16 @@ def register_g103_routes(app, connect, require_actor, audit,
                 blocked(["ファイルの実ハッシュがバッチ記録と一致し"
                          "ません（交付を中止します）"])
             if not batch["exposed_at"]:
+                # G1-05 PATCH-03-02 / §3.5 (M-2): EXECUTE gate -- the
+                # first delivery is an execution authorization point,
+                # so every obligation on the batch is consulted before
+                # anything is recorded. Re-downloads after exposure
+                # are not gated here.
+                for _line in batch_lines(db, row_id):
+                    execution_gate_or_409(db, int(_line["obligation_id"]))
+                settlement_block_gate_or_409(
+                    db, [int(_l["obligation_id"])
+                         for _l in batch_lines(db, row_id)])
                 # RW-8 (M-38): the FIRST exposure is an execution
                 # authorization point -- the sufficiency guard binds
                 # before the exposure is recorded.
@@ -10267,6 +10537,13 @@ def register_g103_routes(app, connect, require_actor, audit,
             if batch["version_hash"] != batch_content_hash(db, batch):
                 conflict("承認内容ハッシュと現在の明細が一致しません"
                          "（承認拘束違反・§8.3）")
+            # G1-05 PATCH-03-02 / §3.5 (M-2): EXECUTE gate -- submit
+            # registration consults every obligation on the batch.
+            for _line in batch_lines(db, row_id):
+                execution_gate_or_409(db, int(_line["obligation_id"]))
+            settlement_block_gate_or_409(
+                db, [int(_l["obligation_id"])
+                     for _l in batch_lines(db, row_id)])
             # RW-8 (M-38): submit IS the execution authorization --
             # the account sufficiency guard binds here.
             check_batch_account_sufficiency(db, batch)
@@ -10280,9 +10557,18 @@ def register_g103_routes(app, connect, require_actor, audit,
                     blocked(["ファイルの実ハッシュがバッチ記録と"
                              "一致しません（提出登記を中止します）"])
             now = datetime.utcnow()
+            # PATCH-04-04 handover point: submit is the single point
+            # just before the external irreversible act; the guard
+            # revalidation above ran under the guard-row locks, and
+            # the non-duplicable execution identity is persisted in
+            # this same transaction (UNIQUE per batch).
             update(db, actor, "remittance_batches", batch,
                    {"batch_status": "SUBMITTED", "submitted_at": now,
-                    "submitted_by": actor.user_id})
+                    "submitted_by": actor.user_id,
+                    "execution_handover_id":
+                        batch["execution_handover_id"] or
+                        f"HOV-BATCH-{row_id}-"
+                        f"{(batch['file_hash'] or '')[:16]}"})
             for line in batch_lines(db, row_id):
                 attempt = get(db, "remittance_attempts", int(line["id"]),
                               lock=True)
@@ -10673,6 +10959,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                     "debit_confirmed": record["result_mark"] in ("1", "9")})
         if not isinstance(raw_lines, list) or not raw_lines:
             invalid("lines は 1 件以上の配列で指定してください")
+        lines_direct = values.get("lines") is not None
         def operation(db):
             # M-09: period locks FIRST (actual accounting months =
             # today's accounting month plus each line's bank value
@@ -10684,16 +10971,104 @@ def register_g103_routes(app, connect, require_actor, audit,
                         raw["bank_value_date"], "bank_value_date")))
             lock_periods(db, sorted(lock_months),
                          scope="remittance_result")
+            stored_row = None
             if values.get("file_id") is not None:
                 if not _is_int(values["file_id"]):
                     invalid("file_id が正しくありません")
-                get(db, "stored_files", int(values["file_id"]))
+                stored_row = get(db, "stored_files",
+                                 int(values["file_id"]))
+            # B7 S-03 (DEFERRED_SPECIAL_BATCH S-03): a lines-direct
+            # import that attaches a file must BIND to it -- the
+            # file's registered hash is verified against the physical
+            # bytes and the declared lines must equal the lines parsed
+            # from the file (zengin result records; the same
+            # derivation as the content_base64 path). The file hash
+            # and the parsed-line fingerprint are recorded in the
+            # envelope (summary / external_reference). When the file
+            # cannot bind (unreadable, hash mismatch, unparseable, or
+            # the declared lines differ), the envelope is forced down
+            # to MANUAL_CONFIRMATION and every line then requires a
+            # bank_reference (see the per-line check below). The
+            # content_base64 path is untouched: its lines are derived
+            # from the file bytes by construction.
+            effective_type = values["evidence_type"]
+            binding_summary = {}
+            binding_ref = None
+            if lines_direct and stored_row is not None:
+                bound = False
+                file_sha = None
+                lines_fp = None
+                try:
+                    _path = _os.path.join(_storage_dir(),
+                                          stored_row["storage_key"])
+                    with open(_path, "rb") as _handle:
+                        _content = _handle.read()
+                    file_sha = hashlib.sha256(_content).hexdigest()
+                    if file_sha == stored_row["sha256"]:
+                        _header, _data = parse_zengin_records(_content)
+                        _derived = []
+                        for _record in _data:
+                            _code = _record["customer_code1"]
+                            if not _code.startswith("A") or \
+                                    not _code[1:].isdigit():
+                                raise ValueError("customer code")
+                            _mapped = RESULT_MARK_MAP.get(
+                                _record["result_mark"], "UNKNOWN")
+                            _derived.append({
+                                "attempt_id": int(_code[1:]),
+                                "result": _mapped,
+                                "actual_amount": 0
+                                if _mapped == "NOT_EXECUTED"
+                                else _record["amount"],
+                                "debit_confirmed":
+                                _record["result_mark"] in ("1", "9")})
+
+                        def _norm(_line):
+                            _amt = _line.get("actual_amount")
+                            if _amt is None:
+                                _amt = 0
+                            _dc = _line.get("debit_confirmed")
+                            if _dc is None:
+                                _dc = _line.get("result") == "SUCCEEDED"
+                            return {"attempt_id": _line.get("attempt_id"),
+                                    "result": _line.get("result"),
+                                    "actual_amount": _amt,
+                                    "debit_confirmed": _dc}
+
+                        _canon = sorted(
+                            json.dumps(d, sort_keys=True)
+                            for d in _derived)
+                        if len(_derived) == len(raw_lines) and \
+                                _canon == sorted(
+                                    json.dumps(_norm(l), sort_keys=True)
+                                    for l in raw_lines
+                                    if isinstance(l, dict)):
+                            bound = True
+                            lines_fp = hashlib.sha256(
+                                "|".join(_canon).encode()).hexdigest()
+                except Exception:
+                    bound = False
+                if bound:
+                    binding_summary = {
+                        "evidence_binding": "FILE_PARSE_BOUND",
+                        "file_sha256": file_sha,
+                        "lines_fingerprint": lines_fp}
+                    binding_ref = (f"file:{int(values['file_id'])}"
+                                   f":sha256:{lines_fp[:32]}")
+                else:
+                    effective_type = "MANUAL_CONFIRMATION"
+                    binding_summary = {
+                        "evidence_binding":
+                        "FORCED_MANUAL_CONFIRMATION",
+                        "declared_evidence_type":
+                        values["evidence_type"]}
             evidence_id = insert(db, actor, "bank_evidences", dict(
-                evidence_type=values["evidence_type"],
+                evidence_type=effective_type,
                 file_id=values.get("file_id"),
                 recorded_by=actor.user_id, recorded_at=datetime.utcnow(),
-                summary=json.dumps({"lines": len(raw_lines)}),
-                external_reference=None, bank_account_ref=None,
+                summary=json.dumps({"lines": len(raw_lines),
+                                    **binding_summary}),
+                external_reference=binding_ref, bank_account_ref=None,
                 amount=None, evidence_date=None, notes=None))
             applied = []
             for raw in raw_lines:
@@ -10767,7 +11142,20 @@ def register_g103_routes(app, connect, require_actor, audit,
                             actual_amount > attempt_amount:
                         invalid("RETURNED の actual_amount は試行額の"
                                 "範囲内で指定してください")
-                if values["evidence_type"] == "MANUAL_CONFIRMATION" \
+                # B7 S-03: in the lines-direct path a
+                # MANUAL_CONFIRMATION envelope (declared as such, or
+                # forced down by an unbindable attached file) requires
+                # a bank_reference on EVERY line -- the former
+                # "and no file_id" escape is removed for this path.
+                # The content_base64 path keeps the former rule.
+                if lines_direct:
+                    if effective_type == "MANUAL_CONFIRMATION" \
+                            and not raw.get("bank_reference"):
+                        blocked(["手動確認の証拠には各行に銀行参照"
+                                 "（bank_reference）が必要です"
+                                 "（lines 直伝路径では file_id の有無を"
+                                 "問わず無条件）"])
+                elif values["evidence_type"] == "MANUAL_CONFIRMATION" \
                         and not raw.get("bank_reference") \
                         and not values.get("file_id"):
                     blocked(["手動確認の証拠には銀行参照"
@@ -10854,7 +11242,46 @@ def register_g103_routes(app, connect, require_actor, audit,
             audit103(db, actor, "g103.remittance_results.import",
                      "bank_evidences", evidence_id,
                      note=f"lines:{len(applied)}")
+            # G1-05 PATCH-03-02 / PATCH-03-08 (M-2): RESULT_PROCESS
+            # consults the gate only to DISCLOSE it. Registration of
+            # an already-occurred bank result is never blocked (the
+            # fact is recorded as-is, exactly like the frozen_at
+            # precedent); later execution is refused at the
+            # INSTRUCT / EXECUTE / RESUBMIT entrances above.
+            from backend.rental import g105_active_execution_blocks
+            blocks_active = []
+            for _oid in sorted(touched):
+                _rows = g105_active_execution_blocks(db, _oid)
+                if _rows:
+                    blocks_active.append({
+                        "obligation_id": _oid,
+                        "reasons": [r["reason"] for r in _rows]})
+            # G1-05 B3 / PATCH-03-08: settlement & contract correction
+            # holds are likewise only DISCLOSED here -- registration of
+            # the occurred result itself is never refused.
+            hold_rows = db.execute(
+                """SELECT br.target_type, br.target_id, br.block_reason
+                   FROM block_registry br
+                   JOIN owner_settlements st
+                     ON st.tenant_id = br.tenant_id
+                    AND ((br.target_type='SETTLEMENT'
+                          AND br.target_id = st.id)
+                      OR (br.target_type='CONTRACT'
+                          AND br.target_id = st.management_contract_id))
+                   JOIN remittance_obligations ro
+                     ON ro.tenant_id = st.tenant_id
+                    AND ro.settlement_id = st.id
+                   WHERE br.tenant_id=? AND br.is_blocked=1
+                     AND ro.id IN (%s)""" % (
+                    ",".join(str(int(o)) for o in sorted(touched)) or "0"),
+                (TENANT_ID,)).fetchall() if touched else []
             return {"evidence_id": evidence_id, "applied": applied,
+                    "execution_blocks_active": blocks_active,
+                    "settlement_blocks_active": [
+                        {"target_type": r["target_type"],
+                         "target_id": r["target_id"],
+                         "block_reason": r["block_reason"]}
+                        for r in hold_rows],
                     "note": "UNKNOWN は確定扱いにせず再送も自動では"
                             "行いません（照合異常キュー）"}
         return write(operation)
@@ -11029,6 +11456,11 @@ def register_g103_routes(app, connect, require_actor, audit,
             obligation = get(db, "remittance_obligations", row_id, lock=True)
             if obligation.get("frozen_at"):
                 blocked(["凍結中の義務は再送できません"])
+            # G1-05 PATCH-03-02 / §3.5 (M-2): RESUBMIT gate -- the
+            # obligation itself is consulted right after the frozen
+            # check (409, layer-1 precedent口径).
+            execution_gate_or_409(db, row_id)
+            settlement_block_gate_or_409(db, [row_id])
             if obligation["status"] == "UNKNOWN":
                 blocked(["結果不明（UNKNOWN）の義務は再送できません"
                          "（最終証拠による定性が必要です）"])
