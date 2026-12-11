@@ -11909,6 +11909,9 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                              "document_instances", document_id,
                              "second-person confirmation must differ "
                              "from the drafter")
+                raise HTTPException(
+                    403, "第二人確認は起票者と異なる者が行います"
+                    "（18.3 矩陣）")
             update(db, actor, "document_instances", doc, dict(
                 approval_hash=b5_hash(
                     f"{doc['content_hash']}:{actor.user_id}"),
