@@ -116,13 +116,13 @@ for table in ("termination_cases", "termination_case_items",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-h.check("B3-SCHEMA migrations include 24", versions.endswith(",24"),
+h.check("B3-SCHEMA migrations include 25", versions.endswith(",25"),
         versions)
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
     "TABLE_SCHEMA=DATABASE() AND TABLE_NAME NOT IN "
     "('r3b_fi_flags', 'sc_m05_probe')")
-h.check("B3-SCHEMA total tables == 212", n_tables == "212", n_tables)
+h.check("B3-SCHEMA total tables == 223", n_tables == "223", n_tables)
 for col in ("end_event_id", "end_event_head_id", "effective_end_date",
             "terms_version_id"):
     exists = h.sql(
