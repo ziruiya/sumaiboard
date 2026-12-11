@@ -1339,4 +1339,60 @@ h.check("15: hq_finance cannot run dunning extraction (manager "
         "entrance, real role separation)", status == 403,
         f"{status} {body}")
 
+# --------------------------------------------- B6-D1 counterexamples
+# (a) RENEWAL_NOTICE self-confirmation: the executive drafts the
+# document themself, so the second-person guard (18.3 matrix) must
+# refuse their own confirmation and leave the document DRAFT with
+# no second confirmer recorded.
+status, body = exec_c.call("POST", f"{G105}/documents", {
+    "document_type": "RENEWAL_NOTICE",
+    "business_root_key": f"RENEWAL:{SEED_CONTRACT}:2028-selfconfirm",
+    "management_contract_id": SEED_CONTRACT,
+    "recipient_party_id": debtor1, "issue_form": "PROPOSED",
+    "snapshot": snap, "snapshot_hash": snap_hash})
+b6d1_create_status = status
+b6d1_doc = body.get("id", 0) if isinstance(body, dict) else 0
+status, body = exec_c.call(
+    "POST", f"{G105}/documents/{b6d1_doc}/confirm", {})
+b6d1_confirm_status = status
+status, body = exec_c.call("GET", f"{G105}/documents/{b6d1_doc}")
+h.check("B6-D1: RENEWAL_NOTICE self-confirmation by the drafter "
+        "executive is refused (201 draft, 403 confirm, document "
+        "stays DRAFT with second_confirmer_id None)",
+        b6d1_create_status == 201 and b6d1_confirm_status == 403
+        and body.get("status") == "DRAFT"
+        and body.get("second_confirmer_id") is None,
+        f"create={b6d1_create_status} confirm={b6d1_confirm_status} "
+        f"view={body.get('status')}/{body.get('second_confirmer_id')}")
+
+# (b) DEPOSIT_SETTLEMENT drafter self-confirmation: hq_finance
+# drafts the document, but confirmation is executive-only, so the
+# drafter's own confirm call never reaches the second-person guard
+# (blocked at the role gate) and the document stays DRAFT.
+lease_d1 = ended_lease()
+dep_d1 = make_deposit(lease_d1)
+settle_d1 = create_settlement(dep_d1)
+part_d1 = draft_part(settle_d1)
+status, body = hq.call("POST", f"{G105}/documents", {
+    "document_type": "DEPOSIT_SETTLEMENT",
+    "business_root_key": f"DEPOSIT-SETTLE:{settle_d1}:{part_d1}",
+    "lease_id": lease_d1,
+    "recipient_party_id": primary_party(lease_d1)})
+b6d1b_create_status = status
+b6d1b_doc = body.get("id", 0) if isinstance(body, dict) else 0
+status, body = hq.call(
+    "POST", f"{G105}/documents/{b6d1b_doc}/confirm", {})
+b6d1b_confirm_status = status
+status, body = hq.call("GET", f"{G105}/documents/{b6d1b_doc}")
+h.check("B6-D1: DEPOSIT_SETTLEMENT drafter (hq_finance) "
+        "self-confirmation is refused and never reaches the "
+        "second-person guard (blocked at the role gate, "
+        "到達しない（role gate で遮断）); document stays DRAFT "
+        "with second_confirmer_id None",
+        b6d1b_create_status == 201 and b6d1b_confirm_status == 403
+        and body.get("status") == "DRAFT"
+        and body.get("second_confirmer_id") is None,
+        f"create={b6d1b_create_status} confirm={b6d1b_confirm_status} "
+        f"view={body.get('status')}/{body.get('second_confirmer_id')}")
+
 h.finish()
