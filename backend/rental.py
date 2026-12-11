@@ -1367,6 +1367,87 @@ TABLE_DEFINITIONS = {
             (amount > 0 AND paid_amount >= 0 AND paid_amount <= amount
              AND liability_reduced >= 0)
     """,
+    # ---- G1-05 B4 lease lifecycle (migration v23) ----
+    "personal_guarantee_terms": """
+        lease_id BIGINT NOT NULL, guarantor_party_id BIGINT NOT NULL,
+        scope TEXT NULL, limit_amount BIGINT NULL,
+        evidence_ref VARCHAR(191) NULL,
+        valid_from DATE NOT NULL, valid_to DATE NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, lease_id, guarantor_party_id, valid_from),
+        INDEX (tenant_id, lease_id, status),
+        CONSTRAINT ck_pgt_status CHECK
+            (status IN ('ACTIVE','ENDED','CANCELLED')),
+        CONSTRAINT ck_pgt_amount CHECK
+            (limit_amount IS NULL OR limit_amount >= 0)
+    """,
+    "guarantee_fee_facts": """
+        guarantee_contract_id BIGINT NOT NULL,
+        fee_kind VARCHAR(16) NOT NULL, amount BIGINT NOT NULL,
+        basis_evidence_ref VARCHAR(191) NULL,
+        fee_notice VARCHAR(191) NULL,
+        fee_notice_ref VARCHAR(191) NOT NULL,
+        period_ref VARCHAR(80) NOT NULL,
+        obligor_party_id BIGINT NOT NULL,
+        creditor_party_id BIGINT NOT NULL,
+        collector_party_id BIGINT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'CONFIRMED',
+        evidence_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        confirmed_by INT NULL, charge_id BIGINT NULL,
+        idempotency_key VARCHAR(191) NOT NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, idempotency_key),
+        INDEX (tenant_id, guarantee_contract_id, status),
+        CONSTRAINT ck_gff_fee_kind CHECK (fee_kind IN ('INITIAL','RENEWAL')),
+        CONSTRAINT ck_gff_status CHECK
+            (status IN ('CONFIRMED','CANCELLED','CORRECTED')),
+        CONSTRAINT ck_gff_evidence_status CHECK
+            (evidence_status IN ('PENDING','CONFIRMED')),
+        CONSTRAINT ck_gff_amount CHECK (amount > 0)
+    """,
+    "guarantee_fee_remittance_obligations": """
+        obligation_key VARCHAR(191) NOT NULL,
+        fee_fact_id BIGINT NOT NULL,
+        creditor_party_id BIGINT NOT NULL,
+        collected_amount BIGINT NOT NULL DEFAULT 0,
+        fee_amount BIGINT NOT NULL DEFAULT 0,
+        fee_converted TINYINT(1) NOT NULL DEFAULT 0,
+        remitted_amount BIGINT NOT NULL DEFAULT 0,
+        refunded_amount BIGINT NOT NULL DEFAULT 0,
+        instructed_amount BIGINT NOT NULL DEFAULT 0,
+        instruction_status VARCHAR(24) NULL,
+        instruction_created_by INT NULL, instruction_approved_by INT NULL,
+        attempt_key VARCHAR(191) NULL, attempt_count INT NOT NULL DEFAULT 0,
+        bank_evidence_ref VARCHAR(191) NULL,
+        execution_handover_id VARCHAR(191) NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'OPEN',
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, obligation_key),
+        UNIQUE (tenant_id, fee_fact_id),
+        UNIQUE (tenant_id, attempt_key),
+        UNIQUE (tenant_id, execution_handover_id),
+        INDEX (tenant_id, status),
+        CONSTRAINT ck_gfro_status CHECK
+            (status IN ('OPEN','INSTRUCTED','UNKNOWN',
+                        'PARTIALLY_REMITTED','REMITTED','CORRECTION')),
+        CONSTRAINT ck_gfro_amounts CHECK
+            (collected_amount >= 0 AND fee_amount >= 0
+             AND remitted_amount >= 0 AND refunded_amount >= 0
+             AND instructed_amount >= 0)
+    """,
+    "collection_detail": """
+        fee_fact_id BIGINT NOT NULL, obligation_id BIGINT NULL,
+        entry_kind VARCHAR(24) NOT NULL, amount BIGINT NOT NULL,
+        signed_amount BIGINT NOT NULL,
+        evidence_ref VARCHAR(191) NULL, basis_ref VARCHAR(191) NULL,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        INDEX (tenant_id, obligation_id, entry_kind),
+        INDEX (tenant_id, fee_fact_id),
+        CONSTRAINT ck_collection_detail_kind CHECK
+            (entry_kind IN ('RECEIPT','REMITTANCE_OUT','FEE_CONVERSION',
+                            'REFUND','REVERSAL'))
+    """,
 }
 
 RELATIONSHIPS = {
@@ -1411,6 +1492,22 @@ RELATIONSHIPS = {
     "owner_refund_executions": {
         "source_payment_id": "payments", "payer_party_id": "parties",
         "payee_party_id": "parties", "fund_account_id": "fund_accounts",
+    },
+    "personal_guarantee_terms": {
+        "lease_id": "leases", "guarantor_party_id": "parties",
+    },
+    "guarantee_fee_facts": {
+        "guarantee_contract_id": "guarantee_contracts",
+        "obligor_party_id": "parties", "creditor_party_id": "parties",
+        "collector_party_id": "parties", "charge_id": "rent_charges",
+    },
+    "guarantee_fee_remittance_obligations": {
+        "fee_fact_id": "guarantee_fee_facts",
+        "creditor_party_id": "parties",
+    },
+    "collection_detail": {
+        "fee_fact_id": "guarantee_fee_facts",
+        "obligation_id": "guarantee_fee_remittance_obligations",
     },
     "event_evidence_links": {"evidence_file_id": "stored_files"},
     "conclusion_current_mappings": {"conclusion_event_id": "conclusion_events"},
@@ -4358,6 +4455,201 @@ G105_B3_UNIQUES = (
 )
 
 
+G105_B4_NEW_TABLES = (
+    "personal_guarantee_terms", "guarantee_fee_facts",
+    "guarantee_fee_remittance_obligations", "collection_detail",
+)
+
+# PATCH-02-03 responsibility snapshot columns on rent_charges (existing
+# rows keep NULL; the snapshot becomes mandatory only for charges
+# created after v23 through a snapshot-carrying entrance).
+G105_B4_CHARGE_SNAPSHOT_COLUMNS = (
+    ("debtor_party_id", "debtor_party_id BIGINT NULL"),
+    ("debtor_lease_party_id", "debtor_lease_party_id BIGINT NULL"),
+    ("creditor_party_id", "creditor_party_id BIGINT NULL"),
+    ("creditor_source", "creditor_source VARCHAR(32) NULL"),
+    ("snapshot_terms_version_id", "snapshot_terms_version_id BIGINT NULL"),
+    ("snapshot_corrections", "snapshot_corrections JSON NULL"),
+)
+
+# PATCH-02-01 / PATCH-02-07 version-source columns on
+# lease_terms_versions (existing rows keep NULL).
+G105_B4_VERSION_SOURCE_COLUMNS = (
+    ("source_kind", "source_kind VARCHAR(32) NULL"),
+    ("legal_source_ref", "legal_source_ref BIGINT NULL"),
+    ("generation_path", "generation_path VARCHAR(24) NULL"),
+    ("reopening_authorization_ref",
+     "reopening_authorization_ref VARCHAR(191) NULL"),
+)
+
+G105_B4_COLUMN_SPECS = (
+    ("personal_guarantee_terms", "lease_id", "bigint", "NO"),
+    ("personal_guarantee_terms", "guarantor_party_id", "bigint", "NO"),
+    ("personal_guarantee_terms", "evidence_ref", "varchar(191)", "YES"),
+    ("personal_guarantee_terms", "valid_from", "date", "NO"),
+    ("personal_guarantee_terms", "status", "varchar(24)", "NO"),
+    ("guarantee_fee_facts", "guarantee_contract_id", "bigint", "NO"),
+    ("guarantee_fee_facts", "fee_kind", "varchar(16)", "NO"),
+    ("guarantee_fee_facts", "amount", "bigint", "NO"),
+    ("guarantee_fee_facts", "basis_evidence_ref", "varchar(191)", "YES"),
+    ("guarantee_fee_facts", "fee_notice", "varchar(191)", "YES"),
+    ("guarantee_fee_facts", "fee_notice_ref", "varchar(191)", "NO"),
+    ("guarantee_fee_facts", "period_ref", "varchar(80)", "NO"),
+    ("guarantee_fee_facts", "obligor_party_id", "bigint", "NO"),
+    ("guarantee_fee_facts", "creditor_party_id", "bigint", "NO"),
+    ("guarantee_fee_facts", "collector_party_id", "bigint", "YES"),
+    ("guarantee_fee_facts", "status", "varchar(16)", "NO"),
+    ("guarantee_fee_facts", "evidence_status", "varchar(16)", "NO"),
+    ("guarantee_fee_facts", "charge_id", "bigint", "YES"),
+    ("guarantee_fee_facts", "idempotency_key", "varchar(191)", "NO"),
+    ("guarantee_fee_remittance_obligations", "obligation_key",
+     "varchar(191)", "NO"),
+    ("guarantee_fee_remittance_obligations", "fee_fact_id", "bigint", "NO"),
+    ("guarantee_fee_remittance_obligations", "creditor_party_id",
+     "bigint", "NO"),
+    ("guarantee_fee_remittance_obligations", "collected_amount",
+     "bigint", "NO"),
+    ("guarantee_fee_remittance_obligations", "fee_amount", "bigint", "NO"),
+    ("guarantee_fee_remittance_obligations", "fee_converted",
+     "tinyint(1)", "NO"),
+    ("guarantee_fee_remittance_obligations", "remitted_amount",
+     "bigint", "NO"),
+    ("guarantee_fee_remittance_obligations", "instructed_amount",
+     "bigint", "NO"),
+    ("guarantee_fee_remittance_obligations", "attempt_key",
+     "varchar(191)", "YES"),
+    ("guarantee_fee_remittance_obligations", "execution_handover_id",
+     "varchar(191)", "YES"),
+    ("guarantee_fee_remittance_obligations", "status", "varchar(24)", "NO"),
+    ("collection_detail", "fee_fact_id", "bigint", "NO"),
+    ("collection_detail", "obligation_id", "bigint", "YES"),
+    ("collection_detail", "entry_kind", "varchar(24)", "NO"),
+    ("collection_detail", "amount", "bigint", "NO"),
+    ("collection_detail", "signed_amount", "bigint", "NO"),
+    ("collection_detail", "basis_ref", "varchar(191)", "YES"),
+    ("rent_charges", "debtor_party_id", "bigint", "YES"),
+    ("rent_charges", "debtor_lease_party_id", "bigint", "YES"),
+    ("rent_charges", "creditor_party_id", "bigint", "YES"),
+    ("rent_charges", "creditor_source", "varchar(32)", "YES"),
+    ("rent_charges", "snapshot_terms_version_id", "bigint", "YES"),
+    ("lease_terms_versions", "source_kind", "varchar(32)", "YES"),
+    ("lease_terms_versions", "legal_source_ref", "bigint", "YES"),
+    ("lease_terms_versions", "generation_path", "varchar(24)", "YES"),
+    ("lease_terms_versions", "reopening_authorization_ref",
+     "varchar(191)", "YES"),
+    ("legal_determinations", "details", "json", "YES"),
+    ("guarantee_contracts", "successor_of_id", "bigint", "YES"),
+)
+
+G105_B4_NAMED_CHECKS = (
+    ("personal_guarantee_terms", "ck_pgt_status"),
+    ("personal_guarantee_terms", "ck_pgt_amount"),
+    ("guarantee_fee_facts", "ck_gff_fee_kind"),
+    ("guarantee_fee_facts", "ck_gff_status"),
+    ("guarantee_fee_facts", "ck_gff_evidence_status"),
+    ("guarantee_fee_facts", "ck_gff_amount"),
+    ("guarantee_fee_remittance_obligations", "ck_gfro_status"),
+    ("guarantee_fee_remittance_obligations", "ck_gfro_amounts"),
+    ("collection_detail", "ck_collection_detail_kind"),
+    ("rent_charges", "ck_rent_charges_creditor_source"),
+)
+
+G105_B4_UNIQUES = (
+    ("personal_guarantee_terms",
+     ("tenant_id", "lease_id", "guarantor_party_id", "valid_from")),
+    ("guarantee_fee_facts", ("tenant_id", "idempotency_key")),
+    ("guarantee_fee_remittance_obligations",
+     ("tenant_id", "obligation_key")),
+    ("guarantee_fee_remittance_obligations", ("tenant_id", "fee_fact_id")),
+    ("guarantee_fee_remittance_obligations", ("tenant_id", "attempt_key")),
+    ("guarantee_fee_remittance_obligations",
+     ("tenant_id", "execution_handover_id")),
+)
+
+
+def add_g105_b4_schema(db):
+    """G1-05 B4 migration v23: four lease-lifecycle tables (spec 18.4),
+    the PATCH-02-03 responsibility snapshot columns on rent_charges,
+    the PATCH-02-01/02-07 version-source columns on
+    lease_terms_versions, the B4 details carrier on
+    legal_determinations, the successor link on guarantee_contracts,
+    the creditor_source value-domain CHECK, and the PATCH-02-05 /
+    CF-05-10 charge-type registrations (USAGE_DAMAGES, GUARANTEE_FEE).
+    Existing rows keep NULL on every added column."""
+    for table in G105_B4_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    for column, definition in G105_B4_CHARGE_SNAPSHOT_COLUMNS:
+        _g102_add_column(db, "rent_charges", column, definition)
+    for column, definition in G105_B4_VERSION_SOURCE_COLUMNS:
+        _g102_add_column(db, "lease_terms_versions", column, definition)
+    _g102_add_column(db, "legal_determinations", "details",
+                     "details JSON NULL")
+    _g102_add_column(db, "guarantee_contracts", "successor_of_id",
+                     "successor_of_id BIGINT NULL")
+    if not _g105_check_exists(db, "rent_charges",
+                              "ck_rent_charges_creditor_source"):
+        db.execute(
+            "ALTER TABLE rent_charges ADD CONSTRAINT "
+            "ck_rent_charges_creditor_source CHECK (creditor_source IS "
+            "NULL OR creditor_source IN ('ORIGINAL_LANDLORD',"
+            "'MANAGEMENT_COMPANY','GUARANTEE_FEE_ORIGINAL',"
+            "'SUBROGATION_SUCCESSOR'))")
+    ensure_g105_b4_charge_types(db)
+
+
+def ensure_g105_b4_charge_types(db):
+    """Charge-type registration (PATCH-02-05 fee value domain +
+    CF-05-10 GUARANTEE_FEE): master rows per tenant; idempotent.
+    Runs at migration v23 AND from the every-boot startup gate,
+    because at migration time the tenants master / charge-type seed
+    rows do not exist yet (demo seeding runs afterwards)."""
+    tenants = db.execute(
+        """SELECT id AS tenant_id FROM tenants
+           UNION SELECT DISTINCT tenant_id FROM charge_types"""
+    ).fetchall()
+    for row in tenants:
+        tenant_id = row["tenant_id"] if isinstance(row, dict) \
+            else row[0]
+        for code, name, beneficiary in (
+                ("USAGE_DAMAGES", "占有使用料", "OWNER"),
+                ("GUARANTEE_FEE", "保証料", "COMPANY")):
+            db.execute(
+                """INSERT IGNORE INTO charge_types
+                   (tenant_id, charge_code, charge_name,
+                    beneficiary_type, tax_category, refundable,
+                    recurring, settlement_eligible, status,
+                    created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'EXEMPT', 0, 0, 1, 'ACTIVE',
+                           UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))""",
+                (tenant_id, code, name, beneficiary))
+
+
+def verify_g105_b4_schema(db):
+    """Startup gate for the G1-05 B4 v23 objects: exact column types,
+    business-key UNIQUEs and named CHECKs are all verified (T-2)."""
+    prefix = "G1-05 B4 migration v23 blocked: "
+    missing = []
+    for table in G105_B4_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G105_B4_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type, nullable)
+    for table, cols in G105_B4_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G105_B4_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
 def add_g105_b3_schema(db):
     """G1-05 B3 migration v22: seven termination / settlement-interface
     tables (spec 18.4) plus the PATCH-03-07 four snapshot fields on
@@ -4444,7 +4736,8 @@ def ensure_rental_schema(db):
                              (19, add_g104_rw6_m20_schema),
                              (20, add_g105_b1_schema),
                              (21, add_g105_b2_schema),
-                             (22, add_g105_b3_schema)):
+                             (22, add_g105_b3_schema),
+                             (23, add_g105_b4_schema)):
         if version in applied:
             continue
         if migrate:
@@ -4478,6 +4771,8 @@ def ensure_rental_schema(db):
     verify_g105_b1_schema(db)
     verify_g105_b2_schema(db)
     verify_g105_b3_schema(db)
+    verify_g105_b4_schema(db)
+    ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
 
@@ -6171,6 +6466,96 @@ def register_rental_routes(app, connect, require_actor, audit):
                    or lease["scheduled_end_date"] or last_day)
         return first, last
 
+    def g105_b4_billing_boundary(db, lease_id):
+        """PATCH-02-04 generator boundary input (G1-05 B4 wiring).
+
+        Returns (legal_end_date, hold_candidate_date):
+        - legal_end_date: the confirmed legal end of the lease from
+          the B3 termination-case record (the case legal_end_date is
+          set only by the confirmed-effective paths -- the
+          qualification-separated TERMINATION_EFFECTIVE chain head),
+          or None when the lease has no effective termination.
+        - hold_candidate_date: the earliest candidate end date while
+          one of the three enumerated hold triggers is open:
+          (i) a termination candidate still in CANDIDATE state,
+          (ii) a termination-effect legal determination still
+          PENDING (UNCONFIRMED) or DISPUTED (CONTESTED),
+          (iii) a unilateral notice whose end date is still under
+          management confirmation (scheduled date recorded, legal
+          end not confirmed). Ordinary proposals / negotiations do
+          NOT hold generation. USAGE_DAMAGES is never generated here
+          (the generator only ever selects RENT / COMMON_FEE)."""
+        row = db.execute(
+            """SELECT MAX(legal_end_date) AS d FROM termination_cases
+               WHERE tenant_id=? AND subject_type='LEASE'
+                 AND subject_id=? AND legal_end_date IS NOT NULL""",
+            (TENANT_ID, lease_id)).fetchone()
+        legal_end = row["d"] if row else None
+        if legal_end is not None:
+            return legal_end, None
+        triggers = []
+        cand = db.execute(
+            """SELECT COUNT(*) AS n FROM termination_candidates c
+               WHERE c.tenant_id=? AND c.subject_type='LEASE'
+                 AND c.subject_id=? AND c.qualification='CANDIDATE'
+                 AND c.transition_seq=(
+                     SELECT MAX(c2.transition_seq)
+                     FROM termination_candidates c2
+                     WHERE c2.tenant_id=c.tenant_id
+                       AND c2.candidate_id=c.candidate_id)""",
+            (TENANT_ID, lease_id)).fetchone()
+        case_row = db.execute(
+            """SELECT MIN(scheduled_end_date) AS d FROM termination_cases
+               WHERE tenant_id=? AND subject_type='LEASE'
+                 AND subject_id=? AND legal_end_date IS NULL
+                 AND case_status <> 'CLOSED'
+                 AND scheduled_end_date IS NOT NULL""",
+            (TENANT_ID, lease_id)).fetchone()
+        earliest_case = case_row["d"] if case_row else None
+        if cand and cand["n"]:
+            triggers.append(earliest_case)
+        det = db.execute(
+            """SELECT determination_status, effective_date
+               FROM legal_determinations
+               WHERE tenant_id=? AND subject_type='LEASE'
+                 AND subject_id=? AND topic IN
+                     ('TERMINATION_EFFECT','LANDLORD_TERMINATION_EFFECT')
+               ORDER BY id DESC LIMIT 1""",
+            (TENANT_ID, lease_id)).fetchone()
+        if det and det["determination_status"] in ("PENDING", "DISPUTED"):
+            triggers.append(det["effective_date"] or earliest_case)
+        if earliest_case is not None:
+            triggers.append(earliest_case)
+        dated = [d for d in triggers if d is not None]
+        if triggers and not dated:
+            lease_row = db.execute(
+                "SELECT scheduled_end_date FROM leases "
+                "WHERE tenant_id=? AND id=?",
+                (TENANT_ID, lease_id)).fetchone()
+            if lease_row and lease_row["scheduled_end_date"]:
+                dated.append(lease_row["scheduled_end_date"])
+        return None, (min(dated) if dated else None)
+
+    def g105_b4_snapshot(db, lease, contract):
+        """PATCH-02-03 responsibility snapshot (values, never
+        re-derived later): debtor = the primary LESSEE party of the
+        lease at generation time, creditor = the management
+        contract's owner party as ORIGINAL_LANDLORD."""
+        lp = db.execute(
+            """SELECT id, party_id FROM lease_parties
+               WHERE tenant_id=? AND lease_id=? AND party_role='LESSEE'
+                 AND is_primary=1 ORDER BY valid_from DESC, id DESC
+               LIMIT 1""",
+            (TENANT_ID, lease["id"])).fetchone()
+        return dict(
+            debtor_party_id=(lp["party_id"] if lp
+                             else lease["tenant_party_id"]),
+            debtor_lease_party_id=(lp["id"] if lp else None),
+            creditor_party_id=contract["owner_party_id"],
+            creditor_source="ORIGINAL_LANDLORD",
+            snapshot_terms_version_id=None,
+        )
+
     @router.post("/charges/generate")
     def generate_charges(payload: dict, actor=Depends(require_staff)):
         if payload.keys() != {"service_month"}:
@@ -6215,6 +6600,29 @@ def register_rental_routes(app, connect, require_actor, audit):
                     continue
                 first, last = lease_service_period(lease, month, last_day)
                 if first > last:
+                    continue
+                # PATCH-02-04 (G1-05 B4): the generator's period-end
+                # boundary input is the confirmed legal_end_date --
+                # never the move-out date. Early move-out does not
+                # truncate rent (it is generated up to legal_end);
+                # a delayed move-out does not extend it. While one
+                # of the three enumerated hold triggers is open, the
+                # month whose period extends past the earliest
+                # candidate end date is held (not generated); months
+                # fully inside the candidate date generate normally.
+                # Candidate confirmation makes the boundary the
+                # legal_end_date (the held period is then generated
+                # up to it on the next run); candidate rejection
+                # releases the hold in full. A boundary inside a
+                # CLOSED month never reaches here (require_open_period
+                # above); such months follow the supplementary path.
+                _legal_end, _hold_candidate = g105_b4_billing_boundary(
+                    db, lease["id"])
+                if _legal_end is not None:
+                    if _legal_end < first:
+                        continue
+                    last = min(last_day, _legal_end)
+                elif _hold_candidate is not None and last > _hold_candidate:
                     continue
                 # M-01-R1-R1-R1: lease billing consumes the terms version
                 # in effect on the ACTUAL service dates. No valid
@@ -6320,6 +6728,10 @@ def register_rental_routes(app, connect, require_actor, audit):
                             proration_rule=_rule, amount=_seg_amount))
                     values = charge_values(lease, contract, charge_type, month, amount, "MONTHLY_RECURRING", first, last)
                     if values is not None:
+                        # PATCH-02-03 (G1-05 B4): responsibility
+                        # snapshot is stored as values on the charge.
+                        values.update(g105_b4_snapshot(db, lease, contract))
+                    if values is not None:
                         # Reproducible provenance: each segment's frozen
                         # version and amount source ride on the charge.
                         _bs = values["beneficiary_snapshot"]
@@ -6364,6 +6776,9 @@ def register_rental_routes(app, connect, require_actor, audit):
                 invalid("対象月に有効な管理契約がありません")
             charge = charge_values(lease, contract, charge_type, month, values["amount"], "MANUAL",
                                    due=values.get("due_date"))
+            if charge is not None:
+                # PATCH-02-03 (G1-05 B4): responsibility snapshot.
+                charge.update(g105_b4_snapshot(db, lease, contract))
             if charge is None:
                 invalid("管理契約に使用可能な費目ルールがありません")
             row_id = insert(db, actor, "rent_charges", charge)

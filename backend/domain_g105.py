@@ -43,6 +43,7 @@ import json
 import re
 import uuid
 import os
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -5009,5 +5010,2477 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
+
+
+    # ================================================================
+    # G1-05 B4: lease lifecycle (spec 8.1/8.2/8.3, 5.4/5.6, 7.5, 10,
+    # 11; PATCH-02-01/02-03/02-04/02-05/02-07/02-10, PATCH-03-06)
+    # ================================================================
+    B4_CREDITOR_SOURCES = (
+        "ORIGINAL_LANDLORD", "MANAGEMENT_COMPANY",
+        "GUARANTEE_FEE_ORIGINAL", "SUBROGATION_SUCCESSOR")
+
+    def b4_lock_lease(db, lease_id):
+        return get(db, "leases", int(lease_id), lock=True)
+
+    def b4_legal_end(db, lease_id):
+        """Confirmed legal end date of a lease: the B3 termination
+        case legal_end_date (set only by confirmed-effective paths)."""
+        row = db.execute(
+            """SELECT MAX(legal_end_date) AS d FROM termination_cases
+               WHERE tenant_id=? AND subject_type='LEASE'
+                 AND subject_id=? AND legal_end_date IS NOT NULL""",
+            (TENANT_ID, int(lease_id))).fetchone()
+        return row["d"] if row else None
+
+    def b4_open_case(db, lease_id):
+        return db.execute(
+            """SELECT * FROM termination_cases WHERE tenant_id=?
+               AND subject_type='LEASE' AND subject_id=?
+               AND case_status <> 'CLOSED'
+               ORDER BY id DESC LIMIT 1""",
+            (TENANT_ID, int(lease_id))).fetchone()
+
+    def b4_management_contract(db, lease, on_date):
+        row = db.execute(
+            """SELECT mc.* FROM management_contracts mc
+               JOIN management_contract_units u
+                 ON u.tenant_id=mc.tenant_id
+                AND u.management_contract_id=mc.id
+               WHERE mc.tenant_id=? AND u.unit_id=?
+                 AND u.valid_from<=?
+                 AND (u.valid_to IS NULL OR u.valid_to>?)
+               ORDER BY u.valid_from DESC, mc.id DESC LIMIT 1""",
+            (TENANT_ID, lease["unit_id"], on_date, on_date)).fetchone()
+        if row is None:
+            row = db.execute(
+                """SELECT mc.* FROM management_contracts mc
+                   JOIN management_contract_units u
+                     ON u.tenant_id=mc.tenant_id
+                    AND u.management_contract_id=mc.id
+                   WHERE mc.tenant_id=? AND u.unit_id=?
+                   ORDER BY u.valid_from DESC, mc.id DESC LIMIT 1""",
+                (TENANT_ID, lease["unit_id"])).fetchone()
+        return row
+
+    def b4_primary_party_row(db, lease_id, on_date, role="LESSEE"):
+        return db.execute(
+            """SELECT * FROM lease_parties WHERE tenant_id=?
+               AND lease_id=? AND party_role=? AND is_primary=1
+               AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)
+               ORDER BY valid_from DESC, id DESC LIMIT 1""",
+            (TENANT_ID, int(lease_id), role, on_date, on_date)).fetchone()
+
+    B4_CHARGE_TYPE_MASTER = {
+        "USAGE_DAMAGES": ("占有使用料", "OWNER"),
+        "GUARANTEE_FEE": ("保証料", "COMPANY"),
+    }
+
+    def b4_charge_type(db, code):
+        row = db.execute(
+            """SELECT * FROM charge_types WHERE tenant_id=?
+               AND charge_code=? AND status='ACTIVE'""",
+            (TENANT_ID, code)).fetchone()
+        if row is None and code in B4_CHARGE_TYPE_MASTER:
+            # Registration is code-defined master data (PATCH-02-05 /
+            # CF-05-10); the schema-level registration runs at
+            # migration/startup, but boot order can precede tenant
+            # creation, so the consumption entry reconciles it
+            # idempotently for the acting tenant.
+            name, beneficiary = B4_CHARGE_TYPE_MASTER[code]
+            db.execute(
+                """INSERT IGNORE INTO charge_types
+                   (tenant_id, charge_code, charge_name,
+                    beneficiary_type, tax_category, refundable,
+                    recurring, settlement_eligible, status,
+                    created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'EXEMPT', 0, 0, 1, 'ACTIVE',
+                           UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))""",
+                (TENANT_ID, code, name, beneficiary))
+            row = db.execute(
+                """SELECT * FROM charge_types WHERE tenant_id=?
+                   AND charge_code=? AND status='ACTIVE'""",
+                (TENANT_ID, code)).fetchone()
+        if row is None:
+            invalid(f"費目 {code} が登記されていません")
+        return row
+
+    def b4_month_closed(db, month_date):
+        rows = db.execute(
+            "SELECT status FROM month_closes WHERE period=?",
+            (month_date.strftime("%Y-%m"),)).fetchall()
+        return any(r["status"] in ("CLOSED", "REOPEN_REQUESTED")
+                   for r in rows)
+
+    def b4_snapshot_for(db, lease, creditor_party_id, creditor_source,
+                        on_date):
+        lp = b4_primary_party_row(db, lease["id"], on_date)
+        return dict(
+            debtor_party_id=(lp["party_id"] if lp
+                             else lease["tenant_party_id"]),
+            debtor_lease_party_id=(lp["id"] if lp else None),
+            creditor_party_id=creditor_party_id,
+            creditor_source=creditor_source)
+
+    def b4_create_charge(db, actor, *, lease, charge_code, amount,
+                         service_month, due_date, source_type,
+                         source_reference, creditor_party_id,
+                         creditor_source, terms_version_id=None,
+                         period_from=None, period_to=None):
+        """Frozen charges entrance for the B4 fee kinds (renewal fee
+        section 5.6, USAGE_DAMAGES PATCH-02-05, GUARANTEE_FEE section
+        11): premise validation (fee item, creditor subject, amount
+        basis carried by the caller, period), PATCH-02-03
+        responsibility snapshot stored as values, idempotent on
+        (source_type, source_reference)."""
+        existing = db.execute(
+            """SELECT * FROM rent_charges WHERE tenant_id=?
+               AND source_type=? AND source_reference=?""",
+            (TENANT_ID, source_type, source_reference)).fetchone()
+        if existing is not None:
+            return existing, False
+        charge_type = b4_charge_type(db, charge_code)
+        contract = b4_management_contract(db, lease, service_month)
+        if contract is None:
+            invalid("対象期間に有効な管理契約がありません")
+        snap = b4_snapshot_for(db, lease, creditor_party_id,
+                               creditor_source, service_month)
+        month_first = service_month.replace(day=1)
+        month_last = month_first.replace(
+            day=monthrange(service_month.year, service_month.month)[1])
+        key = uuid.uuid4().hex
+        values = dict(
+            charge_code=f"C-{key}", lease_id=lease["id"],
+            management_contract_id=contract["id"],
+            charge_type_id=charge_type["id"],
+            service_month=month_first,
+            service_from=period_from or month_first,
+            service_to=period_to or month_last,
+            due_date=due_date, amount=amount,
+            tax_category=charge_type["tax_category"], tax_amount=0,
+            beneficiary_snapshot=json.dumps(dict(
+                creditor_party_id=creditor_party_id,
+                creditor_source=creditor_source,
+                debtor_party_id=snap["debtor_party_id"],
+                source="G105_B4"), ensure_ascii=False),
+            source_type=source_type, source_reference=source_reference,
+            status="UNPAID")
+        values.update(snap)
+        values["snapshot_terms_version_id"] = terms_version_id
+        row_id = insert(db, actor, "rent_charges", values)
+        return get(db, "rent_charges", row_id), True
+
+    def b4_register_event(db, actor, *, subject_type, subject_id,
+                          event_kind, payload, request_key,
+                          fact_date=None):
+        row_id = insert(db, actor, "lifecycle_events", dict(
+            subject_type=subject_type, subject_id=subject_id,
+            event_kind=event_kind, fact_at=None, fact_date=fact_date,
+            fact_precision="DATE" if fact_date else "UNKNOWN",
+            source="MANUAL", source_ref=f"g105-b4:{request_key}",
+            request_key=request_key, agreement_at=None,
+            agreement_date=None, agreement_precision=None,
+            agreeing_parties=None, agreement_evidence_ref=None,
+            final_content_hash=None, terms_version_id=None,
+            equivalence_evidence=None,
+            payload=json.dumps(payload, ensure_ascii=False),
+            evidence_file_id=None, supersedes_event_id=None,
+            root_event_id=0, confirmation_status="CONFIRMED",
+            confirmed_by=actor.user_id, confirmed_at=_now(),
+            confirmation_evidence_ref=None, recorded_by=actor.user_id,
+            recorded_actor_type="USER", initiated_by=actor.user_id,
+            duplicate_of_event_id=None, created_actor_type="USER"))
+        db.execute(
+            """UPDATE lifecycle_events SET root_event_id=?
+               WHERE tenant_id=? AND id=?""",
+            (row_id, TENANT_ID, row_id))
+        return get(db, "lifecycle_events", row_id)
+
+    def b4_det_details(det):
+        return _jload(det["details"], {}) or {}
+
+    def b4_save_det_details(db, actor, det, details):
+        db.execute(
+            """UPDATE legal_determinations SET details=?
+               WHERE tenant_id=? AND id=?""",
+            (json.dumps(details, ensure_ascii=False),
+             TENANT_ID, det["id"]))
+
+    # -- spec 8.1 (b): DRAFT -> CANCELLED (PATCH-02-10 (b)) -------------
+    @router.post("/leases/{lease_id}/transitions/draft-cancel")
+    def b4_draft_cancel(lease_id: int, payload: dict,
+                        actor=Depends(manager)):
+        values = body_of(payload, ("reason", "evidence_ref"),
+                         required=("reason",))
+        if values.get("evidence_ref"):
+            _check_refs(values, {"evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            if lease["status"] != "DRAFT":
+                conflict("DRAFT の lease のみ取消できます"
+                         "（成立済み契約の終了としては扱いません）")
+            update(db, actor, "leases", lease, dict(
+                status="CANCELLED",
+                termination_reason=values["reason"]))
+            audit105(db, actor, "g105.b4.lease.draft_cancel",
+                     "leases", lease_id, ref=values["reason"],
+                     note=values.get("evidence_ref"))
+            return {"lease_id": lease_id, "status": "CANCELLED",
+                    "reason": values["reason"],
+                    "delivered_document_evidence_kept": True}
+
+        return write(operation)
+
+    # -- spec 8.1 (c): TERMINATION_PENDING -> OCCUPIED (PATCH-02-10 (c))
+    @router.post("/leases/{lease_id}/transitions/restore-occupied")
+    def b4_restore_occupied(lease_id: int, payload: dict,
+                            actor=Depends(manager)):
+        values = body_of(payload, (
+            "cancelled_event_id", "possession_state",
+            "possession_evidence_ref"), required=("cancelled_event_id",))
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            if lease["status"] != "TERMINATION_PENDING":
+                conflict("TERMINATION_PENDING の lease のみ復帰できます")
+            if b4_legal_end(db, lease_id) is not None:
+                conflict("法律終了が確定した lease に復帰遷移は"
+                         "存在しません（新たな合意・新規契約で処理）")
+            cancel_event = get(db, "lifecycle_events",
+                               int(values["cancelled_event_id"]),
+                               lock=True)
+            if cancel_event["event_kind"] != "TERMINATION_CANCELLED" \
+                    or int(cancel_event["subject_id"]) != lease_id:
+                invalid("復帰の前提は当該 lease の "
+                        "TERMINATION_CANCELLED 登記です")
+            checks = {}
+            others = db.execute(
+                """SELECT COUNT(*) AS n FROM lifecycle_events
+                   WHERE tenant_id=? AND subject_type='LEASE'
+                     AND subject_id=? AND event_kind IN
+                     ('TERMINATION_AGREED','TERMINATION_EFFECTIVE')
+                     AND confirmation_status='CONFIRMED'
+                     AND root_event_id <> ?""",
+                (TENANT_ID, lease_id,
+                 int(cancel_event["root_event_id"]))).fetchone()
+            checks["no_other_valid_termination_arrangement"] = \
+                not (others and others["n"])
+            move_out = db.execute(
+                """SELECT COUNT(*) AS n FROM lifecycle_events
+                   WHERE tenant_id=? AND subject_type='LEASE'
+                     AND subject_id=?
+                     AND event_kind='MOVE_OUT_COMPLETED'""",
+                (TENANT_ID, lease_id)).fetchone()
+            possession_ok = not (move_out and move_out["n"])
+            if values.get("possession_state") == "RECOVERED" \
+                    and values.get("possession_evidence_ref"):
+                possession_ok = True
+            checks["possession_not_lost_or_recovered"] = possession_ok
+            det = db.execute(
+                """SELECT determination_status FROM
+                   legal_determinations WHERE tenant_id=?
+                   AND subject_type='LEASE' AND subject_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, lease_id)).fetchone()
+            checks["legal_determinations_not_contested_or_unconfirmed"] \
+                = not (det and det["determination_status"] in
+                       ("PENDING", "DISPUTED"))
+            if not all(checks.values()):
+                reject_audit(actor, "g105.b4.lease.restore_occupied",
+                             "leases", lease_id,
+                             json.dumps(checks, ensure_ascii=False))
+                conflict("復帰の再校験を満たしません: "
+                         + json.dumps(checks, ensure_ascii=False))
+            update(db, actor, "leases", lease, dict(status="OCCUPIED"))
+            audit105(db, actor, "g105.b4.lease.restore_occupied",
+                     "leases", lease_id,
+                     ref=json.dumps(checks, ensure_ascii=False))
+            return {"lease_id": lease_id, "status": "OCCUPIED",
+                    "revalidation": checks, "recorded": True}
+
+        return write(operation)
+
+    # -- spec 8.1 (d): SIGNED -> ENDED (PATCH-02-10 (d)) ----------------
+    @router.post("/leases/{lease_id}/transitions/signed-to-ended")
+    def b4_signed_to_ended(lease_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, (
+            "possession_state", "possession_evidence_ref"),
+            required=("possession_state", "possession_evidence_ref"))
+        _check_refs(values, {"possession_evidence_ref": "FILE_ID"})
+        if values["possession_state"] not in (
+                "KEY_NEVER_DELIVERED", "KEY_RETURNED"):
+            invalid("占有未発生の確認は鍵未交付又は返還済み証拠が"
+                    "必須です")
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            if lease["status"] != "SIGNED":
+                conflict("SIGNED の lease のみ本遷移の対象です"
+                         "（占有が発生し未返還の lease は対象外）")
+            legal_end = b4_legal_end(db, lease_id)
+            det_ok = db.execute(
+                """SELECT COUNT(*) AS n FROM legal_determinations
+                   WHERE tenant_id=? AND subject_type='LEASE'
+                     AND subject_id=?
+                     AND determination_status='CONFIRMED_EFFECTIVE'""",
+                (TENANT_ID, lease_id)).fetchone()
+            if legal_end is None and not (det_ok and det_ok["n"]):
+                conflict("法律終了の確定がありません")
+            move_in = db.execute(
+                """SELECT COUNT(*) AS n FROM lifecycle_events
+                   WHERE tenant_id=? AND subject_type='LEASE'
+                     AND subject_id=? AND event_kind='MOVE_IN'""",
+                (TENANT_ID, lease_id)).fetchone()
+            if move_in and move_in["n"] \
+                    and values["possession_state"] != "KEY_RETURNED":
+                conflict("入居事実がある lease は鍵返還済み証拠でのみ"
+                         "本遷移を使えます")
+            case = b4_open_case(db, lease_id)
+            if case is None:
+                conflict("未結義務の処置入口（termination case）が"
+                         "必須です。先に case を開いてください")
+            update(db, actor, "leases", lease, dict(status="ENDED"))
+            audit105(db, actor, "g105.b4.lease.signed_to_ended",
+                     "leases", lease_id,
+                     ref=values["possession_evidence_ref"])
+            return {
+                "lease_id": lease_id, "status": "ENDED",
+                "legal_end_date": legal_end,
+                "fund_disposition": {
+                    "unallocated_advances": "SECTION_7_3_PATH",
+                    "deposit": "SECTION_9_4_BRANCH_III_DETERMINATION",
+                    "open_obligations_case_id": case["case_id"],
+                }}
+
+        return write(operation)
+
+    # -- spec 8.2/8.1 (e): recontract handover arrangement + execution -
+    @router.post("/leases/{lease_id}/handover-arrangement",
+                 status_code=201)
+    def b4_handover_arrangement(lease_id: int, payload: dict,
+                                actor=Depends(manager)):
+        values = body_of(payload, (
+            "new_lease_id", "deposit_path", "evidence_ref",
+            "refund_obligation_ref", "effective_date"),
+            required=("new_lease_id", "deposit_path", "evidence_ref",
+                      "effective_date"))
+        if values["deposit_path"] not in ("RETURN", "CONVERSION"):
+            invalid("敷金処置経路は RETURN / CONVERSION のいずれかです")
+        _check_refs(values, {"evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            prior = db.execute(
+                """SELECT detail FROM audit_logs
+                   WHERE action='g105.b4.handover_arrangement'
+                     AND target_type='leases' AND target_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (lease_id,)).fetchone()
+            if prior is not None:
+                prior_detail = _jload(prior["detail"], {}) or {}
+                prior_ref = (prior_detail.get("ref") or {})
+                if isinstance(prior_ref, dict) and prior_ref.get(
+                        "deposit_path") not in (
+                        None, values["deposit_path"]):
+                    conflict("引継ぎ安排の経路は、未実行の返還義務を"
+                             "取り消さない限り他方へ切り替えられ"
+                             "ません（経路 (a)/(b) 排他）")
+            record = {
+                "old_lease_id": lease_id,
+                "new_lease_id": int(values["new_lease_id"]),
+                "deposit_path": values["deposit_path"],
+                "evidence_ref": values["evidence_ref"],
+                "refund_obligation_ref": values.get(
+                    "refund_obligation_ref"),
+                "refund_execution_eligible": False,
+                "effective_date": values["effective_date"],
+            }
+            audit105(db, actor, "g105.b4.handover_arrangement",
+                     "leases", lease_id, ref=record)
+            return {"arrangement": record, "recorded": True}
+
+        return write(operation)
+
+    @router.get("/leases/{lease_id}/handover-arrangement",
+                dependencies=[Depends(g105_read)])
+    def b4_get_handover_arrangement(lease_id: int):
+        with connect() as db:
+            row = db.execute(
+                """SELECT detail FROM audit_logs
+                   WHERE action='g105.b4.handover_arrangement'
+                     AND target_type='leases' AND target_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (lease_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "引継ぎ安排がありません")
+            detail = _jload(row["detail"], {}) or {}
+            return {"arrangement": detail.get("ref")}
+
+    @router.post("/recontract-handover")
+    def b4_recontract_handover(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, ("old_lease_id", "new_lease_id",
+                                   "effective_date"),
+                         required=("old_lease_id", "new_lease_id",
+                                   "effective_date"))
+        eff = _pdate(values["effective_date"], "effective_date")
+
+        def operation(db):
+            old_id, new_id = int(values["old_lease_id"]), \
+                int(values["new_lease_id"])
+            first, second = (old_id, new_id) if old_id < new_id \
+                else (new_id, old_id)
+            get(db, "leases", first, lock=True)
+            get(db, "leases", second, lock=True)
+            old = get(db, "leases", old_id, lock=True)
+            new = get(db, "leases", new_id, lock=True)
+            if old["status"] not in ("OCCUPIED", "TERMINATION_PENDING"):
+                conflict("旧 lease が交接可能な状態ではありません")
+            if new["status"] != "SIGNED":
+                conflict("新 lease は SIGNED でなければなりません")
+            legal_end = b4_legal_end(db, old_id)
+            if legal_end is None:
+                conflict("旧 lease の法律終了が確定していません")
+            if legal_end != eff:
+                conflict("被覆一意性: 旧被覆の終了日と交接効力日が"
+                         "一致しません")
+            if new["start_date"] != eff:
+                conflict("被覆一意性: 新被覆の開始日に重なり又は"
+                         "空档があります")
+            arrangement_row = db.execute(
+                """SELECT detail FROM audit_logs
+                   WHERE action='g105.b4.handover_arrangement'
+                     AND target_type='leases' AND target_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (old_id,)).fetchone()
+            if arrangement_row is None:
+                conflict("引継ぎ安排の記録が先行していません"
+                         "（手順 (1)）")
+            event = b4_register_event(
+                db, actor, subject_type="LEASE", subject_id=old_id,
+                event_kind="RECONTRACT_HANDOVER",
+                payload={"new_lease_id": new_id,
+                         "effective_date": str(eff),
+                         "deposit_path": (
+                             _jload(arrangement_row["detail"], {})
+                             or {}).get("ref", {}).get("deposit_path")},
+                request_key=f"B4-HANDOVER-{old_id}-{new_id}-{eff}",
+                fact_date=eff)
+            update(db, actor, "leases", old, dict(status="ENDED"))
+            update(db, actor, "leases", new, dict(
+                status="OCCUPIED", actual_move_in_date=eff))
+            audit105(db, actor, "g105.b4.recontract_handover",
+                     "leases", old_id, ref=f"event:{event['id']}")
+            return {"handover_event_id": event["id"],
+                    "old_lease_status": "ENDED",
+                    "new_lease_status": "OCCUPIED",
+                    "coverage": {"old_end": str(legal_end),
+                                 "new_start": str(new["start_date"]),
+                                 "gap_or_overlap": False},
+                    "refund_execution_eligible": True}
+
+        return write(operation)
+
+    # -- PATCH-02-05: USAGE_DAMAGES manual entrance ----------------------
+    @router.post("/leases/{lease_id}/usage-damages", status_code=201)
+    def b4_usage_damages(lease_id: int, payload: dict,
+                         actor=Depends(manager)):
+        values = body_of(payload, (
+            "move_out_date", "basis_kind", "basis_ref",
+            "daily_amount", "monthly_amount", "proration_basis",
+            "manual_amount", "due_date"),
+            required=("move_out_date", "basis_kind", "basis_ref",
+                      "due_date"))
+        if values["basis_kind"] not in (
+                "CLAUSE", "AGREEMENT", "DETERMINED_LIABILITY"):
+            invalid("使用損害金の根拠種別が正しくありません")
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            legal_end = b4_legal_end(db, lease_id)
+            if legal_end is None:
+                invalid("法律終了日が確定していない lease に"
+                        "使用損害金は生成できません")
+            move_out = _pdate(values["move_out_date"], "move_out_date")
+            if move_out <= legal_end:
+                invalid("対象期間 (legal_end_date, 明渡し日] が"
+                        "空です")
+            days = (move_out - legal_end).days
+            if values.get("daily_amount") is not None:
+                amount = int(values["daily_amount"]) * days
+                derivation = {"daily_amount": values["daily_amount"],
+                              "days": days, "basis": "DAILY"}
+            elif values.get("monthly_amount") is not None \
+                    and values.get("proration_basis") in (
+                        "ACTUAL_DAYS", "FIXED_30"):
+                monthly = int(values["monthly_amount"])
+                if values["proration_basis"] == "ACTUAL_DAYS":
+                    base = monthrange(legal_end.year,
+                                      legal_end.month)[1]
+                else:
+                    base = 30
+                amount = monthly * days // base
+                derivation = {"monthly_amount": monthly, "days": days,
+                              "basis": values["proration_basis"],
+                              "base_days": base}
+            elif values.get("manual_amount") is not None:
+                amount = int(values["manual_amount"])
+                derivation = {"basis": "MANUAL_DETERMINATION",
+                              "days": days}
+            else:
+                invalid("日割基礎が根拠に定められていません。"
+                        "系統は勝手に選ばず、人手裁決の金額"
+                        "（manual_amount）が必要です")
+            overlap = db.execute(
+                """SELECT COUNT(*) AS n FROM rent_charges c
+                   JOIN charge_types t
+                     ON t.tenant_id=c.tenant_id AND t.id=c.charge_type_id
+                   WHERE c.tenant_id=? AND c.lease_id=?
+                     AND t.charge_code='RENT'
+                     AND c.status<>'CANCELLED'
+                     AND c.service_to>?""",
+                (TENANT_ID, lease_id, legal_end)).fetchone()
+            if overlap and overlap["n"]:
+                conflict("賃料の生成区間と重なります"
+                         "（生成器レベルの互斥）")
+            contract = b4_management_contract(db, lease, legal_end)
+            if contract is None:
+                invalid("有効な管理契約がありません")
+            charge, created = b4_create_charge(
+                db, actor, lease=lease, charge_code="USAGE_DAMAGES",
+                amount=amount, service_month=move_out,
+                due_date=_pdate(values["due_date"], "due_date"),
+                source_type="G105_USAGE_DAMAGES",
+                source_reference=(f"usage-damages:{lease_id}:"
+                                  f"{move_out}"),
+                creditor_party_id=contract["owner_party_id"],
+                creditor_source="ORIGINAL_LANDLORD",
+                period_from=legal_end + timedelta(days=1),
+                period_to=move_out)
+            audit105(db, actor, "g105.b4.usage_damages.create",
+                     "rent_charges", charge["id"],
+                     ref=json.dumps(derivation, ensure_ascii=False))
+            view = dict(charge)
+            view["derivation"] = derivation
+            view["period"] = {"from_exclusive": str(legal_end),
+                              "to_inclusive": str(move_out)}
+            view["created"] = created
+            return view
+
+        return write(operation)
+
+    # -- spec 8.2 / 5.4: legal_determinations consumption extension -----
+    @router.post("/legal-determinations/{row_id}/notices",
+                 status_code=201)
+    def b4_determination_notice(row_id: int, payload: dict,
+                                actor=Depends(manager)):
+        values = body_of(payload, (
+            "party_side", "notice_kind", "content", "arrival_date",
+            "arrival_evidence_ref", "basis_kind"),
+            required=("party_side", "notice_kind", "arrival_date",
+                      "basis_kind"))
+        if values["party_side"] not in ("LANDLORD", "TENANT"):
+            invalid("通知主体は LANDLORD / TENANT のいずれかです")
+        if values["notice_kind"] not in (
+                "REFUSAL", "TERMINATION_OFFER", "NON_RENEWAL",
+                "CONDITIONAL_NON_RENEWAL", "CONTINUED_USE",
+                "OBJECTION"):
+            invalid("通知種別が正しくありません")
+        if values["basis_kind"] not in ("ARTICLE26", "OTHER"):
+            invalid("根拠種別は ARTICLE26 / OTHER です")
+        if values.get("arrival_evidence_ref"):
+            _check_refs(values, {"arrival_evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            det = get(db, "legal_determinations", row_id, lock=True)
+            details = b4_det_details(det)
+            notices = details.setdefault("notices", [])
+            notice = {
+                "party_side": values["party_side"],
+                "notice_kind": values["notice_kind"],
+                "content": values.get("content"),
+                "arrival_date": values["arrival_date"],
+                "arrival_evidence_ref": values.get(
+                    "arrival_evidence_ref"),
+                "basis_kind": values["basis_kind"],
+            }
+            if values["basis_kind"] == "ARTICLE26" \
+                    and det["subject_type"] == "LEASE":
+                lease = get(db, "leases", int(det["subject_id"]))
+                expiry = lease["scheduled_end_date"]
+                if expiry is not None:
+                    arrival = _pdate(values["arrival_date"],
+                                     "arrival_date")
+                    try:
+                        window_start = expiry.replace(
+                            year=expiry.year - 1)
+                    except ValueError:
+                        window_start = expiry.replace(
+                            year=expiry.year - 1, day=28)
+                    month_index = expiry.year * 12 + expiry.month - 1 - 6
+                    window_end = date(month_index // 12,
+                                      month_index % 12 + 1, 1).replace(
+                        day=min(expiry.day, monthrange(
+                            month_index // 12,
+                            month_index % 12 + 1)[1]))
+                    notice["statutory_window"] = {
+                        "start": str(window_start),
+                        "end": str(window_end),
+                        "within": window_start <= arrival <= window_end,
+                    }
+            notices.append(notice)
+            b4_save_det_details(db, actor, det, details)
+            audit105(db, actor, "g105.b4.determinations.notice",
+                     "legal_determinations", row_id,
+                     ref=f"{values['party_side']}:{values['notice_kind']}")
+            return {"determination_id": row_id, "notice": notice,
+                    "notices": notices}
+
+        return write(operation)
+
+    @router.post("/legal-determinations/{row_id}/branch-checks")
+    def b4_determination_branch_checks(row_id: int, payload: dict,
+                                       actor=Depends(manager)):
+        values = body_of(payload, ("branch_checks",),
+                         required=("branch_checks",))
+        checks = values["branch_checks"]
+        if not isinstance(checks, dict):
+            invalid("branch_checks は分支ごとの確認状態です")
+
+        def operation(db):
+            det = get(db, "legal_determinations", row_id, lock=True)
+            details = b4_det_details(det)
+            merged = details.setdefault("branch_checks", {})
+            for key in ("i", "ii", "iii", "iv", "v", "vi"):
+                if key in checks:
+                    entry = checks[key]
+                    if not isinstance(entry, dict) \
+                            or "confirmed" not in entry:
+                        invalid(f"分支 {key} は confirmed を含む"
+                                "記録が必要です")
+                    merged[key] = {"confirmed": bool(entry["confirmed"]),
+                                   "note": entry.get("note")}
+            details["branch_checks"] = merged
+            b4_save_det_details(db, actor, det, details)
+            audit105(db, actor, "g105.b4.determinations.branch_checks",
+                     "legal_determinations", row_id)
+            return {"determination_id": row_id,
+                    "branch_checks": merged,
+                    "all_confirmed": all(
+                        merged.get(k, {}).get("confirmed")
+                        for k in ("i", "ii", "iii", "iv", "v", "vi"))}
+
+        return write(operation)
+
+    @router.post(
+        "/legal-determinations/{row_id}/confirm-statutory-renewal")
+    def b4_confirm_statutory_renewal(row_id: int, payload: dict,
+                                     actor=Depends(manager)):
+        values = body_of(payload, ("effective_date", "basis"),
+                         required=("effective_date",))
+
+        def operation(db):
+            det = get(db, "legal_determinations", row_id, lock=True)
+            if det["topic"] != "STATUTORY_RENEWAL":
+                invalid("法定更新の確定は STATUTORY_RENEWAL の"
+                        "determination でのみ行います")
+            if det["determination_status"] == "CONFIRMED_EFFECTIVE":
+                return {"determination_id": row_id,
+                        "status": "CONFIRMED_EFFECTIVE",
+                        "idempotent_replay": True}
+            details = b4_det_details(det)
+            merged = details.get("branch_checks", {})
+            missing = [k for k in ("i", "ii", "iii", "iv", "v", "vi")
+                       if not merged.get(k, {}).get("confirmed")]
+            if missing:
+                conflict("未確認の分支が残る間は法定更新を確定"
+                         f"しません（未確認: {', '.join(missing)}）")
+            eff = _pdate(values["effective_date"], "effective_date")
+            update(db, actor, "legal_determinations", det, dict(
+                determination_status="CONFIRMED_EFFECTIVE",
+                effective_date=eff, determined_by=actor.user_id,
+                basis=values.get("basis") or det["basis"]))
+            event = b4_register_event(
+                db, actor, subject_type=det["subject_type"],
+                subject_id=int(det["subject_id"]),
+                event_kind="STATUTORY_RENEWAL_DETERMINED",
+                payload={"determination_id": det["determination_id"],
+                         "effective_date": str(eff)},
+                request_key=f"B4-SRD-{det['determination_id']}",
+                fact_date=eff)
+            audit105(db, actor,
+                     "g105.b4.determinations.statutory_renewal",
+                     "legal_determinations", row_id,
+                     ref=f"event:{event['id']}")
+            return {"determination_id": row_id,
+                    "status": "CONFIRMED_EFFECTIVE",
+                    "effective_date": str(eff),
+                    "determined_event_id": event["id"]}
+
+        return write(operation)
+
+    @router.post("/legal-determinations/{row_id}/confirm-effect")
+    def b4_confirm_effect(row_id: int, payload: dict,
+                          actor=Depends(manager)):
+        values = body_of(payload, ("effective_date", "basis"),
+                         required=("effective_date",))
+
+        def operation(db):
+            det = get(db, "legal_determinations", row_id, lock=True)
+            if det["determination_status"] == "CONFIRMED_EFFECTIVE":
+                return {"determination_id": row_id,
+                        "status": "CONFIRMED_EFFECTIVE",
+                        "idempotent_replay": True}
+            eff = _pdate(values["effective_date"], "effective_date")
+            update(db, actor, "legal_determinations", det, dict(
+                determination_status="CONFIRMED_EFFECTIVE",
+                effective_date=eff, determined_by=actor.user_id,
+                basis=values.get("basis") or det["basis"]))
+            audit105(db, actor, "g105.b4.determinations.confirm_effect",
+                     "legal_determinations", row_id)
+            return {"determination_id": row_id,
+                    "status": "CONFIRMED_EFFECTIVE",
+                    "effective_date": str(eff)}
+
+        return write(operation)
+
+    # -- PATCH-02-01: statutory renewal version entrance -----------------
+    @router.post("/leases/{lease_id}/statutory-renewal-version",
+                 status_code=201)
+    def b4_statutory_renewal_version(lease_id: int, payload: dict,
+                                     actor=Depends(manager)):
+        values = body_of(payload, ("determination_id",),
+                         required=("determination_id",))
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            det = get(db, "legal_determinations",
+                      int(values["determination_id"]), lock=True)
+            if det["topic"] != "STATUTORY_RENEWAL" \
+                    or det["determination_status"] != \
+                    "CONFIRMED_EFFECTIVE" \
+                    or det["subject_type"] != "LEASE" \
+                    or int(det["subject_id"]) != lease_id:
+                conflict("法定更新版本は確定済み STATUTORY_RENEWAL "
+                         "determination を材料にのみ生成します")
+            det_biz_id = int(det["determination_id"])
+            existing = db.execute(
+                """SELECT * FROM lease_terms_versions
+                   WHERE tenant_id=? AND legal_source_ref=?""",
+                (TENANT_ID, det_biz_id)).fetchone()
+            if existing is not None:
+                view = dict(existing)
+                view["idempotent_replay"] = True
+                return view
+            eff = det["effective_date"]
+            if eff is None:
+                invalid("確定行に効力発生日がありません")
+            versions = db.execute(
+                """SELECT * FROM lease_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                     AND version_status<>'SUPERSEDED'
+                   ORDER BY effective_from, terms_version""",
+                (TENANT_ID, lease_id)).fetchall()
+            predecessor = None
+            successor = None
+            for v in versions:
+                if v["effective_from"] <= eff and (
+                        v["effective_to"] is None
+                        or v["effective_to"] > eff):
+                    predecessor = v
+                if v["effective_from"] > eff and successor is None:
+                    successor = v
+            if predecessor is not None \
+                    and predecessor["effective_from"] == eff:
+                conflict("効力発生日に既存版本が開始しており"
+                         "前駆截断の余地がありません")
+            base = predecessor or (versions[-1] if versions else None)
+            if base is None:
+                invalid("従前版本がないため法定更新版本を"
+                        "生成できません")
+            snapshot = _jload(base["terms_snapshot"], {}) or {}
+            snapshot = dict(snapshot)
+            snapshot["period_kind"] = "INDEFINITE"
+            snapshot["statutory_renewal"] = True
+            snapshot["note"] = ("法定更新: 期間の定めなし。"
+                                "賃料等の他条項は従前条件が継続")
+            next_no = max(v["terms_version"] for v in versions) + 1
+            new_to = successor["effective_from"] if successor else None
+            if predecessor is not None:
+                update(db, actor, "lease_terms_versions", predecessor,
+                       dict(effective_to=eff))
+            row_id = insert(db, actor, "lease_terms_versions", dict(
+                contract_id=lease_id, terms_version=next_no,
+                terms_snapshot=json.dumps(snapshot, ensure_ascii=False),
+                effective_from=eff, effective_to=new_to,
+                source_amendment_id=None,
+                supersedes_version_id=(predecessor["id"]
+                                       if predecessor else None),
+                version_status="EFFECTIVE", source="STATUTORY_RENEWAL",
+                source_kind="STATUTORY_RENEWAL",
+                legal_source_ref=det_biz_id, generation_path="NORMAL",
+                created_actor_type="USER"))
+            # Continuous-coverage verification (left-closed,
+            # right-open): after the atomic truncation the intervals
+            # must tile without overlap or gap.
+            after = db.execute(
+                """SELECT * FROM lease_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                     AND version_status<>'SUPERSEDED'
+                   ORDER BY effective_from, terms_version""",
+                (TENANT_ID, lease_id)).fetchall()
+            cursor = None
+            for v in after:
+                if cursor is not None and v["effective_from"] != cursor:
+                    conflict("版本区間の連続被覆が成立しません"
+                             "（挿入全体を中止します）")
+                cursor = v["effective_to"]
+            audit105(db, actor, "g105.b4.statutory_renewal_version",
+                     "lease_terms_versions", row_id,
+                     ref=f"determination:{det_biz_id}")
+            view = dict(get(db, "lease_terms_versions", row_id))
+            view["period_kind"] = "INDEFINITE"
+            view["conclusion_renewal_created"] = False
+            view["renewal_fee_created"] = False
+            return view
+
+        return write(operation)
+
+    # -- spec 8.2: landlord-side entrances (hard gate, unified) ---------
+    @router.post("/leases/{lease_id}/landlord-notices", status_code=201)
+    def b4_landlord_notice(lease_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, (
+            "notice_kind", "arrival_date", "basis_kind", "content",
+            "evidence_ref"),
+            required=("notice_kind", "arrival_date", "basis_kind"))
+        if values.get("evidence_ref"):
+            _check_refs(values, {"evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            arrival = _pdate(values["arrival_date"], "arrival_date")
+            expiry = lease["scheduled_end_date"]
+            term_days = None
+            if expiry is not None:
+                term_days = (expiry - lease["start_date"]).days
+            evaluation = {"termination_effective_created": False,
+                          "gate": "LEGAL_DETERMINATIONS_REQUIRED"}
+            if lease["contract_type"] == "FIXED_TERM" \
+                    and term_days is not None and term_days >= 365 \
+                    and expiry is not None:
+                try:
+                    window_start = expiry.replace(year=expiry.year - 1)
+                except ValueError:
+                    window_start = expiry.replace(year=expiry.year - 1,
+                                                  day=28)
+                month_index = expiry.year * 12 + expiry.month - 1 - 6
+                window_end = date(month_index // 12,
+                                  month_index % 12 + 1, 1).replace(
+                    day=min(expiry.day, monthrange(
+                        month_index // 12, month_index % 12 + 1)[1]))
+                evaluation["statutory_window"] = {
+                    "start": str(window_start), "end": str(window_end)}
+                evaluation["notice_obligation"] = True
+                if arrival > window_end:
+                    evaluation["late_notice"] = True
+                    evaluation["legal_effect"] = (
+                        "SEPARATE_CONFIRMATION_REQUIRED:"
+                        "NOTICE_PLUS_6_MONTHS")
+                    evaluation["move_out_claimable_at_expiry"] = False
+                else:
+                    evaluation["late_notice"] = False
+                    evaluation["move_out_claimable_at_expiry"] = None
+            elif lease["contract_type"] == "FIXED_TERM":
+                evaluation["notice_obligation"] = False
+            det_id = insert(db, actor, "legal_determinations", dict(
+                determination_id=0, subject_type="LEASE",
+                subject_id=lease_id, topic="LANDLORD_TERMINATION_EFFECT",
+                determination_status="PENDING", effective_date=None,
+                evidence_ref=values.get("evidence_ref"),
+                basis=values.get("content"),
+                determined_by=None, created_actor_type="USER"))
+            db.execute(
+                """UPDATE legal_determinations SET determination_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (det_id, TENANT_ID, det_id))
+            det = get(db, "legal_determinations", det_id)
+            b4_save_det_details(db, actor, det, {
+                "notices": [{
+                    "party_side": "LANDLORD",
+                    "notice_kind": values["notice_kind"],
+                    "arrival_date": str(arrival),
+                    "basis_kind": values["basis_kind"],
+                    "content": values.get("content")}],
+                "evaluation": evaluation})
+            audit105(db, actor, "g105.b4.landlord_notice",
+                     "legal_determinations", det_id)
+            return {"determination_id": det_id,
+                    "determination_status": "PENDING",
+                    "evaluation": evaluation}
+
+        return write(operation)
+
+    @router.post("/leases/{lease_id}/fixed-term-validity",
+                 status_code=201)
+    def b4_fixed_term_validity(lease_id: int, payload: dict,
+                               actor=Depends(manager)):
+        values = body_of(payload, (
+            "written_contract_evidence_ref",
+            "prior_explanation_evidence_ref", "confirmed"),
+            required=("confirmed",))
+        for field in ("written_contract_evidence_ref",
+                      "prior_explanation_evidence_ref"):
+            if values.get(field):
+                _check_refs(values, {field: "FILE_ID"})
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            confirmed = bool(values["confirmed"]) \
+                and values.get("written_contract_evidence_ref") \
+                and values.get("prior_explanation_evidence_ref")
+            det_id = insert(db, actor, "legal_determinations", dict(
+                determination_id=0, subject_type="LEASE",
+                subject_id=lease_id, topic="FIXED_TERM_VALIDITY",
+                determination_status=("CONFIRMED_EFFECTIVE" if confirmed
+                                      else "PENDING"),
+                effective_date=None, evidence_ref=values.get(
+                    "written_contract_evidence_ref"),
+                basis=None,
+                determined_by=(actor.user_id if confirmed else None),
+                created_actor_type="USER"))
+            db.execute(
+                """UPDATE legal_determinations SET determination_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (det_id, TENANT_ID, det_id))
+            det = get(db, "legal_determinations", det_id)
+            b4_save_det_details(db, actor, det, {
+                "written_contract_evidence_ref": values.get(
+                    "written_contract_evidence_ref"),
+                "prior_explanation_evidence_ref": values.get(
+                    "prior_explanation_evidence_ref"),
+                "establishment_confirmed": bool(confirmed)})
+            audit105(db, actor, "g105.b4.fixed_term_validity",
+                     "legal_determinations", det_id)
+            return {"determination_id": det_id,
+                    "establishment_confirmed": bool(confirmed),
+                    "display": (None if confirmed else
+                                "定期借家としての成立未確認")}
+
+        return write(operation)
+
+    @router.post("/leases/{lease_id}/statutory-mid-term-termination",
+                 status_code=201)
+    def b4_mid_term_termination(lease_id: int, payload: dict,
+                                actor=Depends(manager)):
+        values = body_of(payload, (
+            "reason_category", "floor_area_sqm", "use", "notice_date",
+            "has_special_clause"),
+            required=("reason_category", "floor_area_sqm", "use",
+                      "notice_date"))
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            notice = _pdate(values["notice_date"], "notice_date")
+            det_id = insert(db, actor, "legal_determinations", dict(
+                determination_id=0, subject_type="LEASE",
+                subject_id=lease_id, topic="STATUTORY_MID_TERM",
+                determination_status="PENDING", effective_date=None,
+                evidence_ref=None, basis=values["reason_category"],
+                determined_by=None, created_actor_type="USER"))
+            db.execute(
+                """UPDATE legal_determinations SET determination_id=?
+                   WHERE tenant_id=? AND id=?""",
+                (det_id, TENANT_ID, det_id))
+            det = get(db, "legal_determinations", det_id)
+            eligible = (values["use"] == "RESIDENTIAL"
+                        and float(values["floor_area_sqm"]) < 200)
+            b4_save_det_details(db, actor, det, {
+                "reason_category": values["reason_category"],
+                "floor_area_sqm": values["floor_area_sqm"],
+                "use": values["use"], "notice_date": str(notice),
+                "has_special_clause": bool(
+                    values.get("has_special_clause")),
+                "statutory_route_eligible": eligible,
+                "effect": "PENDING_CONFIRMATION",
+                "earliest_effective": str(date(
+                    notice.year + (notice.month // 12),
+                    notice.month % 12 + 1,
+                    min(notice.day, monthrange(
+                        notice.year + (notice.month // 12),
+                        notice.month % 12 + 1)[1])))})
+            audit105(db, actor, "g105.b4.mid_term_termination",
+                     "legal_determinations", det_id)
+            return {"determination_id": det_id,
+                    "recorded": True,
+                    "record_refused_for_missing_clause": False,
+                    "statutory_route_eligible": eligible,
+                    "determination_status": "PENDING"}
+
+        return write(operation)
+
+    @router.get("/leases/{lease_id}", dependencies=[Depends(g105_read)])
+    def b4_lease_view(lease_id: int):
+        with connect() as db:
+            lease = get(db, "leases", lease_id)
+            view = dict(lease)
+            view["legal_end_date"] = b4_legal_end(db, lease_id)
+            unconfirmed = False
+            if lease["contract_type"] == "FIXED_TERM":
+                det = db.execute(
+                    """SELECT determination_status FROM
+                       legal_determinations WHERE tenant_id=?
+                       AND subject_type='LEASE' AND subject_id=?
+                       AND topic='FIXED_TERM_VALIDITY'
+                       ORDER BY id DESC LIMIT 1""",
+                    (TENANT_ID, lease_id)).fetchone()
+                unconfirmed = not (
+                    det and det["determination_status"]
+                    == "CONFIRMED_EFFECTIVE")
+            view["fixed_term_establishment_unconfirmed"] = unconfirmed
+            if unconfirmed:
+                view["fixed_term_display"] = "定期借家としての成立未確認"
+            contested = db.execute(
+                """SELECT COUNT(*) AS n FROM legal_determinations
+                   WHERE tenant_id=? AND subject_type='LEASE'
+                     AND subject_id=? AND determination_status='DISPUTED'""",
+                (TENANT_ID, lease_id)).fetchone()
+            view["contested_tag"] = bool(contested and contested["n"])
+            return view
+
+    # -- spec 5.4 (b) + 5.6: renewal agreement + renewal fee task -------
+    @router.post("/leases/{lease_id}/renewal-agreement", status_code=201)
+    def b4_renewal_agreement(lease_id: int, payload: dict,
+                             actor=Depends(manager)):
+        values = body_of(payload, (
+            "agreement_evidence_ref", "agreement_date",
+            "new_term_start", "new_terms_snapshot", "renewal_fee"),
+            required=("agreement_evidence_ref", "agreement_date",
+                      "new_term_start", "new_terms_snapshot"))
+        _check_refs(values, {"agreement_evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            new_start = _pdate(values["new_term_start"], "new_term_start")
+            agree_date = _pdate(values["agreement_date"],
+                                "agreement_date")
+            event = b4_register_event(
+                db, actor, subject_type="LEASE", subject_id=lease_id,
+                event_kind="CONCLUSION_RENEWAL",
+                payload={"agreement_evidence_ref":
+                         values["agreement_evidence_ref"],
+                         "new_term_start": str(new_start)},
+                request_key=f"B4-RENEW-{lease_id}-{new_start}",
+                fact_date=agree_date)
+            versions = db.execute(
+                """SELECT * FROM lease_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                   ORDER BY terms_version DESC LIMIT 1""",
+                (TENANT_ID, lease_id)).fetchall()
+            prev = versions[0] if versions else None
+            if prev is not None and prev["effective_to"] is None:
+                update(db, actor, "lease_terms_versions", prev,
+                       dict(effective_to=new_start))
+            seq_row = db.execute(
+                """SELECT COALESCE(MAX(amendment_seq),0) AS n
+                   FROM lease_amendments WHERE tenant_id=?
+                     AND contract_id=?""",
+                (TENANT_ID, lease_id)).fetchone()
+            amendment_id = insert(db, actor, "lease_amendments", dict(
+                contract_id=lease_id,
+                amendment_seq=int(seq_row["n"]) + 1,
+                change_type="TERM", approval_status="CONFIRMED",
+                before_snapshot=(prev["terms_snapshot"] if prev
+                                 else "{}"),
+                after_snapshot=json.dumps(values["new_terms_snapshot"],
+                                          ensure_ascii=False),
+                reason="RENEWAL_AGREEMENT",
+                confirmed_by=actor.user_id,
+                effective_date=new_start,
+                created_actor_type="USER"))
+            version_id = insert(db, actor, "lease_terms_versions", dict(
+                contract_id=lease_id,
+                terms_version=(prev["terms_version"] + 1 if prev else 1),
+                terms_snapshot=json.dumps(values["new_terms_snapshot"],
+                                          ensure_ascii=False),
+                effective_from=new_start, effective_to=None,
+                source_amendment_id=amendment_id,
+                supersedes_version_id=(prev["id"] if prev else None),
+                version_status="EFFECTIVE", source="RENEWAL_AGREEMENT",
+                source_kind="RENEWAL_AGREEMENT", legal_source_ref=None,
+                generation_path="NORMAL", created_actor_type="USER"))
+            task = None
+            fee = values.get("renewal_fee")
+            if fee:
+                task = create_task(db, actor, event,
+                                   "RENEWAL_FEE_GENERATION")
+                details = {"renewal_fee": fee,
+                           "new_term_start": str(new_start),
+                           "terms_version_id": version_id}
+                db.execute(
+                    """UPDATE post_event_tasks SET last_error=?
+                       WHERE tenant_id=? AND id=?""",
+                    (json.dumps(details, ensure_ascii=False),
+                     TENANT_ID, task["id"]))
+                task = get(db, "post_event_tasks", task["id"])
+            audit105(db, actor, "g105.b4.renewal_agreement",
+                     "leases", lease_id, ref=f"event:{event['id']}")
+            return {"agreement_event_id": event["id"],
+                    "amendment_id": amendment_id,
+                    "terms_version_id": version_id,
+                    "renewal_fee_task": task}
+
+        return write(operation)
+
+    @router.post("/renewal-fee-tasks/{task_id}/run")
+    def b4_run_renewal_fee_task(task_id: int, payload: dict,
+                                actor=Depends(manager)):
+        body_of(payload, ())
+
+        def operation(db):
+            task = get(db, "post_event_tasks", task_id, lock=True)
+            if task["task_kind"] != "RENEWAL_FEE_GENERATION":
+                invalid("更新料生成タスクではありません")
+            if task["status"] == "COMPLETED":
+                return {"task_id": task_id, "status": "COMPLETED",
+                        "idempotent_replay": True}
+            details = _jload(task["last_error"], {}) or {}
+            fee = details.get("renewal_fee") or {}
+            event = get(db, "lifecycle_events",
+                        int(task["source_event_id"]))
+            lease = b4_lock_lease(db, int(event["subject_id"]))
+            new_start = _pdate(details.get("new_term_start"),
+                               "new_term_start")
+            service_month = new_start.replace(day=1)
+            if b4_month_closed(db, service_month):
+                return {"task_id": task_id, "status": "PENDING",
+                        "deferred": "CLOSED_MONTH",
+                        "charge_id": None}
+            for field in ("amount", "due_date"):
+                if fee.get(field) is None:
+                    invalid(f"更新料の前提が不足しています（{field}）")
+            contract = b4_management_contract(db, lease, new_start)
+            if contract is None:
+                invalid("有効な管理契約がありません")
+            charge, created = b4_create_charge(
+                db, actor, lease=lease, charge_code="RENEWAL",
+                amount=int(fee["amount"]), service_month=service_month,
+                due_date=_pdate(fee["due_date"], "due_date"),
+                source_type="RENEWAL_FEE",
+                source_reference=(
+                    f"renewal-fee:{lease['id']}:{new_start}"),
+                creditor_party_id=contract["owner_party_id"],
+                creditor_source="ORIGINAL_LANDLORD",
+                terms_version_id=details.get("terms_version_id"))
+            update(db, actor, "post_event_tasks", task,
+                   dict(status="COMPLETED", resolved_at=_now()))
+            audit105(db, actor, "g105.b4.renewal_fee.run",
+                     "rent_charges", charge["id"],
+                     ref=f"task:{task_id}")
+            return {"task_id": task_id, "status": "COMPLETED",
+                    "charge_id": charge["id"], "created": created,
+                    "amount": charge["amount"]}
+
+        return write(operation)
+
+    # -- spec 8.3: management handover checklist (versioned) ------------
+    @router.post("/management-contracts/{contract_id}/handover-checklists",
+                 status_code=201)
+    def b4_handover_checklist(contract_id: int, payload: dict,
+                              actor=Depends(manager)):
+        values = body_of(payload, (
+            "successor_contract_id", "unsettled_funds_responsibility",
+            "evidence_locations", "lease_refs",
+            "responsibility_cutoff_at"),
+            required=("responsibility_cutoff_at",))
+
+        def operation(db):
+            contract = get(db, "management_contracts", contract_id,
+                           lock=True)
+            count = db.execute(
+                """SELECT COUNT(*) AS n FROM audit_logs
+                   WHERE action='g105.b4.handover_checklist'
+                     AND target_type='management_contracts'
+                     AND target_id=?""",
+                (contract_id,)).fetchone()
+            version_no = int(count["n"]) + 1 if count else 1
+            record = {
+                "contract_id": contract_id, "version": version_no,
+                "successor_contract_id": values.get(
+                    "successor_contract_id"),
+                "unsettled_funds_responsibility": values.get(
+                    "unsettled_funds_responsibility"),
+                "evidence_locations": values.get("evidence_locations"),
+                "lease_refs": values.get("lease_refs"),
+                "responsibility_cutoff_at": values[
+                    "responsibility_cutoff_at"],
+                "obligations_auto_transferred": False,
+            }
+            audit105(db, actor, "g105.b4.handover_checklist",
+                     "management_contracts", contract_id, ref=record)
+            return {"checklist": record,
+                    "note": "旧管理契約の義務は新契約へ自動移転せず、"
+                            "元の責任連鎖で追跡を続けます"}
+
+        return write(operation)
+
+    @router.get("/management-contracts/{contract_id}/handover-checklists",
+                dependencies=[Depends(g105_read)])
+    def b4_list_handover_checklists(contract_id: int):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT detail FROM audit_logs
+                   WHERE action='g105.b4.handover_checklist'
+                     AND target_type='management_contracts'
+                     AND target_id=? ORDER BY id""",
+                (contract_id,)).fetchall()
+            out = []
+            for row in rows:
+                detail = _jload(row["detail"], {}) or {}
+                if detail.get("ref"):
+                    out.append(detail["ref"])
+            return {"checklists": out}
+
+    # -- spec 10: lease_parties ------------------------------------------
+    def b4_mirror_recalc(db, actor, lease, on_date):
+        primary = b4_primary_party_row(db, lease["id"], on_date)
+        guarantor = db.execute(
+            """SELECT * FROM lease_parties WHERE tenant_id=?
+               AND lease_id=? AND party_role='GUARANTOR'
+               AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)
+               ORDER BY valid_from, id LIMIT 1""",
+            (TENANT_ID, lease["id"], on_date, on_date)).fetchone()
+        updates = {}
+        new_tenant = (primary["party_id"] if primary
+                      else lease["tenant_party_id"])
+        new_guarantor = (guarantor["party_id"] if guarantor else None)
+        if new_tenant != lease["tenant_party_id"]:
+            updates["tenant_party_id"] = new_tenant
+        if new_guarantor != lease["guarantor_party_id"]:
+            updates["guarantor_party_id"] = new_guarantor
+        if updates:
+            update(db, actor, "leases", lease, updates)
+        return {"tenant_party_id": new_tenant,
+                "guarantor_party_id": new_guarantor,
+                "changed": bool(updates)}
+
+    @router.post("/leases/{lease_id}/parties", status_code=201)
+    def b4_register_lease_party(lease_id: int, payload: dict,
+                                actor=Depends(manager)):
+        values = body_of(payload, (
+            "party_id", "party_role", "is_primary", "valid_from",
+            "valid_to", "notes", "close_previous_primary"),
+            required=("party_id", "party_role", "valid_from"))
+        if values["party_role"] not in (
+                "LESSEE", "CO_OCCUPANT", "GUARANTOR",
+                "EMERGENCY_CONTACT", "CORPORATE_RESIDENT"):
+            invalid("party_role が正しくありません")
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            valid_from = _pdate(values["valid_from"], "valid_from")
+            valid_to = _pdate(values.get("valid_to"), "valid_to")
+            overlap = db.execute(
+                """SELECT * FROM lease_parties WHERE tenant_id=?
+                   AND lease_id=? AND party_id=? AND party_role=?
+                   AND valid_from<? AND (valid_to IS NULL OR valid_to>?)
+                   LIMIT 1""",
+                (TENANT_ID, lease_id, int(values["party_id"]),
+                 values["party_role"],
+                 valid_to or date(9999, 12, 31), valid_from)).fetchone()
+            if overlap is not None:
+                conflict("同一 party・同一 role の期間重叠は禁止です")
+            is_primary = 1 if values.get("is_primary") else 0
+            if is_primary and values["party_role"] == "LESSEE":
+                # Uniqueness is a PERIOD invariant: any primary whose
+                # period overlaps the new row's period conflicts, not
+                # only the primary current at valid_from (a backdated
+                # primary would otherwise overlap the incumbent from
+                # the incumbent's start).
+                current = db.execute(
+                    """SELECT * FROM lease_parties WHERE tenant_id=?
+                       AND lease_id=? AND party_role='LESSEE'
+                       AND is_primary=1
+                       AND valid_from<?
+                       AND (valid_to IS NULL OR valid_to>?)
+                       ORDER BY valid_from DESC, id DESC LIMIT 1""",
+                    (TENANT_ID, lease_id,
+                     valid_to or date(9999, 12, 31),
+                     valid_from)).fetchone()
+                if current is not None and int(
+                        current["party_id"]) != int(values["party_id"]):
+                    if not values.get("close_previous_primary"):
+                        conflict("有効期間内の主借主は正確に 1 名です"
+                                 "（空档・重複を作らないため、前任の"
+                                 "閉鎖と同一事務で登録してください）")
+                    if current["valid_from"] >= valid_from:
+                        conflict("前任の主借主期間と重なります")
+                    update(db, actor, "lease_parties", current,
+                           dict(valid_to=valid_from))
+            row_id = insert(db, actor, "lease_parties", dict(
+                lease_id=lease_id, party_id=int(values["party_id"]),
+                party_role=values["party_role"], is_primary=is_primary,
+                valid_from=valid_from, valid_to=valid_to,
+                notes=values.get("notes"), created_actor_type="USER"))
+            mirrors = b4_mirror_recalc(db, actor, lease, valid_from)
+            audit105(db, actor, "g105.b4.lease_parties.register",
+                     "lease_parties", row_id)
+            return {"party_row": get(db, "lease_parties", row_id),
+                    "mirrors": mirrors}
+
+        return write(operation)
+
+    @router.get("/leases/{lease_id}/parties",
+                dependencies=[Depends(g105_read)])
+    def b4_list_lease_parties(lease_id: int):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT * FROM lease_parties WHERE tenant_id=?
+                   AND lease_id=? ORDER BY valid_from, id""",
+                (TENANT_ID, lease_id)).fetchall()
+            return {"parties": rows}
+
+    @router.get("/leases/{lease_id}/parties/first-guarantor",
+                dependencies=[Depends(g105_read)])
+    def b4_first_guarantor(lease_id: int, on: str = None):
+        with connect() as db:
+            on_date = _pdate(on, "on") if on else date.today()
+            row = db.execute(
+                """SELECT * FROM lease_parties WHERE tenant_id=?
+                   AND lease_id=? AND party_role='GUARANTOR'
+                   AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)
+                   ORDER BY valid_from, id LIMIT 1""",
+                (TENANT_ID, lease_id, on_date, on_date)).fetchone()
+            if row is None:
+                return {"first_guarantor": None,
+                        "no_guarantor_is_normal": True}
+            return {"first_guarantor": row,
+                    "no_guarantor_is_normal": False}
+
+    @router.post("/leases/{lease_id}/parties/primary-contact")
+    def b4_primary_contact_change(lease_id: int, payload: dict,
+                                  actor=Depends(manager)):
+        values = body_of(payload, ("party_id", "effective_date"),
+                         required=("party_id", "effective_date"))
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            eff = _pdate(values["effective_date"], "effective_date")
+            member = db.execute(
+                """SELECT * FROM lease_parties WHERE tenant_id=?
+                   AND lease_id=? AND party_id=? AND party_role='LESSEE'
+                   AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)
+                   LIMIT 1""",
+                (TENANT_ID, lease_id, int(values["party_id"]), eff, eff)
+            ).fetchone()
+            if member is None:
+                conflict("契約主体そのものの交代は is_primary 変更では"
+                         "行いません（法的事実の記録が必要です）")
+            current = b4_primary_party_row(db, lease_id, eff)
+            if current is not None and int(current["id"]) != int(
+                    member["id"]):
+                update(db, actor, "lease_parties", current,
+                       dict(is_primary=0))
+            if not member["is_primary"]:
+                member = get(db, "lease_parties", member["id"])
+                update(db, actor, "lease_parties", member,
+                       dict(is_primary=1))
+            mirrors = b4_mirror_recalc(db, actor, lease, eff)
+            audit105(db, actor, "g105.b4.lease_parties.primary_contact",
+                     "lease_parties", member["id"])
+            return {"primary_party_row": get(db, "lease_parties",
+                                             member["id"]),
+                    "mirrors": mirrors,
+                    "subject_changed": False}
+
+        return write(operation)
+
+    @router.post("/leases/{lease_id}/parties/subject-change")
+    def b4_subject_change(lease_id: int, payload: dict,
+                          actor=Depends(manager)):
+        values = body_of(payload, (
+            "new_party_id", "effective_date", "basis_event_id",
+            "determination_id"),
+            required=("new_party_id", "effective_date"))
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            eff = _pdate(values["effective_date"], "effective_date")
+            legal_fact = False
+            if values.get("basis_event_id"):
+                event = get(db, "lifecycle_events",
+                            int(values["basis_event_id"]))
+                legal_fact = event["event_kind"] in (
+                    "SUCCESSION", "CONCLUSION_CHANGE",
+                    "CONCLUSION_RENEWAL") \
+                    and event["confirmation_status"] == "CONFIRMED"
+            if values.get("determination_id"):
+                det = get(db, "legal_determinations",
+                          int(values["determination_id"]))
+                legal_fact = legal_fact or (
+                    det["determination_status"] == "CONFIRMED_EFFECTIVE")
+            if not legal_fact:
+                conflict("主体交代は合意・承継・新規契約の法的事実"
+                         "（§2 イベント＋legal_determinations）"
+                         "なしには行いません")
+            current = b4_primary_party_row(db, lease_id, eff)
+            if current is not None:
+                update(db, actor, "lease_parties", current,
+                       dict(valid_to=eff))
+            row_id = insert(db, actor, "lease_parties", dict(
+                lease_id=lease_id, party_id=int(values["new_party_id"]),
+                party_role="LESSEE", is_primary=1, valid_from=eff,
+                valid_to=None, notes="SUBJECT_CHANGE",
+                created_actor_type="USER"))
+            mirrors = b4_mirror_recalc(db, actor, lease, eff)
+            audit105(db, actor, "g105.b4.lease_parties.subject_change",
+                     "lease_parties", row_id)
+            return {"party_row": get(db, "lease_parties", row_id),
+                    "mirrors": mirrors,
+                    "historical_charges_unchanged": True}
+
+        return write(operation)
+
+    @router.post("/leases/{lease_id}/parties/reconcile-mirrors")
+    def b4_reconcile_mirrors(lease_id: int, payload: dict,
+                             actor=Depends(manager)):
+        values = body_of(payload, ("on_date",), required=("on_date",))
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            on_date = _pdate(values["on_date"], "on_date")
+            before = {"tenant_party_id": lease["tenant_party_id"],
+                      "guarantor_party_id": lease["guarantor_party_id"]}
+            mirrors = b4_mirror_recalc(db, actor, lease, on_date)
+            mirrors["before"] = before
+            mirrors["repaired"] = mirrors["changed"]
+            audit105(db, actor, "g105.b4.lease_parties.reconcile",
+                     "leases", lease_id)
+            return mirrors
+
+        return write(operation)
+
+    # -- PATCH-02-03: snapshot corrections (append-only references) -----
+    @router.get("/charges/{charge_id}/responsibility",
+                dependencies=[Depends(g105_read)])
+    def b4_charge_responsibility(charge_id: int):
+        with connect() as db:
+            charge = get(db, "rent_charges", charge_id)
+            corrections = _jload(charge["snapshot_corrections"], []) \
+                or []
+            portions = []
+            corrected_total = 0
+            for corr in corrections:
+                portions.append({
+                    "amount_portion": corr.get("amount_portion"),
+                    "creditor_party_id": corr.get(
+                        "new_creditor_party_id"),
+                    "creditor_source": corr.get("new_creditor_source"),
+                    "effective_date": corr.get("effective_date"),
+                    "basis_fact_ref": corr.get("basis_fact_ref")})
+                corrected_total += int(corr.get("amount_portion") or 0)
+            remainder = int(charge["amount"]) - corrected_total
+            if remainder > 0:
+                portions.append({
+                    "amount_portion": remainder,
+                    "creditor_party_id": charge["creditor_party_id"],
+                    "creditor_source": charge["creditor_source"],
+                    "effective_date": None, "basis_fact_ref": None})
+            return {
+                "charge_id": charge_id,
+                "snapshot": {
+                    "debtor_party_id": charge["debtor_party_id"],
+                    "debtor_lease_party_id": charge[
+                        "debtor_lease_party_id"],
+                    "creditor_party_id": charge["creditor_party_id"],
+                    "creditor_source": charge["creditor_source"],
+                    "snapshot_terms_version_id": charge[
+                        "snapshot_terms_version_id"]},
+                "corrections": corrections,
+                "current_attribution": portions}
+
+    @router.post("/charges/{charge_id}/snapshot-corrections",
+                 status_code=201)
+    def b4_snapshot_correction(charge_id: int, payload: dict,
+                               actor=Depends(manager)):
+        values = body_of(payload, (
+            "basis_fact_ref", "effective_date", "new_creditor_party_id",
+            "new_creditor_source", "amount_portion"),
+            required=("basis_fact_ref", "effective_date",
+                      "new_creditor_party_id", "new_creditor_source",
+                      "amount_portion"))
+        if values["new_creditor_source"] not in B4_CREDITOR_SOURCES:
+            invalid("creditor_source は正式値域 4 値のみです"
+                    "（OWNER_PARTY は存在しません）")
+
+        def operation(db):
+            charge = get(db, "rent_charges", charge_id, lock=True)
+            if charge["debtor_party_id"] is None:
+                invalid("責任スナップショットを持たない charge には"
+                        "更正参照を追記できません")
+            corrections = _jload(charge["snapshot_corrections"], []) \
+                or []
+            total = sum(int(c.get("amount_portion") or 0)
+                        for c in corrections)
+            if total + int(values["amount_portion"]) > int(
+                    charge["amount"]):
+                conflict("更正片段の累計が charge 金額を超えます")
+            record = {
+                "basis_fact_ref": values["basis_fact_ref"],
+                "effective_date": values["effective_date"],
+                "previous_creditor_party_id": charge[
+                    "creditor_party_id"],
+                "previous_creditor_source": charge["creditor_source"],
+                "new_creditor_party_id": int(
+                    values["new_creditor_party_id"]),
+                "new_creditor_source": values["new_creditor_source"],
+                "amount_portion": int(values["amount_portion"]),
+            }
+            corrections.append(record)
+            db.execute(
+                """UPDATE rent_charges SET snapshot_corrections=?
+                   WHERE tenant_id=? AND id=?""",
+                (json.dumps(corrections, ensure_ascii=False),
+                 TENANT_ID, charge_id))
+            audit105(db, actor, "g105.b4.snapshot_correction",
+                     "rent_charges", charge_id,
+                     ref=values["basis_fact_ref"])
+            return {"charge_id": charge_id, "correction": record,
+                    "snapshot_unchanged": True}
+
+        return write(operation)
+
+    # -- spec 10/11: personal guarantee terms ----------------------------
+    @router.post("/personal-guarantee-terms", status_code=201)
+    def b4_create_personal_guarantee(payload: dict,
+                                     actor=Depends(manager)):
+        values = body_of(payload, (
+            "lease_id", "guarantor_party_id", "scope", "limit_amount",
+            "evidence_ref", "valid_from", "valid_to", "status"),
+            required=("lease_id", "guarantor_party_id", "evidence_ref",
+                      "valid_from"))
+        _check_refs(values, {"evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            lease = b4_lock_lease(db, int(values["lease_id"]))
+            get(db, "parties", int(values["guarantor_party_id"]))
+            row_id = insert(db, actor, "personal_guarantee_terms", dict(
+                lease_id=lease["id"],
+                guarantor_party_id=int(values["guarantor_party_id"]),
+                scope=values.get("scope"),
+                limit_amount=values.get("limit_amount"),
+                evidence_ref=values["evidence_ref"],
+                valid_from=_pdate(values["valid_from"], "valid_from"),
+                valid_to=_pdate(values.get("valid_to"), "valid_to"),
+                status=values.get("status") or "ACTIVE",
+                created_actor_type="USER"))
+            audit105(db, actor, "g105.b4.personal_guarantee.create",
+                     "personal_guarantee_terms", row_id)
+            return get(db, "personal_guarantee_terms", row_id)
+
+        return write(operation)
+
+    @router.get("/personal-guarantee-terms",
+                dependencies=[Depends(g105_read)])
+    def b4_list_personal_guarantees(lease_id: int = None):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT * FROM personal_guarantee_terms
+                   WHERE tenant_id=? AND (? IS NULL OR lease_id=?)
+                   ORDER BY id""",
+                (TENANT_ID, lease_id, lease_id)).fetchall()
+            return {"terms": rows}
+
+    @router.get("/leases/{lease_id}/guarantor-effects",
+                dependencies=[Depends(g105_read)])
+    def b4_guarantor_effects(lease_id: int, on: str = None):
+        with connect() as db:
+            on_date = _pdate(on, "on") if on else date.today()
+            parties = db.execute(
+                """SELECT * FROM lease_parties WHERE tenant_id=?
+                   AND lease_id=? AND party_role='GUARANTOR'
+                   ORDER BY valid_from, id""",
+                (TENANT_ID, lease_id)).fetchall()
+            out = []
+            for row in parties:
+                terms = db.execute(
+                    """SELECT * FROM personal_guarantee_terms
+                       WHERE tenant_id=? AND lease_id=?
+                         AND guarantor_party_id=? AND status='ACTIVE'
+                         AND valid_from<=?
+                         AND (valid_to IS NULL OR valid_to>?)
+                       ORDER BY id""",
+                    (TENANT_ID, lease_id, row["party_id"], on_date,
+                     on_date)).fetchall()
+                out.append({
+                    "party_id": row["party_id"],
+                    "contact_registered": True,
+                    "guarantee_effect": bool(terms),
+                    "personal_guarantee_terms": terms,
+                    "subrogation_claim_eligible": False})
+            return {"guarantors": out, "as_of": str(on_date)}
+
+    # -- spec 11: guarantee contracts successor rows ---------------------
+    @router.post("/guarantee-contracts/{row_id}/successor",
+                 status_code=201)
+    def b4_guarantee_successor(row_id: int, payload: dict,
+                               actor=Depends(manager)):
+        values = body_of(payload, (
+            "start_date", "end_date", "old_end_date", "coverage_scope",
+            "coverage_limit_amount", "contract_number",
+            "guarantee_fee_charge_type_id"),
+            required=("start_date", "old_end_date"))
+
+        def operation(db):
+            old = get(db, "guarantee_contracts", row_id, lock=True)
+            start = _pdate(values["start_date"], "start_date")
+            old_end = _pdate(values["old_end_date"], "old_end_date")
+            if old_end >= start:
+                invalid("旧行の真実の終了日は後継の開始日より前です")
+            update(db, actor, "guarantee_contracts", old,
+                   dict(end_date=old_end))
+            new_id = insert(db, actor, "guarantee_contracts", dict(
+                lease_id=old["lease_id"],
+                guarantor_party_id=old["guarantor_party_id"],
+                contract_number=values.get("contract_number"),
+                coverage_scope=(values.get("coverage_scope")
+                                or old["coverage_scope"]),
+                coverage_limit_amount=values.get(
+                    "coverage_limit_amount",
+                    old["coverage_limit_amount"]),
+                guarantee_fee_charge_type_id=values.get(
+                    "guarantee_fee_charge_type_id",
+                    old["guarantee_fee_charge_type_id"]),
+                start_date=start,
+                end_date=_pdate(values.get("end_date"), "end_date"),
+                status="ACTIVE", successor_of_id=old["id"],
+                created_actor_type="USER"))
+            audit105(db, actor, "g105.b4.guarantee.successor",
+                     "guarantee_contracts", new_id,
+                     ref=f"predecessor:{row_id}")
+            return {"predecessor": get(db, "guarantee_contracts",
+                                       row_id),
+                    "successor": get(db, "guarantee_contracts", new_id)}
+
+        return write(operation)
+
+    @router.get("/guarantee-contracts/state",
+                dependencies=[Depends(g105_read)])
+    def b4_guarantee_state(lease_id: int):
+        with connect() as db:
+            lease = get(db, "leases", lease_id)
+            today = date.today()
+            rows = db.execute(
+                """SELECT * FROM guarantee_contracts WHERE tenant_id=?
+                   AND lease_id=? ORDER BY start_date, id""",
+                (TENANT_ID, lease_id)).fetchall()
+            active = [r for r in rows if r["status"] == "ACTIVE"
+                      and r["start_date"] <= today
+                      and (r["end_date"] is None
+                           or r["end_date"] >= today)]
+            future = [r for r in rows if r["status"] == "ACTIVE"
+                      and r["start_date"] > today]
+            expired = [r for r in rows if r["status"] == "ACTIVE"
+                       and r["end_date"] is not None
+                       and r["end_date"] < today]
+            version = db.execute(
+                """SELECT terms_snapshot FROM lease_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                     AND version_status<>'SUPERSEDED'
+                     AND effective_from<=?
+                     AND (effective_to IS NULL OR effective_to>?)
+                   ORDER BY effective_from DESC LIMIT 1""",
+                (TENANT_ID, lease_id, today, today)).fetchone()
+            snapshot = _jload(
+                version["terms_snapshot"], {}) if version else {}
+            required = (snapshot or {}).get("guarantee_required")
+            if active:
+                state = "ACTIVE"
+            elif future:
+                state = "PENDING_RENEWAL"
+            elif expired:
+                state = "EXPIRED"
+            elif required is False:
+                state = "NOT_REQUIRED"
+            elif rows:
+                state = "EXPIRED"
+            else:
+                state = "UNKNOWN"
+            return {"lease_id": lease_id, "display_state": state,
+                    "absence_is_not_anomaly": state in (
+                        "NOT_REQUIRED", "UNKNOWN"),
+                    "contracts": rows}
+
+    @router.get("/guarantee-contracts/expiring",
+                dependencies=[Depends(g105_read)])
+    def b4_guarantee_expiring():
+        with connect() as db:
+            today = date.today()
+            horizon = today.replace(day=1) + timedelta(days=62)
+            rows = db.execute(
+                """SELECT * FROM guarantee_contracts WHERE tenant_id=?
+                   AND status='ACTIVE' AND end_date IS NOT NULL
+                   AND end_date>=? AND end_date<=? ORDER BY end_date""",
+                (TENANT_ID, today, horizon)).fetchall()
+            return {"expiring_within_one_month": [
+                r for r in rows
+                if (r["end_date"] - today).days <= 31]}
+
+    # -- spec 11 + PATCH-03-06: guarantee fee facts -----------------------
+    def b4_normalize_notice_ref(raw):
+        return re.sub(r"\s+", "", str(raw)).upper()
+
+    @router.post("/guarantee-fee-facts", status_code=201)
+    def b4_create_fee_fact(payload: dict, actor=Depends(manager)):
+        values = body_of(payload, (
+            "guarantee_contract_id", "fee_kind", "amount",
+            "basis_evidence_ref", "fee_notice", "fee_notice_ref",
+            "period_ref", "obligor_party_id", "creditor_party_id",
+            "collector_party_id"),
+            required=("guarantee_contract_id", "fee_kind", "amount",
+                      "basis_evidence_ref", "fee_notice_ref",
+                      "period_ref", "obligor_party_id"))
+        _check_refs(values, {"basis_evidence_ref": "FILE_ID"})
+        if values.get("fee_notice"):
+            _check_refs(values, {"fee_notice": "FILE_ID"})
+        if values["fee_kind"] not in ("INITIAL", "RENEWAL"):
+            invalid("fee_kind は INITIAL / RENEWAL です")
+
+        def operation(db):
+            contract = get(db, "guarantee_contracts",
+                           int(values["guarantee_contract_id"]),
+                           lock=True)
+            normalized = b4_normalize_notice_ref(
+                values["fee_notice_ref"])
+            key = (f"guarantee-fee:{normalized}:{values['fee_kind']}"
+                   f":{values['period_ref']}")
+            existing = db.execute(
+                """SELECT * FROM guarantee_fee_facts WHERE tenant_id=?
+                   AND idempotency_key=?""",
+                (TENANT_ID, key)).fetchone()
+            if existing is not None:
+                view = dict(existing)
+                view["idempotent_replay"] = True
+                return view
+            creditor = values.get("creditor_party_id") or \
+                contract["guarantor_party_id"]
+            row_id = insert(db, actor, "guarantee_fee_facts", dict(
+                guarantee_contract_id=contract["id"],
+                fee_kind=values["fee_kind"],
+                amount=int(values["amount"]),
+                basis_evidence_ref=values["basis_evidence_ref"],
+                fee_notice=values.get("fee_notice"),
+                fee_notice_ref=normalized,
+                period_ref=values["period_ref"],
+                obligor_party_id=int(values["obligor_party_id"]),
+                creditor_party_id=int(creditor),
+                collector_party_id=values.get("collector_party_id"),
+                status="CONFIRMED", evidence_status="PENDING",
+                confirmed_by=None, charge_id=None,
+                idempotency_key=key, created_actor_type="USER"))
+            audit105(db, actor, "g105.b4.guarantee_fee_fact.create",
+                     "guarantee_fee_facts", row_id, ref=key)
+            return get(db, "guarantee_fee_facts", row_id)
+
+        return write(operation)
+
+    def b4_generate_fee_charge(db, actor, fact):
+        lease_row = db.execute(
+            """SELECT lease_id FROM guarantee_contracts
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, fact["guarantee_contract_id"])).fetchone()
+        lease = b4_lock_lease(db, int(lease_row["lease_id"]))
+        period_ref = str(fact["period_ref"])
+        try:
+            service_month = date.fromisoformat(period_ref[:10])
+        except ValueError:
+            try:
+                # A bare YYYY-MM period reference denotes that month.
+                service_month = date.fromisoformat(period_ref + "-01")
+            except ValueError:
+                invalid("period_ref から対象月を特定できません")
+        service_month = service_month.replace(day=1)
+        if b4_month_closed(db, service_month):
+            record_reconciliation(
+                db, actor, f"GUARANTEE_FEE_CHARGE:{fact['id']}",
+                f"guarantee_fee_fact:{fact['id']}",
+                "GUARANTEE_FEE_CHARGE_DEFERRED",
+                "CLOSED month: charge generation carried to the "
+                "next open month via post_event_tasks",
+                fact_ref=f"fee-fact:{fact['id']}")
+            task_row = db.execute(
+                """SELECT * FROM post_event_tasks WHERE tenant_id=?
+                   AND source_event_id=? AND task_kind=
+                   'GUARANTEE_FEE_CHARGE'""",
+                (TENANT_ID, fact["id"])).fetchone()
+            if task_row is None:
+                insert(db, actor, "post_event_tasks", dict(
+                    source_event_id=fact["id"],
+                    task_kind="GUARANTEE_FEE_CHARGE", status="PENDING",
+                    attempt_count=0, created_actor_type="USER"))
+            return None
+        due = service_month.replace(
+            day=min(lease["payment_due_day"],
+                    monthrange(service_month.year,
+                               service_month.month)[1]))
+        charge, _created = b4_create_charge(
+            db, actor, lease=lease, charge_code="GUARANTEE_FEE",
+            amount=int(fact["amount"]), service_month=service_month,
+            due_date=due, source_type="GUARANTEE_FEE",
+            source_reference=fact["idempotency_key"],
+            creditor_party_id=int(fact["creditor_party_id"]),
+            creditor_source="GUARANTEE_FEE_ORIGINAL")
+        update(db, actor, "guarantee_fee_facts", fact,
+               dict(charge_id=charge["id"]))
+        return charge
+
+    @router.post("/guarantee-fee-facts/{row_id}/confirm")
+    def b4_confirm_fee_fact(row_id: int, payload: dict,
+                            actor=Depends(hq)):
+        body_of(payload, ())
+
+        def operation(db):
+            fact = get(db, "guarantee_fee_facts", row_id, lock=True)
+            if fact["evidence_status"] == "CONFIRMED":
+                view = dict(fact)
+                view["idempotent_replay"] = True
+                return view
+            if fact["created_by"] is not None and int(
+                    fact["created_by"]) == int(actor.user_id):
+                conflict("料金事実の確認は起票者と別の hq_finance が"
+                         "行います")
+            if fact["status"] != "CONFIRMED":
+                conflict("取消・訂正済みの料金事実は確認できません")
+            update(db, actor, "guarantee_fee_facts", fact, dict(
+                evidence_status="CONFIRMED",
+                confirmed_by=actor.user_id))
+            fact = get(db, "guarantee_fee_facts", row_id)
+            charge = b4_generate_fee_charge(db, actor, fact)
+            audit105(db, actor, "g105.b4.guarantee_fee_fact.confirm",
+                     "guarantee_fee_facts", row_id)
+            view = dict(get(db, "guarantee_fee_facts", row_id))
+            view["charge_id"] = (charge["id"] if charge
+                                 else view["charge_id"])
+            view["charge_deferred_to_post_event_task"] = charge is None
+            return view
+
+        return write(operation)
+
+    @router.post("/guarantee-fee-facts/{row_id}/charge-task/run")
+    def b4_run_fee_charge_task(row_id: int, payload: dict,
+                               actor=Depends(manager)):
+        body_of(payload, ())
+
+        def operation(db):
+            fact = get(db, "guarantee_fee_facts", row_id, lock=True)
+            if fact["evidence_status"] != "CONFIRMED":
+                conflict("証拠確認済みの料金事実のみ charge を"
+                         "生成します")
+            if fact["charge_id"] is not None:
+                return {"fact_id": row_id,
+                        "charge_id": fact["charge_id"],
+                        "idempotent_replay": True}
+            charge = b4_generate_fee_charge(db, actor, fact)
+            if charge is None:
+                return {"fact_id": row_id, "charge_id": None,
+                        "deferred": "CLOSED_MONTH"}
+            task_row = db.execute(
+                """SELECT * FROM post_event_tasks WHERE tenant_id=?
+                   AND source_event_id=? AND task_kind=
+                   'GUARANTEE_FEE_CHARGE'""",
+                (TENANT_ID, row_id)).fetchone()
+            if task_row is not None:
+                update(db, actor, "post_event_tasks", task_row,
+                       dict(status="COMPLETED", resolved_at=_now()))
+            return {"fact_id": row_id, "charge_id": charge["id"]}
+
+        return write(operation)
+
+    @router.post("/guarantee-fee-facts/{row_id}/cancel")
+    def b4_cancel_fee_fact(row_id: int, payload: dict,
+                           actor=Depends(executive)):
+        values = body_of(payload, ("reason",), required=("reason",))
+
+        def operation(db):
+            fact = get(db, "guarantee_fee_facts", row_id, lock=True)
+            if fact["status"] != "CONFIRMED":
+                conflict("既に取消・訂正済みです")
+            update(db, actor, "guarantee_fee_facts", fact,
+                   dict(status="CANCELLED"))
+            charge_corrected = False
+            if fact["charge_id"] is not None:
+                charge = get(db, "rent_charges",
+                             int(fact["charge_id"]), lock=True)
+                if charge["status"] != "CANCELLED":
+                    update(db, actor, "rent_charges", charge, dict(
+                        status="CANCELLED",
+                        cancellation_reason=(
+                            f"guarantee fee fact cancelled: "
+                            f"{values['reason']}")))
+                    charge_corrected = True
+            obligation = db.execute(
+                """SELECT * FROM guarantee_fee_remittance_obligations
+                   WHERE tenant_id=? AND fee_fact_id=?""",
+                (TENANT_ID, row_id)).fetchone()
+            correction = None
+            if obligation is not None:
+                bal = b4_collection_balance(db, obligation["id"])
+                if bal["remitted_out"] > 0:
+                    correction = b4_append_collection(
+                        db, actor, fact_id=row_id,
+                        obligation_id=obligation["id"],
+                        entry_kind="REVERSAL", amount=0,
+                        signed_amount=0,
+                        basis_ref=(f"RECORD_REF:guarantee-correction:"
+                                   f"fact:{row_id}"),
+                        evidence_ref=None)
+                    update(db, actor,
+                           "guarantee_fee_remittance_obligations",
+                           obligation, dict(status="CORRECTION"))
+                elif bal["L"] > 0:
+                    correction = {"refund_path_amount": bal["L"],
+                                  "route": "COLLECTION_TO_OBLIGOR"}
+            audit105(db, actor, "g105.b4.guarantee_fee_fact.cancel",
+                     "guarantee_fee_facts", row_id,
+                     ref=values["reason"])
+            return {"fact_id": row_id, "status": "CANCELLED",
+                    "charge_corrected": charge_corrected,
+                    "remittance_correction": correction}
+
+        return write(operation)
+
+    @router.get("/guarantee-fee-facts/{row_id}",
+                dependencies=[Depends(g105_read)])
+    def b4_get_fee_fact(row_id: int):
+        with connect() as db:
+            return get(db, "guarantee_fee_facts", row_id)
+
+    # -- PATCH-03-06: collections + remittance obligations --------------
+    def b4_append_collection(db, actor, *, fact_id, obligation_id,
+                             entry_kind, amount, signed_amount,
+                             basis_ref=None, evidence_ref=None):
+        row_id = insert(db, actor, "collection_detail", dict(
+            fee_fact_id=fact_id, obligation_id=obligation_id,
+            entry_kind=entry_kind, amount=amount,
+            signed_amount=signed_amount, evidence_ref=evidence_ref,
+            basis_ref=basis_ref, created_actor_type="USER"))
+        return get(db, "collection_detail", row_id)
+
+    def b4_collection_balance(db, obligation_id):
+        row = db.execute(
+            """SELECT COALESCE(SUM(signed_amount),0) AS ledger_l,
+                      COALESCE(SUM(CASE WHEN entry_kind=
+                          'REMITTANCE_OUT' THEN amount ELSE 0 END),0)
+                          AS remitted_out
+               FROM collection_detail
+               WHERE tenant_id=? AND obligation_id=?""",
+            (TENANT_ID, obligation_id)).fetchone()
+        obligation = get(db, "guarantee_fee_remittance_obligations",
+                         obligation_id)
+        # Second method: L from the obligation counters --
+        # collected - remitted - fee (only once converted) - refunded.
+        counter_l = (int(obligation["collected_amount"])
+                     - int(obligation["remitted_amount"])
+                     - (int(obligation["fee_amount"])
+                        if obligation["fee_converted"] else 0)
+                     - int(obligation["refunded_amount"]))
+        ledger_l = int(row["ledger_l"])
+        return {"L": ledger_l, "L_by_counters": counter_l,
+                "conservation_agrees": ledger_l == counter_l,
+                "remitted_out": int(row["remitted_out"]),
+                "H": int(obligation["instructed_amount"]),
+                "executable": max(
+                    0, ledger_l - int(obligation["instructed_amount"]))}
+
+    @router.post("/guarantee-fee-facts/{row_id}/collections",
+                 status_code=201)
+    def b4_add_collection(row_id: int, payload: dict,
+                          actor=Depends(manager)):
+        values = body_of(payload, ("amount", "evidence_ref"),
+                         required=("amount", "evidence_ref"))
+        _check_refs(values, {"evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            fact = get(db, "guarantee_fee_facts", row_id, lock=True)
+            if fact["evidence_status"] != "CONFIRMED":
+                conflict("証拠確認済みの料金事実でのみ代收します")
+            obligation = db.execute(
+                """SELECT * FROM guarantee_fee_remittance_obligations
+                   WHERE tenant_id=? AND fee_fact_id=? FOR UPDATE""",
+                (TENANT_ID, row_id)).fetchone()
+            if obligation is None:
+                ob_id = insert(
+                    db, actor, "guarantee_fee_remittance_obligations",
+                    dict(obligation_key=fact["idempotency_key"],
+                         fee_fact_id=row_id,
+                         creditor_party_id=fact["creditor_party_id"],
+                         collected_amount=0, fee_amount=0,
+                         fee_converted=0, remitted_amount=0,
+                         refunded_amount=0, instructed_amount=0,
+                         status="OPEN", created_actor_type="USER"))
+                obligation = get(
+                    db, "guarantee_fee_remittance_obligations", ob_id)
+            entry = b4_append_collection(
+                db, actor, fact_id=row_id,
+                obligation_id=obligation["id"], entry_kind="RECEIPT",
+                amount=int(values["amount"]),
+                signed_amount=int(values["amount"]),
+                evidence_ref=values["evidence_ref"])
+            update(db, actor, "guarantee_fee_remittance_obligations",
+                   obligation, dict(
+                       collected_amount=int(obligation[
+                           "collected_amount"]) + int(values["amount"])))
+            audit105(db, actor, "g105.b4.collection.receipt",
+                     "collection_detail", entry["id"])
+            balance = b4_collection_balance(db, obligation["id"])
+            return {"collection": entry,
+                    "obligation_id": obligation["id"],
+                    "balance": balance}
+
+        return write(operation)
+
+    @router.get("/guarantee-fee-remittance-obligations/{row_id}/balance",
+                dependencies=[Depends(g105_read)])
+    def b4_obligation_balance(row_id: int):
+        with connect() as db:
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id)
+            balance = b4_collection_balance(db, row_id)
+            return {"obligation": obligation, "balance": balance}
+
+    @router.post(
+        "/guarantee-fee-remittance-obligations/{row_id}/fee-conversion")
+    def b4_fee_conversion(row_id: int, payload: dict,
+                          actor=Depends(hq)):
+        values = body_of(payload, ("fee_amount",),
+                         required=("fee_amount",))
+
+        def operation(db):
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id,
+                lock=True)
+            if obligation["fee_converted"]:
+                conflict("取扱手数料の変換は料金事実ごとに 1 回"
+                         "のみです")
+            fact = get(db, "guarantee_fee_facts",
+                       int(obligation["fee_fact_id"]), lock=True)
+            lease_row = db.execute(
+                """SELECT lease_id FROM guarantee_contracts
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, fact["guarantee_contract_id"])).fetchone()
+            b4_lock_lease(db, int(lease_row["lease_id"]))
+            bal = b4_collection_balance(db, row_id)
+            if int(values["fee_amount"]) > bal["L"]:
+                conflict("手数料変換額が代收残高を超えます")
+            entry = b4_append_collection(
+                db, actor, fact_id=int(obligation["fee_fact_id"]),
+                obligation_id=row_id, entry_kind="FEE_CONVERSION",
+                amount=int(values["fee_amount"]),
+                signed_amount=-int(values["fee_amount"]))
+            update(db, actor, "guarantee_fee_remittance_obligations",
+                   obligation, dict(
+                       fee_amount=int(values["fee_amount"]),
+                       fee_converted=1))
+            audit105(db, actor, "g105.b4.collection.fee_conversion",
+                     "collection_detail", entry["id"])
+            return {"obligation_id": row_id,
+                    "fee_amount": int(values["fee_amount"]),
+                    "balance": b4_collection_balance(db, row_id)}
+
+        return write(operation)
+
+    @router.post(
+        "/guarantee-fee-remittance-obligations/{row_id}/instructions",
+        status_code=201)
+    def b4_remittance_instruction(row_id: int, payload: dict,
+                                  actor=Depends(hq)):
+        values = body_of(payload, ("amount",), required=("amount",))
+
+        def operation(db):
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id)
+            fact = get(db, "guarantee_fee_facts",
+                       int(obligation["fee_fact_id"]))
+            lease_row = db.execute(
+                """SELECT lease_id FROM guarantee_contracts
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, fact["guarantee_contract_id"])).fetchone()
+            # PATCH-03-09 order: parent lease row first, then the
+            # obligation row, then the guard/detail re-reads.
+            lease = b4_lock_lease(db, int(lease_row["lease_id"]))
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id,
+                lock=True)
+            fact = get(db, "guarantee_fee_facts",
+                       int(obligation["fee_fact_id"]), lock=True)
+            # PATCH-03-08 gate at the submission point: the lease's
+            # management CONTRACT guard row is locked and the block
+            # state re-verified before the instruction is created.
+            # (leases carry no contract_id column; the management
+            # contract is resolved through the unit assignment.)
+            mc = b4_management_contract(db, lease, date.today())
+            if mc is None:
+                invalid("有効な管理契約がありません")
+            guard = lock_block_guard(db, actor, "CONTRACT",
+                                     int(mc["id"]))
+            if guard["is_blocked"]:
+                conflict("阻断中のため匯付指示を発行できません"
+                         "（PATCH-03-08）")
+            if obligation["instruction_status"] in (
+                    "INSTRUCTED", "UNKNOWN"):
+                conflict("未結の匯付指示があります")
+            bal = b4_collection_balance(db, row_id)
+            if int(values["amount"]) > bal["executable"]:
+                conflict("可執行残高 max(0, L-H) を超える指示は"
+                         "発行できません")
+            attempt_key = (f"GF-REMIT:{obligation['obligation_key']}"
+                           f":{obligation['attempt_count'] + 1}")
+            update(db, actor, "guarantee_fee_remittance_obligations",
+                   obligation, dict(
+                       instructed_amount=int(values["amount"]),
+                       instruction_status="INSTRUCTED",
+                       instruction_created_by=actor.user_id,
+                       instruction_approved_by=None,
+                       attempt_key=attempt_key,
+                       attempt_count=int(obligation["attempt_count"]) + 1,
+                       status="INSTRUCTED"))
+            audit105(db, actor, "g105.b4.remittance.instruction",
+                     "guarantee_fee_remittance_obligations", row_id,
+                     ref=attempt_key)
+            return {"obligation_id": row_id,
+                    "instruction_status": "INSTRUCTED",
+                    "amount": int(values["amount"]),
+                    "attempt_key": attempt_key,
+                    "balance": b4_collection_balance(db, row_id)}
+
+        return write(operation)
+
+    @router.post(
+        "/guarantee-fee-remittance-obligations/{row_id}"
+        "/instructions/approve")
+    def b4_remittance_approve(row_id: int, payload: dict,
+                              actor=Depends(executive)):
+        body_of(payload, ())
+
+        def operation(db):
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id,
+                lock=True)
+            if obligation["instruction_status"] != "INSTRUCTED":
+                conflict("承認できる匯付指示がありません")
+            if obligation["instruction_created_by"] is not None \
+                    and int(obligation["instruction_created_by"]) == int(
+                        actor.user_id):
+                conflict("匯付の承認は起票者と別の executive が"
+                         "行います")
+            update(db, actor, "guarantee_fee_remittance_obligations",
+                   obligation,
+                   dict(instruction_approved_by=actor.user_id))
+            audit105(db, actor, "g105.b4.remittance.approve",
+                     "guarantee_fee_remittance_obligations", row_id)
+            return {"obligation_id": row_id, "approved": True}
+
+        return write(operation)
+
+    @router.post(
+        "/guarantee-fee-remittance-obligations/{row_id}"
+        "/instructions/record-result")
+    def b4_remittance_result(row_id: int, payload: dict,
+                             actor=Depends(hq)):
+        values = body_of(payload, ("outcome", "bank_evidence_ref"),
+                         required=("outcome",))
+        if values["outcome"] not in ("OUT_CONFIRMED", "UNKNOWN",
+                                     "NOT_SENT"):
+            invalid("結果種別が正しくありません")
+        if values.get("bank_evidence_ref"):
+            _check_refs(values, {"bank_evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id,
+                lock=True)
+            if obligation["instruction_status"] == "UNKNOWN":
+                conflict("UNKNOWN の間は再送せず、結果確認が先行"
+                         "します（resolve-unknown を使用）")
+            if obligation["instruction_status"] != "INSTRUCTED":
+                conflict("結果を記録できる匯付指示がありません")
+            if obligation["instruction_approved_by"] is None:
+                conflict("承認済みの指示でのみ結果を記録します")
+            amount = int(obligation["instructed_amount"])
+            fact_id = int(obligation["fee_fact_id"])
+            if values["outcome"] == "OUT_CONFIRMED":
+                # Attempt, real OUT and liability decrease are bound
+                # in this single transaction (PATCH-03-06).
+                entry = b4_append_collection(
+                    db, actor, fact_id=fact_id, obligation_id=row_id,
+                    entry_kind="REMITTANCE_OUT", amount=amount,
+                    signed_amount=-amount,
+                    evidence_ref=values.get("bank_evidence_ref"))
+                remitted = int(obligation["remitted_amount"]) + amount
+                collected = int(obligation["collected_amount"])
+                fee = int(obligation["fee_amount"]) if obligation[
+                    "fee_converted"] else 0
+                refunded = int(obligation["refunded_amount"])
+                remaining = collected - remitted - fee - refunded
+                update(db, actor,
+                       "guarantee_fee_remittance_obligations",
+                       obligation, dict(
+                           remitted_amount=remitted,
+                           instructed_amount=0,
+                           instruction_status=None,
+                           bank_evidence_ref=values.get(
+                               "bank_evidence_ref"),
+                           execution_handover_id=(
+                               f"GF-HOV:{obligation['attempt_key']}"),
+                           status=("REMITTED" if remaining == 0
+                                   else "PARTIALLY_REMITTED")))
+                audit105(db, actor, "g105.b4.remittance.result_out",
+                         "collection_detail", entry["id"])
+                return {"obligation_id": row_id,
+                        "outcome": "OUT_CONFIRMED",
+                        "remitted_amount": remitted,
+                        "balance": b4_collection_balance(db, row_id)}
+            if values["outcome"] == "UNKNOWN":
+                update(db, actor,
+                       "guarantee_fee_remittance_obligations",
+                       obligation, dict(instruction_status="UNKNOWN",
+                                        status="UNKNOWN"))
+                audit105(db, actor, "g105.b4.remittance.result_unknown",
+                         "guarantee_fee_remittance_obligations",
+                         row_id)
+                return {"obligation_id": row_id, "outcome": "UNKNOWN",
+                        "balance": b4_collection_balance(db, row_id)}
+            update(db, actor, "guarantee_fee_remittance_obligations",
+                   obligation, dict(instructed_amount=0,
+                                    instruction_status=None,
+                                    attempt_key=None, status="OPEN"))
+            audit105(db, actor, "g105.b4.remittance.result_not_sent",
+                     "guarantee_fee_remittance_obligations", row_id)
+            return {"obligation_id": row_id, "outcome": "NOT_SENT",
+                    "balance": b4_collection_balance(db, row_id)}
+
+        return write(operation)
+
+    @router.post(
+        "/guarantee-fee-remittance-obligations/{row_id}"
+        "/instructions/resolve-unknown")
+    def b4_remittance_resolve_unknown(row_id: int, payload: dict,
+                                      actor=Depends(hq)):
+        values = body_of(payload, ("outcome", "bank_evidence_ref"),
+                         required=("outcome", "bank_evidence_ref"))
+        if values["outcome"] not in ("OUT_CONFIRMED", "NOT_SENT"):
+            invalid("UNKNOWN の解消は OUT 確定又は未出金確定のみです")
+        _check_refs(values, {"bank_evidence_ref": "FILE_ID"})
+
+        def operation(db):
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id,
+                lock=True)
+            if obligation["instruction_status"] != "UNKNOWN":
+                conflict("UNKNOWN 状態の指示がありません")
+            amount = int(obligation["instructed_amount"])
+            if values["outcome"] == "OUT_CONFIRMED":
+                b4_append_collection(
+                    db, actor, fact_id=int(obligation["fee_fact_id"]),
+                    obligation_id=row_id, entry_kind="REMITTANCE_OUT",
+                    amount=amount, signed_amount=-amount,
+                    evidence_ref=values["bank_evidence_ref"])
+                remitted = int(obligation["remitted_amount"]) + amount
+                update(db, actor,
+                       "guarantee_fee_remittance_obligations",
+                       obligation, dict(
+                           remitted_amount=remitted,
+                           instructed_amount=0,
+                           instruction_status=None,
+                           bank_evidence_ref=values[
+                               "bank_evidence_ref"],
+                           execution_handover_id=(
+                               f"GF-HOV:{obligation['attempt_key']}"),
+                           status="PARTIALLY_REMITTED"))
+                return {"obligation_id": row_id,
+                        "outcome": "OUT_CONFIRMED",
+                        "balance": b4_collection_balance(db, row_id)}
+            update(db, actor, "guarantee_fee_remittance_obligations",
+                   obligation, dict(instructed_amount=0,
+                                    instruction_status=None,
+                                    attempt_key=None, status="OPEN"))
+            return {"obligation_id": row_id, "outcome": "NOT_SENT",
+                    "balance": b4_collection_balance(db, row_id)}
+
+        return write(operation)
+
+    @router.post(
+        "/guarantee-fee-remittance-obligations/{row_id}/refunds",
+        status_code=201)
+    def b4_collection_refund(row_id: int, payload: dict,
+                             actor=Depends(hq)):
+        values = body_of(payload, ("amount", "basis_ref"),
+                         required=("amount", "basis_ref"))
+        _check_refs(values, {"basis_ref": "RECORD_REF"})
+
+        def operation(db):
+            obligation = get(
+                db, "guarantee_fee_remittance_obligations", row_id,
+                lock=True)
+            bal = b4_collection_balance(db, row_id)
+            if int(values["amount"]) > bal["executable"]:
+                conflict("返還額が可執行残高を超えます")
+            entry = b4_append_collection(
+                db, actor, fact_id=int(obligation["fee_fact_id"]),
+                obligation_id=row_id, entry_kind="REFUND",
+                amount=int(values["amount"]),
+                signed_amount=-int(values["amount"]),
+                basis_ref=values["basis_ref"])
+            update(db, actor, "guarantee_fee_remittance_obligations",
+                   obligation, dict(refunded_amount=int(
+                       obligation["refunded_amount"])
+                       + int(values["amount"])))
+            audit105(db, actor, "g105.b4.collection.refund",
+                     "collection_detail", entry["id"])
+            return {"refund": entry,
+                    "balance": b4_collection_balance(db, row_id)}
+
+        return write(operation)
+
+    # -- spec 7.5 + PATCH-02-07: version hold and reopening --------------
+    @router.post("/leases/{lease_id}/version-hold", status_code=201)
+    def b4_version_hold(lease_id: int, payload: dict,
+                        actor=Depends(manager)):
+        values = body_of(payload, ("agreement_event_id",),
+                         required=("agreement_event_id",))
+
+        def operation(db):
+            lease = b4_lock_lease(db, lease_id)
+            event = get(db, "lifecycle_events",
+                        int(values["agreement_event_id"]), lock=True)
+            if int(event["subject_id"]) != lease_id \
+                    or event["subject_type"] != "LEASE":
+                invalid("合意事実は当該 lease のイベントです")
+            if event["event_kind"] not in AGREEMENT_KINDS:
+                invalid("版本保留の対象は合意事実です")
+            link_status = materialize(db, actor, event)
+            task = create_task(db, actor, event, "TERMS_VERSION_HOLD")
+            blocked_items = [
+                {"kind": "CHARGE_GENERATION",
+                 "scope": "held period charges for this lease"},
+                {"kind": "SETTLEMENT_INCLUSION",
+                 "scope": "held period settlement inclusion"},
+            ]
+            record_reconciliation(
+                db, actor, f"VERSION_HOLD:{event['id']}",
+                f"lease:{lease_id}", "VERSION_HOLD",
+                json.dumps({"blocked_items": blocked_items,
+                            "legal_duties_tracked_from_fact": True},
+                           ensure_ascii=False),
+                fact_ref=f"lifecycle_event:{event['id']}")
+            audit105(db, actor, "g105.b4.version_hold",
+                     "lifecycle_events", event["id"],
+                     ref=f"link:{link_status}")
+            return {"agreement_event_id": event["id"],
+                    "terms_version_id": None,
+                    "link_status": link_status,
+                    "legal_duties_tracked_immediately": True,
+                    "blocked_items": blocked_items,
+                    "task_id": task["id"]}
+
+        return write(operation)
+
+    @router.get("/leases/{lease_id}/version-hold",
+                dependencies=[Depends(g105_read)])
+    def b4_get_version_hold(lease_id: int):
+        with connect() as db:
+            rows = db.execute(
+                """SELECT * FROM reconciliation_records
+                   WHERE tenant_id=? AND subject_ref=?
+                     AND duty_kind='VERSION_HOLD' ORDER BY id""",
+                (TENANT_ID, f"lease:{lease_id}")).fetchall()
+            return {"holds": rows}
+
+    @router.post("/version-hold/{event_id}/reopen-generate",
+                 status_code=201)
+    def b4_reopen_generate(event_id: int, payload: dict,
+                           actor=Depends(manager)):
+        values = body_of(payload, (
+            "reopening_authorization", "terms_snapshot",
+            "effective_date"),
+            required=("reopening_authorization", "terms_snapshot",
+                      "effective_date"))
+        auth = values["reopening_authorization"]
+        if not isinstance(auth, dict) or not all(
+                auth.get(k) for k in ("target_period", "basis",
+                                      "approver_id")):
+            conflict("期間再開は原凍結の再開授権（対象期間・根拠・"
+                     "承認者）でのみ行います")
+
+        def operation(db):
+            event = get(db, "lifecycle_events", event_id, lock=True)
+            lease = b4_lock_lease(db, int(event["subject_id"]))
+            eff = _pdate(values["effective_date"], "effective_date")
+            existing = db.execute(
+                """SELECT * FROM lease_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                     AND generation_path='RETROACTIVE'
+                     AND reopening_authorization_ref=?""",
+                (TENANT_ID, lease["id"],
+                 f"auth:{auth['approver_id']}:{auth['target_period']}")
+            ).fetchone()
+            if existing is not None:
+                view = dict(existing)
+                view["idempotent_replay"] = True
+                return view
+            versions = db.execute(
+                """SELECT * FROM lease_terms_versions
+                   WHERE tenant_id=? AND contract_id=?
+                   ORDER BY terms_version DESC LIMIT 1""",
+                (TENANT_ID, lease["id"])).fetchall()
+            prev = versions[0] if versions else None
+            row_id = insert(db, actor, "lease_terms_versions", dict(
+                contract_id=lease["id"],
+                terms_version=(prev["terms_version"] + 1 if prev
+                               else 1),
+                terms_snapshot=json.dumps(values["terms_snapshot"],
+                                          ensure_ascii=False),
+                effective_from=eff, effective_to=None,
+                source_amendment_id=None,
+                supersedes_version_id=(prev["id"] if prev else None),
+                version_status="EFFECTIVE", source="RETROACTIVE",
+                source_kind="RETROACTIVE_REOPENING",
+                legal_source_ref=None, generation_path="RETROACTIVE",
+                reopening_authorization_ref=(
+                    f"auth:{auth['approver_id']}:"
+                    f"{auth['target_period']}"),
+                created_actor_type="USER"))
+            # Link completion: append a LINKED row; the UNMATCHED row
+            # and the materialisation-time source snapshot are never
+            # rewritten (PATCH-02-07).
+            mapping = db.execute(
+                """SELECT * FROM conclusion_current_mappings
+                   WHERE tenant_id=? AND lifecycle_root_id=?""",
+                (TENANT_ID, int(event["root_event_id"]))).fetchone()
+            if mapping is not None:
+                append_link(db, actor, event,
+                            int(mapping["conclusion_event_id"]),
+                            "LINKED",
+                            f"retroactive version {row_id} generated "
+                            "under reopening authorization")
+            recon = db.execute(
+                """SELECT * FROM reconciliation_records
+                   WHERE tenant_id=? AND recon_key=?""",
+                (TENANT_ID, f"VERSION_HOLD:{event_id}")).fetchone()
+            if recon is not None:
+                db.execute(
+                    """UPDATE reconciliation_records
+                       SET status='RESOLVED', resolved_at=
+                           UTC_TIMESTAMP(6),
+                           resolution='retroactive version generated'
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, recon["id"]))
+            audit105(db, actor, "g105.b4.version_hold.reopen",
+                     "lease_terms_versions", row_id,
+                     ref=f"event:{event_id}")
+            return get(db, "lease_terms_versions", row_id)
+
+        return write(operation)
 
     app.include_router(router)
