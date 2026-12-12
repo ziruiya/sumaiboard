@@ -102,7 +102,27 @@ domain record reaches its completion state
 E-SHARE-GATE, E-LEASE-PARTY, W-MIGRATION-STATE-UNKNOWN,
 W-MIGRATION-EVIDENCE, W-REF-UNRESOLVED, W-ASSIGNEE-UNRESOLVED,
 W-FEE-PLAN-UNRESOLVED, W-DESTINATION-UNREGISTERED,
-W-DESTINATION-UNCONFIRMED, W-SHARE-GATE-CHANGED.
+W-FEE-PLAN-UNRESOLVED, W-DESTINATION-UNCONFIRMED, W-SHARE-GATE-CHANGED.
+
+B4 batch (spec section 7, coordinator pre-rulings in acceptance
+section 10.4): the OPENING track is posted in full. Sheet kinds
+F1-F11 (object categories OPENING_BALANCE .. UNRESOLVED) are received
+on the same intake machinery; execute_posting replaces the B1
+E-POST-SCOPE pass-through with a real OPENING branch: one
+migration_batches row per job, permanent roots in
+migration_batch_items, per-object landing per the section 7.3
+matrix, the section 7.4 two-layer attribution model
+(opening_fund_segments / opening_allocations, segment identity
+derived from the attribution basis only), the section 7.5
+UNVERIFIABLE execution block (set in the same transaction, SYSTEM),
+the section 7.6 completeness declaration (dedicated endpoint) and
+the in-transaction revalidation of accounts / destinations /
+payees. F1 fixes the per-account migration cutoff on fund_accounts
+(section 7.2), which the g103 bank-import cutoff guard consumes
+additively (INV-A). Self-assigned B4 codes: W-EVIDENCE-MISSING,
+W-OPENING-REF, W-CUSTODIAN-MISMATCH, W-SEGMENT-OCCUPIED,
+W-SEGMENT-OVERFLOW, W-DECLARATION-UNKNOWN, E-DECLARATION-MISSING,
+E-REVALIDATION, E-SEGMENT-OVERFLOW.
 """
 
 import csv
@@ -1385,6 +1405,129 @@ def register_g106_routes(app, connect, require_actor, audit,
             "valid_to": ("date", False, True),
             "notes": ("str", False, False),
         },
+        # Spec 7.3 (F1-F11, B4). Fields whose absence is a HELD
+        # condition rather than a hard required error (evidence,
+        # resolution keys judged in the B4 validation phase) are
+        # declared not-required here.
+        "OPENING_BALANCE": {
+            "account_key": ("str_id", True, True),
+            "proven_amount": ("money", True, False),
+            "unidentified_amount": ("money", False, False),
+            "evidence_file_id": ("int", False, False),
+            "notes": ("str", False, False),
+        },
+        "UNALLOCATED_PAYMENT": {
+            "received_date": ("date", True, True),
+            "payer_name": ("str", True, False),
+            "amount": ("money", True, False),
+            "account_key": ("str_id", True, True),
+            "bank_reference": ("str", True, False),
+            "contract_key": ("str_id", False, True),
+            "evidence_file_id": ("int", False, False),
+            "notes": ("str", False, False),
+        },
+        "OPENING_RECEIVABLE": {
+            "lease_key": ("str_id", True, True),
+            "service_month": ("month", True, True),
+            "charge_code": ("str_id", True, True),
+            "amount": ("money", True, False),
+            "due_date": ("date", True, True),
+            "rent_snapshot_amount": ("money", False, False),
+            "paid_note": ("str", False, False),
+            "evidence_file_id": ("int", False, False),
+            "notes": ("str", False, False),
+        },
+        "DEPOSIT_HELD": {
+            "lease_key": ("str_id", True, True),
+            "custodian_type": ("str", True, False),
+            "account_key": ("str_id", False, True),
+            "agreed_amount": ("money", True, False),
+            "received_amount": ("money", True, False),
+            "refunded_amount": ("money", True, False),
+            "transferred_amount": ("money", False, False),
+            "evidence_file_id": ("int", False, False),
+            "notes": ("str", False, False),
+        },
+        "ADVANCE_TAKEN_OVER": {
+            "vendor_key": ("str_id", True, True),
+            "incurred_month": ("month", True, True),
+            "description": ("str", True, False),
+            "historical_paid_amount": ("money", True, False),
+            "opening_receivable_amount": ("money", True, False),
+            "evidence_ref": ("str", True, False),
+            "expense_claim_key": ("str_id", True, True),
+            "contract_key": ("str_id", True, True),
+            "notes": ("str", False, False),
+        },
+        "MGMT_FEE_CARRYOVER": {
+            "contract_key": ("str_id", True, True),
+            "period_month": ("month", True, True),
+            "fee_item": ("str_id", True, True),
+            "amount": ("money", True, False),
+            "settlement_ref": ("str", False, False),
+            "evidence_file_id": ("int", False, False),
+            "notes": ("str", False, False),
+        },
+        "REPAIR_PAYABLE_UNRESERVED": {
+            "vendor_key": ("str_id", True, True),
+            "confirmed_date": ("date", True, True),
+            "amount": ("money", True, False),
+            "expense_key": ("str_id", True, True),
+            "description": ("str", True, False),
+            "contract_key": ("str_id", True, True),
+            "notes": ("str", False, False),
+        },
+        "REPAIR_PAYABLE_RESERVED": {
+            "vendor_key": ("str_id", True, True),
+            "expense_key": ("str_id", True, True),
+            "settlement_key": ("str_id", True, True),
+            "deduction_amount": ("money", True, False),
+            "paid_amount": ("money", True, False),
+            "in_process_amount": ("money", True, False),
+            "unpaid_amount": ("money", True, False),
+            "account_key": ("str_id", False, True),
+            "basis_key": ("str_id", False, True),
+            "description": ("str", False, False),
+            "contract_key": ("str_id", True, True),
+            "notes": ("str", False, False),
+        },
+        "SETTLED_UNREMITTED": {
+            "obligation_seq": ("int", True, True),
+            "basis_key": ("str_id", True, True),
+            "settlement_month": ("month", True, True),
+            "amount": ("money", True, False),
+            "payee_key": ("str_id", True, True),
+            "account_key": ("str_id", True, True),
+            "destination_version": ("int", True, True),
+            "contract_key": ("str_id", True, True),
+            "evidence_file_id": ("int", False, False),
+            "notes": ("str", False, False),
+        },
+        "REMITTANCE_UNKNOWN": {
+            "obligation_seq": ("int", True, True),
+            "basis_key": ("str_id", False, True),
+            "amount": ("money", True, False),
+            "account_key": ("str_id", True, True),
+            "executor": ("str", True, False),
+            "attempt_date": ("date", True, True),
+            "bank_evidence_ref": ("str", True, False),
+            "debit_evidence_status": ("str", True, False),
+            "payee_key": ("str_id", True, True),
+            "destination_version": ("int", True, True),
+            "contract_key": ("str_id", True, True),
+            "attempt_amount": ("money", False, False),
+            "notes": ("str", False, False),
+        },
+        "UNRESOLVED": {
+            "matter_type": ("str", True, False),
+            "description": ("str", True, False),
+            "follow_up_due": ("date", True, True),
+            "follow_up_status": ("str", True, False),
+            "assignee_key": ("str_id", True, True),
+            "amount": ("money", False, False),
+            "related_ref": ("str", False, False),
+            "notes": ("str", False, False),
+        },
     }
 
     STANDARD_COLUMNS = {
@@ -1464,15 +1607,88 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "当事者キー": "party_key", "役割": "party_role",
                 "主担当": "is_primary", "効力開始日": "valid_from",
                 "効力終了日": "valid_to", "備考": "notes"},
+        "F1": {"口座キー": "account_key", "証明額": "proven_amount",
+               "未識別額": "unidentified_amount",
+               "証拠ファイルID": "evidence_file_id", "備考": "notes"},
+        "F2": {"入金キー": "__key__", "入金日": "received_date",
+               "支払人名義": "payer_name", "金額": "amount",
+               "保管口座キー": "account_key", "銀行明細参照": "bank_reference",
+               "帰属契约キー": "contract_key",
+               "証拠ファイルID": "evidence_file_id", "備考": "notes"},
+        "F3": {"請求キー": "__key__", "賃貸契約キー": "lease_key",
+               "所属月": "service_month", "費目コード": "charge_code",
+               "未収額": "amount", "支払期限": "due_date",
+               "賃料スナップショット額": "rent_snapshot_amount",
+               "入金済注記": "paid_note",
+               "証拠ファイルID": "evidence_file_id", "備考": "notes"},
+        "F4": {"敷金キー": "__key__", "賃貸契約キー": "lease_key",
+               "保管主体": "custodian_type", "保管口座キー": "account_key",
+               "約定額": "agreed_amount", "受入累計": "received_amount",
+               "返還累計": "refunded_amount", "振替累計": "transferred_amount",
+               "証拠ファイルID": "evidence_file_id", "備考": "notes"},
+        "F5": {"立替キー": "__key__", "業者キー": "vendor_key",
+               "費用発生月": "incurred_month", "費用内容": "description",
+               "歴史的支払額": "historical_paid_amount",
+               "期初債権額": "opening_receivable_amount",
+               "証拠参照": "evidence_ref", "費用請求キー": "expense_claim_key",
+               "契约キー": "contract_key", "備考": "notes"},
+        "F6": {"結転キー": "__key__", "契约キー": "contract_key",
+               "対象月": "period_month", "費目コード": "fee_item",
+               "結転額": "amount", "精算参照": "settlement_ref",
+               "証拠ファイルID": "evidence_file_id", "備考": "notes"},
+        "F7": {"修繕キー": "__key__", "業者キー": "vendor_key",
+               "費用確定日": "confirmed_date", "金額": "amount",
+               "費用キー": "expense_key", "内容": "description",
+               "契约キー": "contract_key", "備考": "notes"},
+        "F8": {"修繕キー": "__key__", "業者キー": "vendor_key",
+               "費用キー": "expense_key", "精算キー": "settlement_key",
+               "控除確定額": "deduction_amount", "既払額": "paid_amount",
+               "手続中額": "in_process_amount", "未払残額": "unpaid_amount",
+               "対象口座キー": "account_key", "帰属根拠キー": "basis_key",
+               "内容": "description", "契约キー": "contract_key",
+               "備考": "notes"},
+        "F9": {"精算キー": "__key__", "義務連番": "obligation_seq",
+               "帰属根拠キー": "basis_key", "精算月": "settlement_month",
+               "未清償残額": "amount", "送金先当事者キー": "payee_key",
+               "対象口座キー": "account_key",
+               "目的地バージョン": "destination_version",
+               "契约キー": "contract_key",
+               "証拠ファイルID": "evidence_file_id", "備考": "notes"},
+        "F10": {"精算キー": "__key__", "義務連番": "obligation_seq",
+                "帰属根拠キー": "basis_key", "未清償残額": "amount",
+                "保管口座キー": "account_key", "実行主体": "executor",
+                "試行日": "attempt_date", "銀行証拠参照": "bank_evidence_ref",
+                "出金証拠状態": "debit_evidence_status",
+                "送金先当事者キー": "payee_key",
+                "目的地バージョン": "destination_version",
+                "契约キー": "contract_key", "試行金額": "attempt_amount",
+                "備考": "notes"},
+        "F11": {"事項キー": "__key__", "事項種別": "matter_type",
+                "内容": "description", "処置期限": "follow_up_due",
+                "処置状態": "follow_up_status", "責任者キー": "assignee_key",
+                "金額": "amount", "関聯参照": "related_ref", "備考": "notes"},
     }
     KEY_COLUMNS = {"M1": "物件キー", "M3": "当事者キー",
                    "M2": "部屋キー", "M4": "持分キー",
                    "M5": "契約キー", "M5U": "被覆キー",
-                   "M6": "賃貸契約キー", "M6P": "契約当事者キー"}
+                   "M6": "賃貸契約キー", "M6P": "契約当事者キー",
+                   "F1": "口座キー", "F2": "入金キー", "F3": "請求キー",
+                   "F4": "敷金キー", "F5": "立替キー", "F6": "結転キー",
+                   "F7": "修繕キー", "F8": "修繕キー", "F9": "精算キー",
+                   "F10": "精算キー", "F11": "事項キー"}
     KIND_CATEGORY = {"M1": "BUILDING", "M3": "PARTY",
                      "M2": "UNIT", "M4": "SHARE",
                      "M5": "MGMT_CONTRACT", "M5U": "CONTRACT_UNIT",
-                     "M6": "LEASE", "M6P": "LEASE_PARTY"}
+                     "M6": "LEASE", "M6P": "LEASE_PARTY",
+                     "F1": "OPENING_BALANCE",
+                     "F2": "UNALLOCATED_PAYMENT",
+                     "F3": "OPENING_RECEIVABLE", "F4": "DEPOSIT_HELD",
+                     "F5": "ADVANCE_TAKEN_OVER",
+                     "F6": "MGMT_FEE_CARRYOVER",
+                     "F7": "REPAIR_PAYABLE_UNRESERVED",
+                     "F8": "REPAIR_PAYABLE_RESERVED",
+                     "F9": "SETTLED_UNREMITTED",
+                     "F10": "REMITTANCE_UNKNOWN", "F11": "UNRESOLVED"}
     STATE_COLUMNS = ("管理状態", "占有状態",
                      "management_status", "occupancy_status")
 
@@ -1635,6 +1851,81 @@ def register_g106_routes(app, connect, require_actor, audit,
             if valid_from and valid_to and valid_to <= valid_from:
                 errors.append(("E-VALUE", "valid_to",
                                "効力終了日は開始日より後です"))
+        # ---- B4 field rules (spec 7.3 amount qualification) --------
+        if category == "OPENING_BALANCE":
+            proven = normalized.get("proven_amount")
+            if proven is not None and proven < 0:
+                errors.append(("E-VALUE", "proven_amount",
+                               "証明額は 0 以上です"))
+            unidentified = normalized.get("unidentified_amount")
+            if unidentified is not None and (
+                    unidentified < 0
+                    or (proven is not None and unidentified > proven)):
+                errors.append(("E-VALUE", "unidentified_amount",
+                               "未識別額は 0 以上かつ証明額以下です"))
+        if category in ("UNALLOCATED_PAYMENT", "OPENING_RECEIVABLE",
+                        "MGMT_FEE_CARRYOVER",
+                        "REPAIR_PAYABLE_UNRESERVED",
+                        "SETTLED_UNREMITTED", "REMITTANCE_UNKNOWN"):
+            amount = normalized.get("amount")
+            if amount is not None and amount <= 0:
+                errors.append(("E-VALUE", "amount",
+                               "金額は正数です（§7.3 金額資格）"))
+        if category == "DEPOSIT_HELD":
+            for field in ("agreed_amount", "received_amount",
+                          "refunded_amount", "transferred_amount"):
+                amount = normalized.get(field)
+                if amount is not None and amount < 0:
+                    errors.append(("E-VALUE", field,
+                                   f"{field} は 0 以上です"))
+            received = normalized.get("received_amount")
+            refunded = normalized.get("refunded_amount")
+            transferred = normalized.get("transferred_amount")
+            if None not in (received, refunded, transferred) and \
+                    received - refunded - (transferred or 0) < 0:
+                errors.append(("E-VALUE", "received_amount",
+                               "残高（受入−返還−振替）が負になります"))
+            custodian = normalized.get("custodian_type")
+            if custodian is not None and custodian not in (
+                    "COMPANY", "OWNER", "OTHER",
+                    "管理会社", "オーナー", "その他"):
+                errors.append(("E-VALUE", "custodian_type",
+                               "保管主体の値域が正しくありません"))
+        if category == "ADVANCE_TAKEN_OVER":
+            historical = normalized.get("historical_paid_amount")
+            receivable = normalized.get("opening_receivable_amount")
+            for field, amount in (
+                    ("historical_paid_amount", historical),
+                    ("opening_receivable_amount", receivable)):
+                if amount is not None and amount < 0:
+                    errors.append(("E-VALUE", field,
+                                   f"{field} は 0 以上です"))
+            if historical == 0 and receivable == 0:
+                errors.append(("E-VALUE", "historical_paid_amount",
+                               "双金額が共に 0 の行は受付できません"))
+        if category == "REPAIR_PAYABLE_RESERVED":
+            for field in ("deduction_amount", "paid_amount",
+                          "in_process_amount", "unpaid_amount"):
+                amount = normalized.get(field)
+                if amount is not None and amount < 0:
+                    errors.append(("E-VALUE", field,
+                                   f"{field} は 0 以上です"))
+        if category == "REMITTANCE_UNKNOWN":
+            status = normalized.get("debit_evidence_status")
+            if status is not None and status not in (
+                    "DEBIT_CONFIRMED", "DEBIT_NOT_CONFIRMED",
+                    "UNVERIFIABLE"):
+                errors.append(("E-VALUE", "debit_evidence_status",
+                               "出金証拠状態の値域が正しくありません"))
+            attempt_amount = normalized.get("attempt_amount")
+            if attempt_amount is not None and attempt_amount <= 0:
+                errors.append(("E-VALUE", "attempt_amount",
+                               "試行金額は正数です"))
+        if category in ("SETTLED_UNREMITTED", "REMITTANCE_UNKNOWN"):
+            seq = normalized.get("obligation_seq")
+            if seq is not None and seq <= 0:
+                errors.append(("E-VALUE", "obligation_seq",
+                               "義務連番は正数です"))
         return errors
 
     # ---- share merged-set validation (spec 5.1) -----------------------
@@ -1798,6 +2089,62 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "SELECT id FROM users WHERE employee_code=?",
                 (key,)).fetchone()
         return int(row["id"]) if row is not None else None
+
+    # ---- B4 helpers (spec section 7) --------------------------------
+    B4_HELD_CODES = {
+        "W-EVIDENCE-MISSING", "W-OPENING-REF", "W-CUSTODIAN-MISMATCH",
+        "W-SEGMENT-OCCUPIED", "W-SEGMENT-OVERFLOW",
+        "W-DECLARATION-UNKNOWN", "W-DESTINATION-UNREGISTERED",
+        "W-DESTINATION-UNCONFIRMED", "W-ASSIGNEE-UNRESOLVED",
+    }
+
+    # Section 7.3 F6: source fee labels are mapped onto the frozen
+    # section 6 fee-item codes; anything else is unresolvable (HELD).
+    FEE_ITEM_MAP = {
+        "MANAGEMENT_FEE": "MANAGEMENT_FEE", "MGMT_FEE": "MANAGEMENT_FEE",
+        "管理費": "MANAGEMENT_FEE",
+        "COMMON_AREA_FEE": "COMMON_AREA_FEE", "共益費": "COMMON_AREA_FEE",
+    }
+
+    CUSTODIAN_MAP = {"COMPANY": "COMPANY", "管理会社": "COMPANY",
+                     "OWNER": "OWNER", "オーナー": "OWNER",
+                     "OTHER": "OTHER", "その他": "OTHER"}
+
+    OPENING_CATEGORIES = (
+        "OPENING_BALANCE", "UNALLOCATED_PAYMENT", "OPENING_RECEIVABLE",
+        "DEPOSIT_HELD", "ADVANCE_TAKEN_OVER", "MGMT_FEE_CARRYOVER",
+        "REPAIR_PAYABLE_UNRESERVED", "REPAIR_PAYABLE_RESERVED",
+        "SETTLED_UNREMITTED", "REMITTANCE_UNKNOWN", "UNRESOLVED")
+
+    def find_fund_account(db, account_code):
+        if account_code is None:
+            return None
+        return db.execute(
+            """SELECT * FROM fund_accounts
+               WHERE tenant_id=? AND account_code=?""",
+            (TENANT_ID, account_code)).fetchone()
+
+    def coverage_contract(db, lease_id):
+        """The management contract currently covering a lease's unit
+        (latest coverage row wins). Returns the contract row or None."""
+        return db.execute(
+            """SELECT mc.* FROM management_contracts mc
+               JOIN management_contract_units cu
+                 ON cu.tenant_id=mc.tenant_id
+                 AND cu.management_contract_id=mc.id
+               JOIN leases l ON l.tenant_id=cu.tenant_id
+                 AND l.unit_id=cu.unit_id
+               WHERE mc.tenant_id=? AND l.id=?
+               ORDER BY cu.valid_from DESC, cu.id DESC LIMIT 1""",
+            (TENANT_ID, lease_id)).fetchone()
+
+    def find_destination(db, payee_id, version):
+        if payee_id is None or version is None:
+            return None
+        return db.execute(
+            """SELECT * FROM remittance_destinations
+               WHERE tenant_id=? AND payee_party_id=? AND destination_version=?""",
+            (TENANT_ID, payee_id, version)).fetchone()
 
     def find_fee_plan(db, plan_code, plan_version):
         if plan_code is None or plan_version is None:
@@ -3032,6 +3379,344 @@ def register_g106_routes(app, connect, require_actor, audit,
                     _hold(outcome, "W-REF-UNRESOLVED", "party_key",
                           "当事者を解決できません")
 
+        # ---- B4 validation phase (spec section 7) ------------------
+        opening_outcomes = [o for o in outcomes.values()
+                            if o["category"] in OPENING_CATEGORIES]
+        if opening_outcomes:
+            declaration = _loads(job["completeness_declaration"]) \
+                if "completeness_declaration" in job.keys() else None
+            unknown_contracts = set()
+            if isinstance(declaration, dict):
+                for entry in declaration.get("contracts") or []:
+                    if isinstance(entry, dict) and \
+                            entry.get("status") == "UNKNOWN":
+                        unknown_contracts.add(entry.get("contract_key"))
+
+            def _b4_hold(outcome, code, field, message):
+                outcome["held"] = True
+                outcome["warnings"].append((code, field, message))
+
+            def _b4_account(outcome, field="account_key"):
+                account = find_fund_account(
+                    db, outcome["normalized"].get(field))
+                if account is None:
+                    _b4_hold(outcome, "W-OPENING-REF", field,
+                             "口座を解決できません")
+                return account
+
+            def _b4_contract_key(outcome):
+                return outcome["normalized"].get("contract_key")
+
+            def _b4_destination(outcome):
+                n = outcome["normalized"]
+                payee = resolve_ref_entity(db, job, "PARTY",
+                                           n.get("payee_key"))
+                if payee is None:
+                    _b4_hold(outcome, "W-OPENING-REF", "payee_key",
+                             "payee を解決できません")
+                    return None
+                dest = find_destination(db, payee[1],
+                                        n.get("destination_version"))
+                if dest is None:
+                    other = db.execute(
+                        """SELECT id FROM remittance_destinations
+                           WHERE tenant_id=? AND destination_version=?""",
+                        (TENANT_ID, n.get("destination_version"))
+                    ).fetchone()
+                    if other is not None:
+                        outcome["errors"].append(
+                            ("E-VALUE", "destination_version",
+                             "送金目的地の権利主体が payee と一致しません"))
+                    else:
+                        _b4_hold(outcome, "W-DESTINATION-UNREGISTERED",
+                                 "destination_version",
+                                 "送金目的地が未登记です")
+                    return None
+                if dest["status"] != "ACTIVE":
+                    _b4_hold(outcome, "W-DESTINATION-UNCONFIRMED",
+                             "destination_version",
+                             "送金目的地が确认済（ACTIVE）ではありません")
+                return dest
+
+            # F1 roots present in this job, per account code.
+            f1_by_account = {}
+            for outcome in opening_outcomes:
+                if outcome["category"] == "OPENING_BALANCE" \
+                        and not outcome["errors"]:
+                    f1_by_account.setdefault(
+                        outcome["normalized"].get("account_key"),
+                        outcome)
+
+            def _b4_require_f1(outcome):
+                account_code = outcome["normalized"].get("account_key")
+                if account_code is not None and \
+                        account_code not in f1_by_account:
+                    _b4_hold(outcome, "W-OPENING-REF", "account_key",
+                             "同一 job 内に対象口座の F1 根がありません"
+                             "（帰属片段の落点がありません）")
+
+            for outcome in opening_outcomes:
+                category = outcome["category"]
+                n = outcome["normalized"]
+                if outcome["errors"]:
+                    continue
+                if category == "OPENING_BALANCE":
+                    _b4_account(outcome)
+                    if not n.get("evidence_file_id"):
+                        _b4_hold(outcome, "W-EVIDENCE-MISSING",
+                                 "evidence_file_id",
+                                 "銀行証拠（evidence_file_id）が必須です")
+                elif category == "UNALLOCATED_PAYMENT":
+                    _b4_account(outcome)
+                    _b4_require_f1(outcome)
+                    if n.get("contract_key") is not None and \
+                            resolve_ref_entity(
+                                db, job, "MGMT_CONTRACT",
+                                n.get("contract_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "contract_key",
+                                 "帰属契约を解決できません")
+                elif category == "OPENING_RECEIVABLE":
+                    lease = resolve_ref_entity(db, job, "LEASE",
+                                               n.get("lease_key"))
+                    if lease is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "lease_key",
+                                 "賃貸契约を解決できません")
+                    charge_type = db.execute(
+                        """SELECT id FROM charge_types
+                           WHERE tenant_id=? AND charge_code=?""",
+                        (TENANT_ID, n.get("charge_code"))).fetchone()
+                    if charge_type is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "charge_code",
+                                 "費目を解決できません")
+                elif category == "DEPOSIT_HELD":
+                    lease = resolve_ref_entity(db, job, "LEASE",
+                                               n.get("lease_key"))
+                    if lease is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "lease_key",
+                                 "賃貸契约を解決できません")
+                    else:
+                        contract = coverage_contract(db, lease[1])
+                        if contract is None:
+                            _b4_hold(outcome, "W-OPENING-REF", "lease_key",
+                                     "被覆管理契约を解決できません")
+                        else:
+                            mapped = CUSTODIAN_MAP.get(
+                                n.get("custodian_type"))
+                            if mapped is not None and \
+                                    contract["deposit_custodian"] \
+                                    != mapped:
+                                _b4_hold(
+                                    outcome, "W-CUSTODIAN-MISMATCH",
+                                    "custodian_type",
+                                    "保管主体が契约側 deposit_custodian "
+                                    "と一致しません")
+                            if mapped == "COMPANY":
+                                _b4_account(outcome)
+                                _b4_require_f1(outcome)
+                elif category == "ADVANCE_TAKEN_OVER":
+                    if resolve_ref_entity(db, job, "PARTY",
+                                          n.get("vendor_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "vendor_key",
+                                 "業者を解決できません")
+                    if resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          n.get("contract_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "contract_key",
+                                 "管理契约を解決できません")
+                elif category == "MGMT_FEE_CARRYOVER":
+                    if resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          n.get("contract_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "contract_key",
+                                 "管理契约を解決できません")
+                    mapped_fee = FEE_ITEM_MAP.get(n.get("fee_item"))
+                    if mapped_fee is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "fee_item",
+                                 "費目コードへの映射を解決できません")
+                    else:
+                        n["fee_item"] = mapped_fee
+                elif category == "REPAIR_PAYABLE_UNRESERVED":
+                    if resolve_ref_entity(db, job, "PARTY",
+                                          n.get("vendor_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "vendor_key",
+                                 "業者を解決できません")
+                    if resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          n.get("contract_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "contract_key",
+                                 "管理契约を解決できません")
+                elif category == "REPAIR_PAYABLE_RESERVED":
+                    if resolve_ref_entity(db, job, "PARTY",
+                                          n.get("vendor_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "vendor_key",
+                                 "業者を解決できません")
+                    if resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          n.get("contract_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "contract_key",
+                                 "管理契约を解決できません")
+                    total = (n.get("paid_amount") or 0) \
+                        + (n.get("in_process_amount") or 0) \
+                        + (n.get("unpaid_amount") or 0)
+                    if n.get("deduction_amount") is not None and \
+                            total != n["deduction_amount"]:
+                        outcome["errors"].append(
+                            ("E-VALUE", "deduction_amount",
+                             "四量等式（控除確定額＝既払＋手続中＋"
+                             "未払残額）が一致しません"))
+                    if not n.get("account_key") or not n.get("basis_key"):
+                        _b4_hold(outcome, "W-OPENING-REF", "basis_key",
+                                 "対象口座キー／帰属根拠キーが必須です"
+                                 "（推定しません）")
+                    else:
+                        _b4_account(outcome)
+                        _b4_require_f1(outcome)
+                elif category == "SETTLED_UNREMITTED":
+                    if resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          n.get("contract_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "contract_key",
+                                 "管理契约を解決できません")
+                    _b4_account(outcome)
+                    _b4_require_f1(outcome)
+                    _b4_destination(outcome)
+                elif category == "REMITTANCE_UNKNOWN":
+                    if resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          n.get("contract_key")) is None:
+                        _b4_hold(outcome, "W-OPENING-REF", "contract_key",
+                                 "管理契约を解決できません")
+                    if not n.get("account_key"):
+                        _b4_hold(outcome, "W-OPENING-REF", "account_key",
+                                 "保管口座キーが必須です")
+                    else:
+                        _b4_account(outcome)
+                        _b4_require_f1(outcome)
+                    _b4_destination(outcome)
+                elif category == "UNRESOLVED":
+                    if resolve_user_id(db, n.get("assignee_key")) is None:
+                        _b4_hold(outcome, "W-ASSIGNEE-UNRESOLVED",
+                                 "assignee_key", "責任者を解決できません")
+                # Section 7.6: items of a contract declared UNKNOWN
+                # never become candidates.
+                contract_key = _b4_contract_key(outcome)
+                if category == "DEPOSIT_HELD" and not outcome["errors"]:
+                    lease = resolve_ref_entity(db, job, "LEASE",
+                                               n.get("lease_key"))
+                    if lease is not None:
+                        contract = coverage_contract(db, lease[1])
+                        if contract is not None:
+                            contract_key = contract["contract_code"]
+                if contract_key is not None and \
+                        contract_key in unknown_contracts:
+                    _b4_hold(outcome, "W-DECLARATION-UNKNOWN",
+                             "contract_key",
+                             "完整性申告で UNKNOWN とされた契约の item "
+                             "です（HELD）")
+
+            # Section 7.4 validate-time simulation: segment identity
+            # is derived from the attribution basis only; occupation
+            # binds are simulated in posting order so that a basis
+            # whose segment is already fully bound, and declarations
+            # exceeding the F1 root amount, are HELD before posting.
+            sim_segments = {}
+            sim_totals = {}
+            category_order = {name: idx for idx, name in enumerate(
+                OPENING_CATEGORIES)}
+            sim_rows = sorted(
+                (o for o in opening_outcomes if not o["errors"]),
+                key=lambda o: (category_order[o["category"]],
+                               o["row"]["id"]))
+
+            def _sim_segment(outcome, account_code, basis_key,
+                             declared_amount):
+                key = (account_code, basis_key)
+                if key not in sim_segments:
+                    total = sim_totals.get(account_code, 0) \
+                        + declared_amount
+                    f1 = f1_by_account.get(account_code)
+                    if f1 is not None and total > (
+                            f1["normalized"].get("proven_amount") or 0):
+                        _b4_hold(outcome, "W-SEGMENT-OVERFLOW",
+                                 "basis_key",
+                                 "宣言帰属の合計が F1 根金額を超えます")
+                        return None
+                    sim_totals[account_code] = total
+                    sim_segments[key] = {"amount": declared_amount,
+                                         "occupied": False}
+                return sim_segments[key]
+
+            def _sim_bind(outcome, account_code, basis_key,
+                          declared_amount, amount):
+                segment = _sim_segment(outcome, account_code, basis_key,
+                                       declared_amount)
+                if segment is None:
+                    return
+                if segment["occupied"] or amount > segment["amount"]:
+                    _b4_hold(outcome, "W-SEGMENT-OCCUPIED", "basis_key",
+                             "帰属片段は既に占用されているか、占用額が"
+                             "片段の可占用額を超えます")
+                else:
+                    segment["occupied"] = True
+
+            for outcome in sim_rows:
+                if outcome["held"] or any(
+                        code in B4_HELD_CODES
+                        for code, _f, _m in outcome["warnings"]):
+                    continue
+                category = outcome["category"]
+                n = outcome["normalized"]
+                account_code = n.get("account_key")
+                if category == "OPENING_BALANCE":
+                    if n.get("unidentified_amount"):
+                        _sim_segment(outcome, account_code,
+                                     "UNIDENTIFIED",
+                                     int(n["unidentified_amount"]))
+                elif category == "UNALLOCATED_PAYMENT":
+                    basis = (f"{job['source_system']}:"
+                             f"{job['source_namespace']}:"
+                             f"UNALLOCATED_PAYMENT:"
+                             f"{outcome['row']['source_record_key']}")
+                    _sim_bind(outcome, account_code, basis,
+                              int(n["amount"]), int(n["amount"]))
+                elif category == "DEPOSIT_HELD":
+                    if CUSTODIAN_MAP.get(n.get("custodian_type")) \
+                            == "COMPANY":
+                        balance = int(n["received_amount"]) \
+                            - int(n["refunded_amount"]) \
+                            - int(n.get("transferred_amount") or 0)
+                        lease = resolve_ref_entity(db, job, "LEASE",
+                                                   n.get("lease_key"))
+                        lease_key = None
+                        if lease is not None:
+                            lease_row = db.execute(
+                                """SELECT source_identity_key
+                                   FROM master_source_registry
+                                   WHERE tenant_id=? AND
+                                     target_entity_type='LEASE' AND
+                                     target_entity_id=?""",
+                                (TENANT_ID, lease[1])).fetchone()
+                            lease_key = (lease_row["source_identity_key"]
+                                         if lease_row else
+                                         n.get("lease_key"))
+                        basis = (f"DEPOSIT:{lease_key}:"
+                                 f"{outcome['row']['source_record_key']}")
+                        if balance > 0:
+                            _sim_bind(outcome, account_code, basis,
+                                      balance, balance)
+                elif category == "REPAIR_PAYABLE_RESERVED":
+                    reserved = int(n["in_process_amount"]) \
+                        + int(n["unpaid_amount"])
+                    if reserved > 0:
+                        _sim_bind(outcome, account_code,
+                                  n["basis_key"], reserved, reserved)
+                elif category == "SETTLED_UNREMITTED":
+                    _sim_bind(outcome, account_code, n["basis_key"],
+                              int(n["amount"]), int(n["amount"]))
+                elif category == "REMITTANCE_UNKNOWN":
+                    if not n.get("basis_key"):
+                        continue
+                    if n["debit_evidence_status"] == "DEBIT_CONFIRMED":
+                        _sim_segment(outcome, account_code,
+                                     n["basis_key"], int(n["amount"]))
+                    else:
+                        _sim_bind(outcome, account_code, n["basis_key"],
+                                  int(n["amount"]), int(n["amount"]))
+
         # Aggregate propagation (spec 2.6 / M-037), both directions.
         def _blocked(outcome):
             if outcome["errors"] or outcome["held"]:
@@ -3066,7 +3751,7 @@ def register_g106_routes(app, connect, require_actor, audit,
             errors = outcome["errors"]
             warnings = outcome["warnings"]
             held_codes = {"W-DUP-HEURISTIC", "W-MIRROR",
-                          "W-STATUS-REF"} | B3_HELD_CODES
+                          "W-STATUS-REF"} | B3_HELD_CODES | B4_HELD_CODES
             if errors:
                 status, candidate = "REJECTED", 0
             elif outcome["held"] or any(
@@ -3097,6 +3782,757 @@ def register_g106_routes(app, connect, require_actor, audit,
             })
         return summary
 
+
+    # -- OPENING posting (spec section 7, B4) ------------------------------
+    def set_opening_execution_block(db, actor, obligation_id, basis_ref):
+        """Section 7.5 guard: the g105 set_execution_block semantics
+        (idempotent on an ACTIVE block with the same reason,
+        created_actor_type SYSTEM when set_by is None), applied from
+        the OPENING posting transaction."""
+        existing = db.execute(
+            """SELECT * FROM execution_blocks WHERE tenant_id=?
+               AND obligation_id=? AND reason=? AND status='ACTIVE'""",
+            (TENANT_ID, obligation_id,
+             "REMITTANCE_UNKNOWN_UNVERIFIED")).fetchone()
+        if existing is not None:
+            return existing
+        row_id = insert(db, actor, "execution_blocks", {
+            "block_id": db.execute(
+                "SELECT COALESCE(MAX(block_id),0)+1 AS n FROM "
+                "execution_blocks WHERE tenant_id=?",
+                (TENANT_ID,)).fetchone()["n"],
+            "obligation_id": obligation_id,
+            "reason": "REMITTANCE_UNKNOWN_UNVERIFIED",
+            "status": "ACTIVE", "basis_ref": basis_ref,
+            "set_by": None,
+            "set_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S.%f"),
+            "released_by": None, "released_at": None,
+            "release_reason": None, "successor_obligation_id": None,
+            "created_actor_type": "SYSTEM"})
+        return get(db, "execution_blocks", row_id)
+
+    def post_opening(db, actor, job, attempt, candidates):
+        """The OPENING branch of execute_posting (spec 7.3-7.6):
+        section 7.6 revalidation, one migration_batches row, the
+        permanent migration_batch_items roots, per-category landing,
+        the section 7.4 segment / allocation layer and the section
+        7.5 guard -- all inside the caller's single transaction
+        (INV-D). Returns the posting result dict."""
+        job_id = job["id"]
+        category_order = {name: idx for idx, name in enumerate(
+            OPENING_CATEGORIES)}
+        rows = sorted(candidates, key=lambda r: (
+            category_order.get(r["object_category"], 99), r["id"]))
+        payloads = {r["id"]: _loads(r["normalized_payload"]) or {}
+                    for r in rows}
+
+        # ---- section 7.6 in-transaction revalidation (M-057) -------
+        def _revalidate_account(row, account_code):
+            account = find_fund_account(db, account_code)
+            if account is None or account["is_simulated"] \
+                    or account["status"] != "ACTIVE":
+                raise _PostingFailure(
+                    "E-REVALIDATION", row["id"],
+                    "提交時再検証に失格しました（口座の启用資格："
+                    f"{account_code}）")
+            return account
+
+        def _revalidate_destination(row, payload):
+            payee = resolve_ref_entity(db, job, "PARTY",
+                                       payload.get("payee_key"))
+            dest = find_destination(
+                db, payee[1] if payee else None,
+                payload.get("destination_version"))
+            if dest is None or dest["status"] != "ACTIVE":
+                raise _PostingFailure(
+                    "E-REVALIDATION", row["id"],
+                    "提交時再検証に失格しました（目的地版本が确认済・"
+                    "現行ではありません）")
+            party = db.execute(
+                "SELECT status FROM parties WHERE tenant_id=? AND id=?",
+                (TENANT_ID, payee[1])).fetchone()
+            if party is None or party["status"] != "ACTIVE":
+                raise _PostingFailure(
+                    "E-REVALIDATION", row["id"],
+                    "提交時再検証に失格しました（payee が ACTIVE "
+                    "ではありません）")
+            return dest
+
+        for row in rows:
+            category = row["object_category"]
+            payload = payloads[row["id"]]
+            if category in ("OPENING_BALANCE", "UNALLOCATED_PAYMENT",
+                            "REPAIR_PAYABLE_RESERVED",
+                            "SETTLED_UNREMITTED", "REMITTANCE_UNKNOWN"):
+                _revalidate_account(row, payload.get("account_key"))
+            if category in ("SETTLED_UNREMITTED", "REMITTANCE_UNKNOWN"):
+                _revalidate_destination(row, payload)
+
+        # ---- batch row (pre-ruling 2) --------------------------------
+        batch_id = None
+        if rows:
+            declared = _loads(job["declared_totals"]) or {
+                "count": len(rows),
+                "amount": sum(int(payloads[r["id"]].get("amount") or 0)
+                              for r in rows)}
+            batch_id = insert(db, actor, "migration_batches", {
+                "batch_code": f"OPN-{job['job_code']}"[:60],
+                "migration_kind": "INITIAL_ONBOARDING",
+                "source_description": job["source_description"],
+                "cutoff_date": str(job["cutoff_date"])[:10],
+                "first_open_month": str(job["first_open_month"])[:10],
+                "status": "POSTED", "posted_by": actor.user_id,
+                "control_totals": _canonical(declared),
+                "created_actor_type": "MIGRATION",
+            })
+
+        entries = {}
+
+        def _entry_ctx(account):
+            return entries.setdefault(int(account["id"]), {
+                "account": account, "entry_id": None, "amount": 0,
+                "segments": {}})
+
+        def _ensure_segment(ctx, basis_type, basis_key, purpose,
+                            contract_id, declared_amount):
+            segments = ctx["segments"]
+            if basis_key in segments:
+                return segments[basis_key]
+            segment_id = insert(db, actor, "opening_fund_segments", {
+                "fund_entry_id": ctx["entry_id"],
+                "segment_key": basis_key, "purpose": purpose,
+                "contract_id": contract_id,
+                "amount": int(declared_amount), "status": "ACTIVE",
+                "basis_type": basis_type, "basis_key": basis_key,
+                "created_actor_type": "MIGRATION",
+            })
+            segment = {"id": segment_id,
+                       "amount": int(declared_amount), "occupied": False}
+            segments[basis_key] = segment
+            return segment
+
+        def _bind(row, segment, ref_type, ref_id, amount):
+            if segment["occupied"] or int(amount) > segment["amount"]:
+                raise _PostingFailure(
+                    "E-SEGMENT-OVERFLOW", row["id"],
+                    "帰属片段の可占用額を超える占用です")
+            insert(db, actor, "opening_allocations", {
+                "segment_id": segment["id"],
+                "ref_object_type": ref_type, "ref_object_id": ref_id,
+                "amount": int(amount), "status": "ACTIVE",
+                "created_actor_type": "MIGRATION",
+            })
+            segment["occupied"] = True
+
+        def _root_key(row, payload):
+            category = row["object_category"]
+            if category == "OPENING_BALANCE":
+                record = (f"F1:{payload.get('account_key')}:"
+                          f"{str(job['cutoff_date'])[:10]}")
+            elif category in ("SETTLED_UNREMITTED",
+                              "REMITTANCE_UNKNOWN"):
+                record = (f"{row['source_record_key']}:"
+                          f"{payload.get('obligation_seq')}")
+            else:
+                record = row["source_record_key"]
+            return (f"{job['source_system']}:{job['source_namespace']}:"
+                    f"{category}:{record}"), record
+
+        def _source_amount(row, payload):
+            category = row["object_category"]
+            if category == "OPENING_BALANCE":
+                return int(payload.get("proven_amount") or 0)
+            if category == "DEPOSIT_HELD":
+                return (int(payload.get("received_amount") or 0)
+                        - int(payload.get("refunded_amount") or 0)
+                        - int(payload.get("transferred_amount") or 0))
+            if category == "ADVANCE_TAKEN_OVER":
+                return (int(payload.get("historical_paid_amount") or 0)
+                        + int(payload.get(
+                            "opening_receivable_amount") or 0))
+            if category == "REPAIR_PAYABLE_RESERVED":
+                return int(payload.get("deduction_amount") or 0)
+            if category == "UNRESOLVED":
+                return 0
+            return int(payload.get("amount") or 0)
+
+        def _make_obligation(row, payload, *, status, debit_status):
+            contract = resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          payload.get("contract_key"))
+            payee = resolve_ref_entity(db, job, "PARTY",
+                                       payload.get("payee_key"))
+            account = find_fund_account(db, payload.get("account_key"))
+            dest = find_destination(db, payee[1],
+                                    payload.get("destination_version"))
+            if contract is None or payee is None or account is None \
+                    or dest is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "送金義務の契约／payee／口座／目的地を解決できません")
+            identity = (f"{row['source_record_key']}:"
+                        f"{payload.get('obligation_seq')}")
+            month = payload.get("settlement_month") \
+                or str(job["first_open_month"])[:10]
+            snapshot = {
+                "payee_party_id": payee[1],
+                "destination_version": int(dest["destination_version"]),
+                "bank_code": dest["bank_code"],
+                "branch_code": dest["branch_code"],
+                "bank_account_type": dest["bank_account_type"],
+                "bank_account_number": dest["bank_account_number"],
+                "bank_account_holder": dest["bank_account_holder"],
+                "fund_account_id": int(account["id"]),
+                "source": "G106_OPENING",
+                "obligation_identity": identity,
+                "executor": payload.get("executor"),
+            }
+            settlement_id = insert(db, actor, "owner_settlements", {
+                "settlement_code": f"STL-OPEN-{uuid.uuid4().hex[:8]}",
+                "management_contract_id": contract[1],
+                "settlement_month": month,
+                "cutoff_date": str(job["cutoff_date"])[:10],
+                "opening_available_balance": 0, "collected_income": 0,
+                "management_fee": 0, "approved_expenses": 0,
+                "adjustment_amount": 0,
+                "payable_amount": int(payload["amount"]),
+                "closing_available_balance": 0,
+                "outstanding_expense_balance": 0,
+                "calculation_snapshot": _canonical({
+                    "source": "G106_OPENING",
+                    "settlement_kind": "OPENING",
+                    "migration_note": "G1-06 §7.3 期初承接（精算 shell）",
+                    "source_settlement_key":
+                        row["source_record_key"],
+                    "obligation_identity": identity,
+                    "source_identity_key": _root_key(row, payload)[0]}),
+                "status": "FINALIZED", "settlement_kind": "OPENING",
+                "migration_batch_id": batch_id,
+            })
+            obligation_id = insert(db, actor, "remittance_obligations", {
+                "settlement_id": settlement_id,
+                "payee_destination_id": int(dest["id"]),
+                "destination_snapshot": _canonical(snapshot),
+                "amount": int(payload["amount"]), "status": status,
+                "debit_evidence_status": debit_status,
+                "fund_account_id": int(account["id"]),
+                "idempotency_key": f"g106-obligation:{settlement_id}",
+                "frozen_at": (datetime.utcnow().strftime(
+                    "%Y-%m-%d %H:%M:%S.%f")
+                    if status == "UNKNOWN" else None),
+                "migration_batch_id": batch_id,
+            })
+            return settlement_id, obligation_id, contract[1], account
+
+        registered = 0
+        idempotent = 0
+        posted_rows = []
+        for row in rows:
+            category = row["object_category"]
+            payload = payloads[row["id"]]
+            root_key, record_key = _root_key(row, payload)
+            existing = db.execute(
+                """SELECT * FROM migration_batch_items
+                   WHERE tenant_id=? AND root_identity_key=?
+                   FOR UPDATE""",
+                (TENANT_ID, root_key)).fetchone()
+            if existing is not None:
+                if existing["source_payload_hash"] == row["payload_hash"]:
+                    idempotent += 1
+                    fresh = get(db, "import_staging_rows", row["id"])
+                    update(db, actor, "import_staging_rows", fresh, {
+                        "target_entity_type":
+                            existing["target_entity_type"],
+                        "target_entity_id":
+                            existing["target_entity_id"]})
+                    row = dict(row)
+                    row["target_entity_type"] = \
+                        existing["target_entity_type"]
+                    row["target_entity_id"] = existing["target_entity_id"]
+                    row["version"] = row["version"] + 1
+                    posted_rows.append(row)
+                    continue
+                raise _DupRoot(root_key, row["id"])
+            amount = _source_amount(row, payload)
+            stored_payload = payload
+            if category == "UNRESOLVED":
+                stored_payload = dict(payload)
+                stored_payload["amount_applicable"] = False
+            item_id = insert(db, actor, "migration_batch_items", {
+                "batch_id": batch_id,
+                "source_system": job["source_system"],
+                "source_namespace": job["source_namespace"],
+                "source_record_key": record_key,
+                "source_identity_key": root_key,
+                "object_category": category,
+                "source_payload_hash": row["payload_hash"],
+                "source_payload": _canonical(stored_payload),
+                "target_entity_type": None, "target_entity_id": None,
+                "source_amount": amount, "posted_amount": None,
+                "result": "PENDING",
+                "follow_up_due": (payload.get("follow_up_due")
+                                  if category == "UNRESOLVED" else None),
+                "follow_up_status": (
+                    payload.get("follow_up_status")
+                    if category == "UNRESOLVED" else None),
+                "evidence_file_id": payload.get("evidence_file_id"),
+                "item_role": "ROOT",
+                "created_actor_type": "MIGRATION",
+            })
+            if payload.get("evidence_file_id"):
+                link = db.execute(
+                    """SELECT id FROM file_links WHERE tenant_id=?
+                       AND file_id=? AND entity_type='MIGRATION_BATCH'
+                       AND entity_id=? AND link_role='EVIDENCE'""",
+                    (TENANT_ID, payload["evidence_file_id"],
+                     batch_id)).fetchone()
+                if link is None:
+                    insert(db, actor, "file_links", {
+                        "file_id": payload["evidence_file_id"],
+                        "entity_type": "MIGRATION_BATCH",
+                        "entity_id": batch_id, "link_role": "EVIDENCE",
+                        "visibility_class": "INTERNAL",
+                        "linked_by": actor.user_id})
+            try:
+                target_type, target_id = _land_opening_row(
+                    db, actor, job, batch_id, item_id, row, payload,
+                    root_key, _entry_ctx, _ensure_segment, _bind,
+                    _make_obligation, entries)
+            except IntegrityError as error:
+                if error.args and error.args[0] == 1062:
+                    raise _DupRoot(root_key, row["id"])
+                raise
+            item = get(db, "migration_batch_items", item_id)
+            update(db, actor, "migration_batch_items", item, {
+                "target_entity_type": target_type,
+                "target_entity_id": target_id,
+                "posted_amount": (None if category == "UNRESOLVED"
+                                  else amount),
+                "result": "POSTED"})
+            fresh = get(db, "import_staging_rows", row["id"])
+            update(db, actor, "import_staging_rows", fresh, {
+                "target_entity_type": target_type,
+                "target_entity_id": target_id})
+            row = dict(row)
+            row["target_entity_type"] = target_type
+            row["target_entity_id"] = target_id
+            row["version"] = row["version"] + 1
+            posted_rows.append(row)
+            registered += 1
+
+        # Residual segments + the section 7.4 invariant, measured on
+        # the landed state inside the same transaction.
+        for ctx in entries.values():
+            if ctx["entry_id"] is None:
+                continue
+            declared = sum(s["amount"] for s in ctx["segments"].values())
+            residual = ctx["amount"] - declared
+            if residual < 0:
+                raise _PostingFailure(
+                    "E-SEGMENT-OVERFLOW", None,
+                    "宣言帰属の合計が F1 根金額を超えています")
+            if residual > 0:
+                _ensure_segment(ctx, "POOL", "UNATTRIBUTED_FREE",
+                                "UNATTRIBUTED_FREE", None, residual)
+            total_segments = db.execute(
+                """SELECT COALESCE(SUM(amount),0) AS total
+                   FROM opening_fund_segments WHERE tenant_id=?
+                     AND fund_entry_id=? AND status='ACTIVE'""",
+                (TENANT_ID, ctx["entry_id"])).fetchone()["total"]
+            if int(total_segments) != ctx["amount"]:
+                raise _PostingFailure(
+                    "E-SEGMENT-OVERFLOW", None,
+                    "Σsegments が根金額と一致しません")
+
+        total = registered + idempotent
+        receipt_id = insert_append(db, actor, "posting_receipts", {
+            "job_id": job_id,
+            "execution_id": attempt["execution_id"],
+            "registered_count": registered,
+            "idempotent_count": idempotent, "restored_count": 0,
+            "total_count": total,
+            "control_totals": job["declared_totals"],
+            "committed_at": datetime.utcnow().strftime(
+                "%Y-%m-%d %H:%M:%S.%f"),
+        })
+        for row in posted_rows:
+            insert_append(db, actor, "import_evidence_archive", {
+                "job_id": job_id, "file_seq": row["file_seq"],
+                "sheet_kind": row["sheet_kind"], "row_no": row["row_no"],
+                "staging_row_id": row["id"],
+                "raw_payload": row["raw_payload"],
+                "payload_hash": row["payload_hash"],
+                "target_entity_type": row["target_entity_type"],
+                "target_entity_id": row["target_entity_id"],
+                "disposition_record": _canonical({
+                    "disposition": row["disposition"],
+                    "row_status": row["row_status"],
+                    "receipt_id": receipt_id}),
+                "archived_at": datetime.utcnow().strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"),
+            })
+        update(db, actor, "job_executions", attempt, {
+            "status": "SUCCEEDED",
+            "finished_at": datetime.utcnow().strftime(
+                "%Y-%m-%d %H:%M:%S.%f"),
+            "progress_done": total, "progress_total": total,
+            "result_summary": _canonical({
+                "registered": registered, "idempotent": idempotent,
+                "restored": 0, "receipt_id": receipt_id,
+                "batch_id": batch_id}),
+        })
+        transition_job(db, actor, job, "POSTED")
+        audit106(db, actor, "g106.jobs.posted",
+                 "onboarding_import_jobs", job_id,
+                 ref=attempt["execution_id"])
+        return {"job": present(job_or_404(db, job_id)),
+                "receipt_id": receipt_id, "registered": registered,
+                "idempotent": idempotent, "restored": 0, "total": total,
+                "batch_id": batch_id}
+
+    def _land_opening_row(db, actor, job, batch_id, item_id, row,
+                          payload, root_key, _entry_ctx,
+                          _ensure_segment, _bind, _make_obligation,
+                          entries):
+        """Per-category landing for one OPENING candidate row
+        (spec 7.3 matrix). Returns (target_entity_type, target_id)."""
+        category = row["object_category"]
+        if category == "OPENING_BALANCE":
+            account = find_fund_account(db, payload.get("account_key"))
+            if account is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"], "口座を解決できません")
+            account = get(db, "fund_accounts", int(account["id"]),
+                          lock=True)
+            ctx = _entry_ctx(account)
+            amount = int(payload.get("proven_amount") or 0)
+            ctx["amount"] = amount
+            if amount > 0:
+                entry_id = insert(db, actor, "fund_ledger_entries", {
+                    "entry_code": f"L-{uuid.uuid4().hex}",
+                    "transaction_group_id":
+                        f"g106-opening:{batch_id}:{item_id}",
+                    "fund_account_id": int(account["id"]),
+                    "management_contract_id": None,
+                    "fund_category": account["account_type"],
+                    "entry_type": "OPENING_BALANCE", "direction": "IN",
+                    "amount": amount,
+                    "posting_date": str(job["cutoff_date"])[:10],
+                    "accounting_month": str(job["first_open_month"])[:10],
+                    "source_type": "OPENING_BALANCE",
+                    "source_id": item_id, "reversal_of_id": None,
+                    "reason": None, "migration_batch_id": batch_id,
+                })
+                ctx["entry_id"] = entry_id
+                update(db, actor, "fund_accounts", account, {
+                    "balance_amount":
+                        int(account["balance_amount"] or 0) + amount,
+                    "migration_cutoff_date":
+                        str(job["cutoff_date"])[:10],
+                    "migration_cutoff_batch_id": batch_id})
+                if payload.get("unidentified_amount"):
+                    _ensure_segment(
+                        ctx, "POOL", "UNIDENTIFIED", "UNIDENTIFIED",
+                        None, int(payload["unidentified_amount"]))
+                return "fund_ledger_entries", entry_id
+            # Zero-balance confirmation (M-054): root + cutoff only,
+            # never a fictional cash entry or segment.
+            update(db, actor, "fund_accounts", account, {
+                "migration_cutoff_date": str(job["cutoff_date"])[:10],
+                "migration_cutoff_batch_id": batch_id})
+            return "fund_accounts", int(account["id"])
+        if category == "UNALLOCATED_PAYMENT":
+            account = find_fund_account(db, payload.get("account_key"))
+            contract = resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          payload.get("contract_key"))
+            payment_id = insert(db, actor, "payments", {
+                "payment_code": f"BP-OPEN-{uuid.uuid4().hex[:8]}",
+                "received_date": payload.get("received_date"),
+                "amount": int(payload["amount"]),
+                "payer_name": payload.get("payer_name") or "",
+                "payer_party_id": None, "payment_source": "BANK_TRANSFER",
+                "fund_account_id": int(account["id"]),
+                "management_contract_id": contract[1] if contract else None,
+                "external_reference": payload.get("bank_reference"),
+                "idempotency_key": f"g106-opening:{root_key}",
+                "status": "UNALLOCATED", "source_type": "OPENING",
+                "notes": _canonical({"source": "G106_OPENING",
+                                     "source_identity_key": root_key}),
+                "migration_batch_id": batch_id})
+            ctx = entries.get(int(account["id"]))
+            if ctx is not None and ctx["entry_id"] is not None:
+                segment = _ensure_segment(
+                    ctx, "PAYMENT", root_key, "UNALLOCATED_POOL",
+                    contract[1] if contract else None,
+                    int(payload["amount"]))
+                _bind(row, segment, "payment", payment_id,
+                      int(payload["amount"]))
+            return "payments", payment_id
+        if category == "OPENING_RECEIVABLE":
+            lease = resolve_ref_entity(db, job, "LEASE",
+                                       payload.get("lease_key"))
+            lease_row = get(db, "leases", lease[1])
+            contract = coverage_contract(db, lease[1])
+            if contract is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "被覆管理契约を解決できません")
+            charge_type = db.execute(
+                """SELECT * FROM charge_types
+                   WHERE tenant_id=? AND charge_code=?""",
+                (TENANT_ID, payload.get("charge_code"))).fetchone()
+            month = str(payload["service_month"])[:10]
+            month_end = (date.fromisoformat(month) + timedelta(days=32)
+                         ).replace(day=1) - timedelta(days=1)
+            charge_id = insert(db, actor, "rent_charges", {
+                "charge_code": f"CH-OPEN-{uuid.uuid4().hex[:10]}",
+                "lease_id": lease[1],
+                "management_contract_id": int(contract["id"]),
+                "charge_type_id": int(charge_type["id"]),
+                "service_month": month, "service_from": month,
+                "service_to": month_end.isoformat(),
+                "due_date": payload.get("due_date"),
+                "amount": int(payload["amount"]),
+                "tax_category": charge_type["tax_category"],
+                "tax_amount": 0,
+                "beneficiary_snapshot": _canonical({
+                    "source": "G106_OPENING",
+                    "rent_amount": int(lease_row["rent_amount"]),
+                    "common_fee_amount":
+                        int(lease_row["common_fee_amount"] or 0),
+                    "snapshot_amount":
+                        payload.get("rent_snapshot_amount"),
+                    "paid_note": payload.get("paid_note"),
+                    "beneficiary_type":
+                        charge_type["beneficiary_type"]}),
+                "source_type": "OPENING_RECEIVABLE",
+                "source_reference": row["source_record_key"],
+                "status": "UNPAID", "migration_batch_id": batch_id})
+            return "rent_charges", charge_id
+        if category == "DEPOSIT_HELD":
+            lease = resolve_ref_entity(db, job, "LEASE",
+                                       payload.get("lease_key"))
+            contract = coverage_contract(db, lease[1])
+            if contract is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "被覆管理契约を解決できません")
+            mapped = CUSTODIAN_MAP.get(payload.get("custodian_type"))
+            balance = (int(payload.get("received_amount") or 0)
+                       - int(payload.get("refunded_amount") or 0)
+                       - int(payload.get("transferred_amount") or 0))
+            deposit_id = insert(db, actor, "deposits", {
+                "lease_id": lease[1],
+                "management_contract_id": int(contract["id"]),
+                "custodian_type": mapped,
+                "agreed_amount": int(payload["agreed_amount"]),
+                "received_amount": int(payload["received_amount"]),
+                "refunded_amount": int(payload["refunded_amount"]),
+                "transferred_amount":
+                    int(payload.get("transferred_amount") or 0),
+                "status": "HELD", "migration_batch_id": batch_id})
+            if mapped == "COMPANY" and balance > 0:
+                account = find_fund_account(db, payload.get("account_key"))
+                ctx = entries.get(int(account["id"])) if account else None
+                if ctx is not None and ctx["entry_id"] is not None:
+                    lease_root = db.execute(
+                        """SELECT source_identity_key
+                           FROM master_source_registry
+                           WHERE tenant_id=? AND
+                             target_entity_type='LEASE' AND
+                             target_entity_id=?""",
+                        (TENANT_ID, lease[1])).fetchone()
+                    lease_key = (lease_root["source_identity_key"]
+                                 if lease_root else
+                                 payload.get("lease_key"))
+                    segment = _ensure_segment(
+                        ctx, "DEPOSIT",
+                        f"DEPOSIT:{lease_key}:"
+                        f"{row['source_record_key']}",
+                        "DEPOSIT", int(contract["id"]), balance)
+                    _bind(row, segment, "deposit", deposit_id, balance)
+            return "deposits", deposit_id
+        if category in ("ADVANCE_TAKEN_OVER",
+                        "REPAIR_PAYABLE_UNRESERVED",
+                        "REPAIR_PAYABLE_RESERVED"):
+            contract = resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                          payload.get("contract_key"))
+            vendor = resolve_ref_entity(db, job, "PARTY",
+                                        payload.get("vendor_key"))
+            if contract is None or vendor is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "費用の契约／業者を解決できません")
+            if category == "ADVANCE_TAKEN_OVER":
+                source_type = "OPENING_ADVANCE"
+                reference = payload.get("expense_claim_key")
+                item_amount = int(payload["historical_paid_amount"])
+                liability_amount = int(
+                    payload["opening_receivable_amount"])
+                paid_amount = item_amount
+                description = payload.get("description")
+                incurred = payload.get("incurred_month")
+            elif category == "REPAIR_PAYABLE_UNRESERVED":
+                source_type = "OPENING_REPAIR"
+                reference = payload.get("expense_key")
+                item_amount = int(payload["amount"])
+                liability_amount = item_amount
+                paid_amount = None
+                description = payload.get("description")
+                incurred = payload.get("confirmed_date")
+            else:
+                source_type = "OPENING_REPAIR"
+                reference = payload.get("expense_key")
+                item_amount = int(payload["deduction_amount"])
+                liability_amount = item_amount
+                paid_amount = int(payload["paid_amount"])
+                description = payload.get("description")
+                incurred = payload.get("settlement_key") and \
+                    str(job["cutoff_date"])[:10]
+            item = insert(db, actor, "expense_items", {
+                "source_type": source_type, "source_reference": reference,
+                "management_contract_id": contract[1],
+                "description": description or "期初費用",
+                "amount": item_amount, "tax_amount": 0,
+                "incurred_month": (str(incurred)[:10]
+                                   if category !=
+                                   "REPAIR_PAYABLE_RESERVED" else
+                                   str(job["first_open_month"])[:10]),
+                "incurred_date": (str(incurred)[:10]
+                                  if incurred else
+                                  str(job["cutoff_date"])[:10]),
+                "confirmed_at": datetime.utcnow().strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"),
+                "confirmed_by": actor.user_id, "status": "CONFIRMED",
+                "migration_batch_id": batch_id})
+            liability_id = insert(db, actor, "expense_liabilities", {
+                "expense_item_id": item, "cost_bearer_type": "OWNER",
+                "cost_bearer_party_id": vendor[1],
+                "amount": liability_amount, "tax_amount": 0})
+            if paid_amount is not None:
+                insert(db, actor, "expense_payments", {
+                    "expense_item_id": item, "liability_id": liability_id,
+                    "paid_date": str(job["cutoff_date"])[:10],
+                    "paid_amount": paid_amount,
+                    "payer_fund_source": "COMPANY_FUNDS",
+                    "fund_account_id": None, "payee_party_id": vendor[1],
+                    "entry_kind": "OPENING_TAKEN_OVER",
+                    "historical_paid_amount": (
+                        int(payload["historical_paid_amount"])
+                        if category == "ADVANCE_TAKEN_OVER"
+                        else paid_amount),
+                    "opening_receivable_amount": (
+                        int(payload["opening_receivable_amount"])
+                        if category == "ADVANCE_TAKEN_OVER" else 0),
+                    "idempotency_key": f"g106-opening:{root_key}",
+                    "accounting_month": str(job["first_open_month"])[:10],
+                    "migration_batch_id": batch_id})
+            if category == "REPAIR_PAYABLE_RESERVED":
+                reserved = (int(payload["in_process_amount"])
+                            + int(payload["unpaid_amount"]))
+                reservation_id = insert(db, actor,
+                                        "expense_reservations", {
+                    "liability_id": liability_id, "settlement_id": None,
+                    "settlement_line_id": None,
+                    "migration_item_id": item_id,
+                    "reserved_amount": reserved, "status": "ACTIVE"})
+                if reserved > 0:
+                    account = find_fund_account(
+                        db, payload.get("account_key"))
+                    ctx = entries.get(int(account["id"])) \
+                        if account else None
+                    if ctx is not None and ctx["entry_id"] is not None:
+                        segment = _ensure_segment(
+                            ctx, "SETTLEMENT", payload["basis_key"],
+                            "RESERVATION", contract[1], reserved)
+                        _bind(row, segment, "reservation",
+                              reservation_id, reserved)
+            return "expense_items", item
+        if category == "MGMT_FEE_CARRYOVER":
+            contract_ref = resolve_ref_entity(db, job, "MGMT_CONTRACT",
+                                              payload.get("contract_key"))
+            contract = get(db, "management_contracts", contract_ref[1])
+            plan = db.execute(
+                """SELECT * FROM fee_plans
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, contract["fee_plan_id"])).fetchone()
+            if plan is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "契约の fee_plan を解決できません")
+            accrual_id = insert(db, actor, "management_fee_accruals", {
+                "management_contract_id": contract_ref[1],
+                "period_month": payload.get("period_month"),
+                "posted_month": str(job["first_open_month"])[:10],
+                "fee_item": payload.get("fee_item"),
+                "accrual_kind": "ORIGINAL", "original_accrual_id": None,
+                "basis_type": plan["calculation_basis"],
+                "basis_amount": int(payload["amount"]),
+                "basis_detail": _canonical({
+                    "source": "G106_OPENING",
+                    "source_identity_key": root_key,
+                    "settlement_ref": payload.get("settlement_ref")}),
+                "contract_terms_version":
+                    int(contract["terms_version"] or 1),
+                "fee_plan_id": int(plan["id"]),
+                "fee_plan_version": int(plan["plan_version"]),
+                "rate_snapshot": plan["rate"],
+                "tax_rate_snapshot": plan["tax_rate"],
+                "tax_inclusive_snapshot": plan["tax_inclusive"],
+                "included_charge_types_snapshot":
+                    plan["included_charge_types"]
+                    if isinstance(plan["included_charge_types"], str)
+                    else _canonical(plan["included_charge_types"]),
+                "rounding_snapshot": plan["rounding_rule"],
+                "minimum_fee_snapshot": int(plan["minimum_fee"]),
+                "accrued_amount": int(payload["amount"]),
+                "tax_amount": 0,
+                "idempotency_key": f"g106-opening:{root_key}",
+                "status": "ACCRUED", "migration_batch_id": batch_id})
+            return "management_fee_accruals", accrual_id
+        if category == "SETTLED_UNREMITTED":
+            settlement_id, obligation_id, contract_id, account = \
+                _make_obligation(row, payload, status="OPEN",
+                                 debit_status=None)
+            ctx = entries.get(int(account["id"]))
+            if ctx is not None and ctx["entry_id"] is not None:
+                segment = _ensure_segment(
+                    ctx, "SETTLEMENT", payload["basis_key"],
+                    "REMITTANCE", contract_id, int(payload["amount"]))
+                _bind(row, segment, "obligation", obligation_id,
+                      int(payload["amount"]))
+            return "owner_settlements", settlement_id
+        if category == "REMITTANCE_UNKNOWN":
+            debit_status = payload.get("debit_evidence_status")
+            settlement_id, obligation_id, contract_id, account = \
+                _make_obligation(row, payload, status="UNKNOWN",
+                                 debit_status=debit_status)
+            insert(db, actor, "remittance_attempts", {
+                "obligation_id": obligation_id, "attempt_seq": 1,
+                "batch_id": None,
+                "submitted_at": f"{payload.get('attempt_date')} 00:00:00",
+                "result": None, "evidence_id": None,
+                "bank_debit_date": payload.get("attempt_date"),
+                "attempt_amount": int(payload.get("attempt_amount")
+                                      or payload["amount"]),
+                "accounting_month": str(job["first_open_month"])[:10]})
+            ctx = entries.get(int(account["id"]))
+            if ctx is not None and ctx["entry_id"] is not None:
+                segment = _ensure_segment(
+                    ctx, "SETTLEMENT", payload["basis_key"],
+                    "REMITTANCE", contract_id, int(payload["amount"]))
+                if debit_status in ("DEBIT_NOT_CONFIRMED",
+                                    "UNVERIFIABLE"):
+                    _bind(row, segment, "obligation", obligation_id,
+                          int(payload["amount"]))
+            if debit_status == "UNVERIFIABLE":
+                set_opening_execution_block(db, actor, obligation_id,
+                                            root_key)
+            return "owner_settlements", settlement_id
+        if category == "UNRESOLVED":
+            return "migration_batch_items", item_id
+        raise _PostingFailure(
+            "E-POST-TARGET", row["id"],
+            f"object_category {category} の OPENING 落位は未対応です")
 
     # -- posting (spec 2.3 / 2.5, MASTER track) ------------------------------
     @router.post("/jobs/{job_id}/execute-posting",
@@ -3129,10 +4565,11 @@ def register_g106_routes(app, connect, require_actor, audit,
                 """SELECT COUNT(*) AS n FROM import_staging_rows
                    WHERE tenant_id=? AND job_id=? AND candidate_flag=1""",
                 (TENANT_ID, job_id)).fetchone()["n"]
-            if job["track"] == "OPENING" and candidates > 0:
+            if job["track"] == "OPENING" and candidates > 0 \
+                    and not job["completeness_declaration"]:
                 raise HTTPException(
-                    422, "E-POST-SCOPE: OPENING 轨の实体落位は B4 批の"
-                         "範囲です（候補行のある OPENING job は落位不可）")
+                    422, "E-DECLARATION-MISSING: OPENING の落位には "
+                         "§7.6 完整性申告の登记が必須です")
             if compute_input_hash(db, job) != job["approval_package_hash"]:
                 transition_job(db, actor, job, "APPROVAL_EXPIRED",
                                note="input changed before POSTING")
@@ -3199,6 +4636,12 @@ def register_g106_routes(app, connect, require_actor, audit,
                    WHERE tenant_id=? AND job_id=? AND candidate_flag=1
                    ORDER BY id""",
                 (TENANT_ID, job_id)).fetchall()
+            if job["track"] == "OPENING":
+                # B4: the OPENING branch (spec section 7) replaces
+                # the B1 zero-candidate pass-through; zero-candidate
+                # jobs keep the B1 behaviour inside post_opening
+                # (receipt + POSTED, no batch row).
+                return post_opening(db, actor, job, attempt, candidates)
             # Spec 2.6 order: BUILDING -> PARTY -> UNIT -> SHARE ->
             # MGMT_CONTRACT -> LEASE -> LEASE_PARTY (contract_units
             # children are handled in the B3 pass below).
@@ -3795,6 +5238,56 @@ def register_g106_routes(app, connect, require_actor, audit,
                                note_id))
         return write(operation)
 
+    # -- completeness declaration (spec 7.6, B4) -------------------------
+    @router.post("/jobs/{job_id}/completeness-declaration",
+                 dependencies=[Depends(g106_write)])
+    def register_completeness_declaration(job_id: int, payload: dict,
+                                          actor=Depends(require_actor)):
+        values = body_of(payload, ("declarations", "declared_by_key",
+                                   "approved_by_key"),
+                         required=("declarations",))
+        declarations = values["declarations"]
+        if not isinstance(declarations, list) or not declarations:
+            invalid("declarations は 1 件以上の配列で指定してください")
+        for entry in declarations:
+            if not isinstance(entry, dict) \
+                    or not entry.get("contract_key") \
+                    or entry.get("status") not in (
+                        "ITEMS_DECLARED", "ZERO_BALANCE_CONFIRMED",
+                        "UNKNOWN"):
+                invalid("各申告には contract_key と状態"
+                        "（ITEMS_DECLARED／ZERO_BALANCE_CONFIRMED／"
+                        "UNKNOWN）が必須です")
+
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            if job["track"] != "OPENING":
+                raise HTTPException(
+                    422, "E-TRACK-MIX: 完整性申告は OPENING job "
+                         "専用です")
+            declared_by = resolve_user_id(
+                db, values.get("declared_by_key")) or actor.user_id
+            approved_by = resolve_user_id(
+                db, values.get("approved_by_key")) or actor.user_id
+            record = {
+                "contracts": [
+                    {"contract_key": entry["contract_key"],
+                     "status": entry["status"]}
+                    for entry in declarations],
+                "declared_by": declared_by,
+                "approved_by": approved_by,
+                "declared_at": datetime.utcnow().strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+            }
+            fresh = get(db, "onboarding_import_jobs", job_id)
+            update(db, actor, "onboarding_import_jobs", fresh, {
+                "completeness_declaration": _canonical(record)})
+            audit106(db, actor, "g106.jobs.completeness_declaration",
+                     "onboarding_import_jobs", job_id,
+                     note=f"contracts:{len(declarations)}")
+            return {"job_id": job_id, "declaration": record}
+        return write(operation)
+
     # -- templates (spec 3.1) -------------------------------------------
     template_write = require_roles("manager", "hq_finance", "executive")
 
@@ -3928,7 +5421,8 @@ def register_g106_routes(app, connect, require_actor, audit,
                      | {"M5U", "M6P"}
                      | {f"F{i}" for i in range(1, 12)})
     PARSEABLE_KINDS = {"M1", "M2", "M3", "M4",
-                       "M5", "M5U", "M6", "M6P"}
+                       "M5", "M5U", "M6", "M6P"} \
+        | {f"F{i}" for i in range(1, 12)}
 
     def parse_xlsx(content):
         """Two-pass openpyxl read. Returns (meta, sheets, limits) where
@@ -4243,6 +5737,18 @@ def register_g106_routes(app, connect, require_actor, audit,
             if job["status"] == "RECEIVED":
                 transition_job(db, actor, job, "PARSING")
             sheet_kinds = _loads(template["sheet_kinds"]) or {}
+            for kind in sheets:
+                is_opening_kind = kind.startswith("F")
+                if (job["track"] == "OPENING") != is_opening_kind:
+                    fail_job_parse(
+                        db, actor, job, "E-TRACK-MIX",
+                        "job の track と sheet 種別が一致しません"
+                        "（OPENING job は F 行のみ、MASTER job は "
+                        "M 行のみ受付できます）",
+                        {"sheet_kind": kind, "track": job["track"]})
+                    return {"job_id": job_id, "file_seq": file_seq,
+                            "job_status": "PARSE_FAILED",
+                            "error_code": "E-TRACK-MIX"}
             created_rows = 0
             for kind, records in sheets.items():
                 category = sheet_kinds.get(kind) or KIND_CATEGORY[kind]
