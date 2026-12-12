@@ -1916,7 +1916,7 @@ def register_g106_routes(app, connect, require_actor, audit,
             row = outcome["row"]
             errors = outcome["errors"]
             warnings = outcome["warnings"]
-            held_codes = {"W-DUP-HEURISTIC", "W-MIRROR"}
+            held_codes = {"W-DUP-HEURISTIC", "W-MIRROR", "W-STATUS-REF"}
             if errors:
                 status, candidate = "REJECTED", 0
             elif outcome["held"] or any(
