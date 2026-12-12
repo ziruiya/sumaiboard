@@ -470,6 +470,125 @@ h.check("LC-E08 (4) exactly one current (open-ended EFFECTIVE) "
         f"open={open_heads8} head_is_max={head_is_max8} max={max8}")
 
 # ================================================================
+# LC-E08 D-HEAD-2: same-day fallback base closure (rework batch).
+# Boundary: the fixture contract initial version V1 starts on day
+# X (2026-12-01); an amendment committed with effective_date == X
+# resolves its base through the fallback path (no version is
+# effective on X-1), and that same-day base must become SUPERSEDED
+# with effective_to = X so exactly one open EFFECTIVE head remains
+# (02 section 3.3 same-day rule). Positive control: a later-date
+# amendment on the same chain must still close its predecessor
+# the normal way (EFFECTIVE with effective_to = the later date).
+# ================================================================
+c8b = h.clone_contract("e08b")  # ACTIVE (clone_contract calibre)
+unit_ids8b = [SEED_UNIT]
+for _ in range(2):
+    un = rk("unit")
+    unit_ids8b.append(h.clone_row("units", SEED_UNIT, {
+        "unit_number": f"'{un}'"}, f"unit_number='{un}'"))
+for uid8b in unit_ids8b:
+    h.sql(
+        "INSERT INTO management_contract_units (tenant_id, "
+        "management_contract_id, unit_id, valid_from, valid_to, "
+        "created_by, updated_by) VALUES "
+        f"(1, {c8b}, {uid8b}, '2020-01-01', NULL, 2, 2)")
+snap8b = {"start_date": "2026-12-01", "end_date": "2027-11-30",
+          "unit_ids": unit_ids8b}
+tpl8b = int(h.sql(
+    "SELECT id FROM contract_terms_versions WHERE tenant_id=1 "
+    f"AND contract_id={SEED_CONTRACT} ORDER BY id LIMIT 1"))
+snap8b_sql = json.dumps(snap8b).replace("'", "\\'")
+h.clone_row("contract_terms_versions", tpl8b, {
+    "contract_id": str(c8b), "terms_version": "1",
+    "terms_snapshot": f"'{snap8b_sql}'",
+    "effective_from": "'2026-12-01'", "effective_to": "NULL",
+    "version_status": "'EFFECTIVE'",
+}, f"contract_id={c8b} AND terms_version=1")
+
+
+def commit_units8b(proposal_id, after_snapshot, effective_date):
+    s, p = manager.call("POST", f"{G105}/amendment-proposals", {
+        "proposal_id": proposal_id, "contract_id": c8b,
+        "change_type": "UNITS", "after_snapshot": after_snapshot,
+        "reason": "D-HEAD-2", "planned_effective_date": effective_date})
+    h.require(f"LC-E08 D-HEAD-2 fixture: UNITS proposal registered "
+              f"({effective_date})", s == 201, f"{s} {p}")
+    s, b = exec_c.call(
+        "POST", f"{G105}/amendment-proposals/{p['id']}/review",
+        {"decision": "APPROVED"})
+    h.require(f"LC-E08 D-HEAD-2 fixture: review pre-creates the "
+              f"PENDING amendment ({effective_date})",
+              s == 200 and b.get("amendment_id"), f"{s} {b}")
+    amd = b["amendment_id"]
+    _, _, ver_chg = h.ensure_active_template(
+        manager, exec_c, "EXPLANATION_CHANGE")
+    h.create_and_issue_doc(manager, exec_c, "EXPLANATION_CHANGE",
+                           ver_chg, c8b, PARTY_ID,
+                           business_root_key=f"EXPL-CHG:{amd}",
+                           auto_link_evidence=False)
+    return exec2.call("POST",
+                      f"{G105}/contracts/{c8b}/amendments/commit", {
+                          "proposal_ids": [p["id"]],
+                          "agreement_at": "2026-11-30T13:00:00",
+                          "agreeing_parties": ["OWNER", "MANAGER"],
+                          "agreement_evidence_ref": "receipt:g106-chg",
+                          "final_content_hash": HASH_A,
+                          "effective_date": effective_date})
+
+
+def open_head8b():
+    return h.sql(
+        "SELECT COUNT(*) FROM contract_terms_versions "
+        "WHERE tenant_id=1 "
+        f"AND contract_id={c8b} AND version_status='EFFECTIVE' "
+        "AND effective_to IS NULL")
+
+
+def version_row8b(terms_version):
+    return h.sql(
+        "SELECT CONCAT(version_status, '/', "
+        "COALESCE(effective_to, 'NULL')) FROM "
+        "contract_terms_versions WHERE tenant_id=1 "
+        f"AND contract_id={c8b} AND terms_version={terms_version}")
+
+
+# Boundary: amendment effective on V1 own start date (fallback base).
+after8b = dict(snap8b, unit_ids=unit_ids8b[:2])
+s, b = commit_units8b(940802, after8b, "2026-12-01")
+h.check("LC-E08 D-HEAD-2 boundary: an amendment committed with "
+        "effective_date == V1 effective_from (fallback same-day "
+        "base) succeeds",
+        s == 200 and bool(b.get("amendment_ids")), f"{s} {b}")
+open8b = open_head8b()
+head8b = h.sql(
+    "SELECT terms_version FROM contract_terms_versions "
+    "WHERE tenant_id=1 "
+    f"AND contract_id={c8b} AND version_status='EFFECTIVE' "
+    "AND effective_to IS NULL ORDER BY terms_version DESC LIMIT 1")
+h.check("LC-E08 D-HEAD-2 boundary: exactly one open EFFECTIVE "
+        "version remains after the same-day commit and it is the "
+        "new chain head (terms_version 2)",
+        open8b == "1" and head8b == "2",
+        f"open={open8b} head={head8b}")
+h.check("LC-E08 D-HEAD-2 boundary: the fallback same-day base V1 "
+        "is SUPERSEDED with effective_to = the effective date",
+        version_row8b(1) == "SUPERSEDED/2026-12-01",
+        version_row8b(1))
+# Positive control: later-date amendment closes its base normally.
+after8c = dict(snap8b, unit_ids=unit_ids8b[:1])
+s, b = commit_units8b(940803, after8c, "2026-12-15")
+h.check("LC-E08 D-HEAD-2 positive control: a later-date UNITS "
+        "amendment commit succeeds on the same chain",
+        s == 200 and bool(b.get("amendment_ids")), f"{s} {b}")
+h.check("LC-E08 D-HEAD-2 positive control: the predecessor base "
+        "is closed the normal way (still EFFECTIVE, effective_to "
+        "= the later effective date, NOT superseded) and exactly "
+        "one open head remains",
+        version_row8b(2) == "EFFECTIVE/2026-12-15"
+        and open_head8b() == "1",
+        f"v2={version_row8b(2)} open={open_head8b()}")
+
+# ================================================================
 # LC-E09 定期借家再契約での前払継続
 # ================================================================
 old9 = new_lease(status="TERMINATION_PENDING", start="2025-04-01",
