@@ -460,6 +460,30 @@ def register_g106_routes(app, connect, require_actor, audit,
                 conflict("同時に変更されています。最新のデータを読み込んでください")
             raise
 
+    def record_procedure_completion(db, actor, kind, target_ref, job_id,
+                                    batch_id, prerequisite_result):
+        record_id = insert_append(db, actor, "procedure_completion_records", {
+            "procedure_kind": kind, "target_ref": str(target_ref),
+            "job_id": job_id, "batch_id": batch_id,
+            "performed_by": actor.user_id, "completed_at": datetime.utcnow(),
+            "prerequisite_result": _canonical(prerequisite_result),
+        })
+        audit106(db, actor, "g106.procedure.completed",
+                 "procedure_completion_records", record_id, ref=kind)
+        return record_id
+
+    def procedure_completion_exists(db, kind, *, job_id=None, batch_id=None,
+                                    target_ref=None):
+        sql = ("SELECT 1 FROM procedure_completion_records "
+               "WHERE tenant_id=? AND procedure_kind=?")
+        args = [TENANT_ID, kind]
+        for column, value in (("job_id", job_id), ("batch_id", batch_id),
+                              ("target_ref", target_ref)):
+            if value is not None:
+                sql += f" AND {column}=?"
+                args.append(value)
+        return db.execute(sql + " LIMIT 1", tuple(args)).fetchone() is not None
+
     def body_of(payload, allowed, required=()):
         if not isinstance(payload, dict):
             invalid("リクエスト形式が正しくありません")
@@ -1097,7 +1121,11 @@ def register_g106_routes(app, connect, require_actor, audit,
                  dependencies=[Depends(g106_write)])
     def transition_job_endpoint(job_id: int, payload: dict,
                                 actor=Depends(require_actor)):
-        values = body_of(payload, ("to_status", "reversal_completed"),
+        guard_message = ("E-REVERSAL-GUARD: REVERSED requires a section 9.6 "
+                         "procedure completion record; caller flags are not accepted")
+        if payload.get("to_status") == "REVERSED" and "reversal_completed" in payload:
+            invalid(guard_message)
+        values = body_of(payload, ("to_status",),
                          required=("to_status",))
         to_status = values["to_status"]
         if to_status not in JOB_STATUSES:
@@ -1154,9 +1182,12 @@ def register_g106_routes(app, connect, require_actor, audit,
                         db, job, stored_snapshot(job)):
                     conflict("E-NOT-EXPIRED: 入力は承認包と一致しています")
             elif to_status == "REVERSED":
-                if values.get("reversal_completed") is not True:
-                    conflict("E-REVERSAL-GUARD: REVERSED は §9.5/§9.6 の"
-                             "完了手続 guard が必要です")
+                if job["track"] == "MASTER":
+                    conflict("E-REVERSAL-GUARD: MASTER jobs have no section 9.6 "
+                             "binding target; the generic REVERSED edge is unreachable "
+                             "(revocation/correction paths apply instead)")
+                if not procedure_completion_exists(db, "BATCH_REVERSAL", job_id=job_id):
+                    conflict(guard_message)
             if extra:
                 update(db, actor, "onboarding_import_jobs", job, extra)
                 job.update(extra)
@@ -1431,19 +1462,125 @@ def register_g106_routes(app, connect, require_actor, audit,
             return present(get(db, "master_source_corrections", corr_id))
         return write(operation)
 
+    REVOCATION_ENTITY_TABLES = {
+        "BUILDING": "buildings", "UNIT": "units", "PARTY": "parties",
+        "MGMT_CONTRACT": "management_contracts", "LEASE": "leases",
+    }
+    REVOCATION_REFERENCES = {
+        "BUILDING": (
+            ("units", "building_id"), ("complaints", "building_id"),
+            ("work_orders", "building_id"),
+        ),
+        "UNIT": (
+            ("leases", "unit_id"), ("management_contract_units", "unit_id"),
+            ("applications", "unit_id"), ("complaints", "unit_id"),
+            ("work_orders", "unit_id"),
+        ),
+        "PARTY": (
+            ("units", "owner_party_id"),
+            ("management_contracts", "owner_party_id"),
+            ("management_contracts", "principal_party_id"),
+            ("management_contracts", "payee_party_id"),
+            ("leases", "tenant_party_id"), ("leases", "guarantor_party_id"),
+            ("lease_parties", "party_id"), ("payments", "payer_party_id"),
+            ("owner_accounts", "party_id"),
+            ("owner_remittances", "payee_party_id"),
+            ("ownership_shares", "party_id"),
+        ),
+        "MGMT_CONTRACT": (
+            ("rent_charges", "management_contract_id"),
+            ("deposits", "management_contract_id"),
+            ("owner_settlements", "management_contract_id"),
+            ("payments", "management_contract_id"),
+            ("fund_ledger_entries", "management_contract_id"),
+        ),
+        "LEASE": (
+            # lease_parties rows are constituent facts of the lease
+            # aggregate itself (landed atomically with it, spec 6.3),
+            # not subsequent business references.
+            ("rent_charges", "lease_id"), ("deposits", "lease_id"),
+        ),
+    }
+
+    def table_exists(db, table):
+        return db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone() is not None
+
+    def entity_revoked(db, table, entity_id):
+        return db.execute(
+            f"""SELECT 1 FROM {table} WHERE tenant_id=? AND id=?
+                AND registration_revoked_at IS NOT NULL""",
+            (TENANT_ID, entity_id)).fetchone() is not None
+
+    def run_root_revocation(db, actor, root_id, layer, reason):
+        root = get(db, "master_source_registry", root_id, lock=True)
+        if root["status"] != "ACTIVE":
+            conflict("E-TRANSITION: REVOKED 化できるのは ACTIVE のみです")
+        job = db.execute(
+            """SELECT requested_by FROM onboarding_import_jobs
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, root["job_id"])).fetchone()
+        if job is not None and actor.user_id == job["requested_by"]:
+            conflict("E-REVOCATION-APPROVER: approver must differ from registrar")
+        prerequisites = {"layer": layer}
+        if layer == "ENTITY":
+            entity_type = root["target_entity_type"]
+            table = REVOCATION_ENTITY_TABLES.get(entity_type)
+            if table is None:
+                invalid("target_entity_type が正しくありません")
+            entity_id = root["target_entity_id"]
+            entity = get(db, table, entity_id, lock=True)
+            checked = []
+            blockers = []
+            for ref_table, column in REVOCATION_REFERENCES[entity_type]:
+                if not table_exists(db, ref_table):
+                    continue
+                kind = f"{ref_table}.{column}"
+                checked.append(kind)
+                count = db.execute(
+                    f"""SELECT COUNT(*) AS n FROM {ref_table}
+                        WHERE tenant_id=? AND {column}=?""",
+                    (TENANT_ID, entity_id)).fetchone()["n"]
+                if count:
+                    blockers.append(kind)
+            if blockers:
+                conflict("E-REVOCATION-REFERENCED: use the formal correction "
+                         "or domain path for " + ", ".join(blockers))
+            update(db, actor, table, entity, {
+                "registration_revoked_at": datetime.utcnow(),
+                "registration_revoked_by": actor.user_id,
+                "registration_revoked_reason": reason,
+            })
+            prerequisites.update(entity_type=entity_type, entity_id=entity_id,
+                                 references_checked=checked)
+        update(db, actor, "master_source_registry", root, {"status": "REVOKED"})
+        record_procedure_completion(
+            db, actor, "REGISTRATION_REVOCATION", root["source_identity_key"],
+            root["job_id"], None, prerequisites)
+        audit106(db, actor, "g106.registry.revoke", "master_source_registry",
+                 root_id, ref=layer, note=reason)
+        return present(get(db, "master_source_registry", root_id))
+
     @router.post("/registry/roots/{root_id}/revoke",
                  dependencies=[Depends(executive)])
-    def revoke_root(root_id: int, actor=Depends(require_actor)):
-        def operation(db):
-            root = get(db, "master_source_registry", root_id, lock=True)
-            if root["status"] != "ACTIVE":
-                conflict("E-TRANSITION: REVOKED 化できるのは ACTIVE のみです")
-            update(db, actor, "master_source_registry", root,
-                   {"status": "REVOKED"})
-            audit106(db, actor, "g106.registry.revoke",
-                     "master_source_registry", root_id)
-            return present(get(db, "master_source_registry", root_id))
-        return write(operation)
+    def revoke_root(root_id: int, payload: dict | None = None,
+                    actor=Depends(require_actor)):
+        values = body_of(payload if payload is not None else {}, ("reason", "layer"))
+        layer = values.get("layer", "MAPPING")
+        if layer not in ("MAPPING", "ENTITY"):
+            invalid("layer が正しくありません")
+        reason = _check_str(values.get("reason"), "reason", 255,
+                            required=layer == "ENTITY")
+        return write(lambda db: run_root_revocation(db, actor, root_id, layer, reason))
+
+    @router.post("/registry/roots/{root_id}/revoke-entity",
+                 dependencies=[Depends(executive)])
+    def revoke_entity(root_id: int, payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("reason",), required=("reason",))
+        reason = _check_str(values["reason"], "reason", 255)
+        return write(lambda db: run_root_revocation(db, actor, root_id, "ENTITY", reason))
 
     # -- B2: file intake, normalisation, validation, posting support --
     # (spec sections 3 / 4 / 5; see the B2 build brief)
@@ -1497,26 +1634,22 @@ def register_g106_routes(app, connect, require_actor, audit,
                 """SELECT id FROM buildings
                    WHERE tenant_id=? AND building_code=?""",
                 (TENANT_ID, code)).fetchone()
-            return ("BUILDING", row["id"]) if row else None
-        if category == "PARTY":
+        elif category == "PARTY":
             row = db.execute(
                 """SELECT id FROM parties
                    WHERE tenant_id=? AND party_code=?""",
                 (TENANT_ID, code)).fetchone()
-            return ("PARTY", row["id"]) if row else None
-        if category == "MGMT_CONTRACT":
+        elif category == "MGMT_CONTRACT":
             row = db.execute(
                 """SELECT id FROM management_contracts
                    WHERE tenant_id=? AND contract_code=?""",
                 (TENANT_ID, code)).fetchone()
-            return ("MGMT_CONTRACT", row["id"]) if row else None
-        if category == "LEASE":
+        elif category == "LEASE":
             row = db.execute(
                 """SELECT id FROM leases
                    WHERE tenant_id=? AND lease_code=?""",
                 (TENANT_ID, code)).fetchone()
-            return ("LEASE", row["id"]) if row else None
-        if category == "UNIT":
+        elif category == "UNIT":
             building_code, _, unit_number = str(code).partition(":")
             row = db.execute(
                 """SELECT u.id AS id FROM units u
@@ -1525,8 +1658,14 @@ def register_g106_routes(app, connect, require_actor, audit,
                    WHERE u.tenant_id=? AND b.building_code=?
                      AND u.unit_number=?""",
                 (TENANT_ID, building_code, unit_number)).fetchone()
-            return ("UNIT", row["id"]) if row else None
-        return None
+        else:
+            return None
+        if row is None:
+            return None
+        # Native code resolution is an import eligibility boundary.
+        if entity_revoked(db, REVOCATION_ENTITY_TABLES[category], row["id"]):
+            conflict(f"E-REVOKED-ENTITY: {category} {code}")
+        return category, row["id"]
 
     def resolve_ref_entity(db, job, category, key):
         """Resolve a reference used inside a job (a source record key
@@ -4425,8 +4564,14 @@ def register_g106_routes(app, connect, require_actor, audit,
             return account
 
         def _revalidate_destination(row, payload):
-            payee = resolve_ref_entity(db, job, "PARTY",
-                                       payload.get("payee_key"))
+            try:
+                payee = resolve_ref_entity(db, job, "PARTY",
+                                           payload.get("payee_key"))
+            except HTTPException as error:
+                if not str(error.detail).startswith("E-REVOKED-ENTITY"):
+                    raise
+                raise _PostingFailure(
+                    "E-REVALIDATION", row["id"], "Revoked payee") from error
             dest = find_destination(
                 db, payee[1] if payee else None,
                 payload.get("destination_version"))
@@ -4436,8 +4581,12 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "提交時再検証に失格しました（目的地版本が确认済・"
                     "現行ではありません）")
             party = db.execute(
-                "SELECT status FROM parties WHERE tenant_id=? AND id=?",
+                """SELECT status, registration_revoked_at FROM parties
+                   WHERE tenant_id=? AND id=?""",
                 (TENANT_ID, payee[1])).fetchone()
+            # Recheck payees resolved through an existing source mapping.
+            if party is not None and party["registration_revoked_at"] is not None:
+                raise _PostingFailure("E-REVALIDATION", row["id"], "Revoked payee")
             if party is None or party["status"] != "ACTIVE":
                 raise _PostingFailure(
                     "E-REVALIDATION", row["id"],
@@ -5120,6 +5269,327 @@ def register_g106_routes(app, connect, require_actor, audit,
         raise _PostingFailure(
             "E-POST-TARGET", row["id"],
             f"object_category {category} の OPENING 落位は未対応です")
+
+    # -- OPENING correction and reversal (spec 9.4 / 9.6) -----------------
+    def opening_batch_job(db, batch):
+        prefix = "OPN-"
+        if not batch["batch_code"].startswith(prefix):
+            return None
+        return db.execute(
+            """SELECT * FROM onboarding_import_jobs
+               WHERE tenant_id=? AND track='OPENING' AND job_code=?
+               FOR UPDATE""",
+            (TENANT_ID, batch["batch_code"][len(prefix):])).fetchone()
+
+    def append_opening_correction(db, actor, root, seq, suffix, payload,
+                                  source_amount, posted_amount):
+        values = {key: root[key] for key in (
+            "batch_id", "source_system", "source_namespace",
+            "source_record_key", "object_category",
+        )}
+        # The generated root_identity_key remains NULL on CORRECTION items.
+        values.update({
+            "item_role": "CORRECTION", "root_item_id": root["id"],
+            "correction_seq": seq, "result": "POSTED",
+            "source_identity_key": f"{root['source_identity_key']}:{suffix}:{seq}",
+            "source_amount": source_amount, "posted_amount": posted_amount,
+            "source_payload": _canonical(payload),
+            "source_payload_hash": _payload_hash(payload),
+        })
+        return insert(db, actor, "migration_batch_items", values)
+
+    def latest_opening_correction(db, root):
+        return db.execute(
+            """SELECT correction_seq, posted_amount FROM migration_batch_items
+               WHERE tenant_id=? AND root_item_id=?
+               ORDER BY correction_seq DESC LIMIT 1""",
+            (TENANT_ID, root["id"])).fetchone()
+
+    def posted_item_amount(item):
+        return int(item["source_amount"] if item["posted_amount"] is None
+                   else item["posted_amount"])
+
+    def adjust_opening_ledger(db, actor, batch, entry, group, source_type,
+                              source_id, reason, *, corrected_amount=None):
+        reversing = corrected_amount is None
+        direction = entry["direction"]
+        if reversing:
+            direction = "OUT" if direction == "IN" else "IN"
+        amount = int(entry["amount"]) if reversing else corrected_amount
+        account = get(db, "fund_accounts", entry["fund_account_id"], lock=True)
+        insert(db, actor, "fund_ledger_entries", {
+            "entry_code": f"L-{uuid.uuid4().hex}",
+            "transaction_group_id": group,
+            "fund_account_id": entry["fund_account_id"],
+            "management_contract_id": entry["management_contract_id"],
+            "fund_category": entry["fund_category"],
+            "entry_type": "REVERSAL" if reversing else entry["entry_type"],
+            "direction": direction, "amount": amount,
+            "posting_date": batch["first_open_month"],
+            "accounting_month": batch["first_open_month"],
+            "source_type": source_type, "source_id": source_id,
+            "reversal_of_id": entry["id"] if reversing else None,
+            "reason": reason, "migration_batch_id": batch["id"],
+        })
+        signed = amount if direction == "IN" else -amount
+        update(db, actor, "fund_accounts", account, {
+            "balance_amount": int(account["balance_amount"] or 0) + signed,
+        })
+
+    def reassign_opening_allocation(db, actor, batch_id, values):
+        allocation = get(db, "opening_allocations", values["allocation_id"],
+                         lock=True)
+        segment = get(db, "opening_fund_segments", allocation["segment_id"],
+                      lock=True)
+        entry = get(db, "fund_ledger_entries", segment["fund_entry_id"])
+        if allocation["status"] != "ACTIVE" or entry["migration_batch_id"] != batch_id:
+            conflict("E-CORRECTION-ALLOCATION: an active allocation in this batch is required")
+        ref_type, ref_id = values["new_ref_object_type"], values["new_ref_object_id"]
+        update(db, actor, "opening_allocations", allocation, {"status": "RELEASED"})
+        # The new allocation ID advances the reconciliation fact version.
+        new_id = insert(db, actor, "opening_allocations", {
+            "segment_id": segment["id"], "amount": allocation["amount"],
+            "ref_object_type": ref_type, "ref_object_id": ref_id, "status": "ACTIVE",
+        })
+        return {
+            "allocation_id": allocation["id"],
+            "from": {"type": allocation["ref_object_type"], "id": allocation["ref_object_id"]},
+            "to": {"type": ref_type, "id": ref_id},
+            "new_allocation_id": new_id,
+        }
+
+    # Section 9.4 is the formal path for correcting a single item.
+    @router.post("/opening-corrections", dependencies=[Depends(executive)])
+    def correct_opening(payload: dict, actor=Depends(require_actor)):
+        required = ("batch_id", "root_item_id", "corrected_amount", "reason")
+        values = body_of(payload, (*required, "reassign"), required=required)
+        batch_id, root_id = values["batch_id"], values["root_item_id"]
+        amount = values["corrected_amount"]
+        reason = _check_str(values["reason"], "reason", 65535)
+        if not all(_is_int(value) and value > 0 for value in (batch_id, root_id)):
+            invalid("batch_id / root_item_id が正しくありません")
+        if not _is_int(amount) or not 0 <= amount <= 2**63 - 1:
+            invalid("corrected_amount が正しくありません")
+        reassign = values.get("reassign")
+        if reassign is not None:
+            fields = ("allocation_id", "new_ref_object_type", "new_ref_object_id")
+            reassign = body_of(reassign, fields, required=fields)
+            if reassign["new_ref_object_type"] not in (
+                    "deposit", "reservation", "obligation", "payment"):
+                invalid("new_ref_object_type が正しくありません")
+            if not all(_is_int(reassign[key]) and reassign[key] > 0
+                       for key in ("allocation_id", "new_ref_object_id")):
+                invalid("allocation_id / new_ref_object_id が正しくありません")
+
+        def operation(db):
+            batch = get(db, "migration_batches", batch_id, lock=True)
+            if batch["status"] not in ("POSTED", "RECONCILED") \
+                    or not batch["batch_code"].startswith("OPN-"):
+                conflict("E-CORRECTION-STATE: a posted or reconciled OPENING batch is required")
+            root = get(db, "migration_batch_items", root_id, lock=True)
+            if (root["batch_id"], root["item_role"], root["result"]) != (
+                    batch_id, "ROOT", "POSTED"):
+                conflict("E-CORRECTION-STATE: a posted root of this batch is required")
+            job = opening_batch_job(db, batch)
+            if job is not None and actor.user_id == job["requested_by"]:
+                conflict("E-CORRECTION-APPROVER: approver must differ from registrar")
+            latest = latest_opening_correction(db, root)
+            before = posted_item_amount(root) if latest is None else int(latest["posted_amount"])
+            seq = 1 if latest is None else latest["correction_seq"] + 1
+            root_payload = _loads(root["source_payload"])
+            correction_payload = dict(root_payload) if isinstance(root_payload, dict) else {}
+            correction_payload.update(before_amount=before, after_amount=amount,
+                                      reason=reason, kind="CORRECTION")
+            if reassign is not None:
+                correction_payload["allocation_reassign"] = reassign_opening_allocation(
+                    db, actor, batch_id, reassign)
+            correction_id = append_opening_correction(
+                db, actor, root, seq, "CORR", correction_payload, amount - before, amount)
+
+            entries = db.execute(
+                """SELECT e.*,
+                          EXISTS(SELECT 1 FROM fund_ledger_entries r
+                                 WHERE r.tenant_id=e.tenant_id
+                                   AND r.reversal_of_id=e.id) AS already_reversed
+                   FROM fund_ledger_entries e
+                   WHERE e.tenant_id=? AND e.migration_batch_id=?
+                     AND e.reversal_of_id IS NULL AND e.entry_type<>'REVERSAL'
+                     AND (e.source_id=? OR e.source_id IN (
+                         SELECT id FROM migration_batch_items
+                         WHERE tenant_id=? AND root_item_id=?))
+                   ORDER BY e.fund_account_id, e.id FOR UPDATE""",
+                (TENANT_ID, batch_id, root_id, TENANT_ID, root_id)).fetchall()
+            group = f"g106-correction:{batch_id}:{root_id}:{seq}"
+            active = [entry for entry in entries if not entry["already_reversed"]]
+            for entry in active:
+                adjust_opening_ledger(db, actor, batch, entry, group,
+                                      "CORRECTION", correction_id, reason)
+            if amount > 0 and root["object_category"] == "OPENING_BALANCE":
+                # A correction to zero leaves the original basis available for re-landing.
+                templates = active or [entry for entry in entries if entry["source_id"] == root_id]
+                for entry in templates:
+                    adjust_opening_ledger(db, actor, batch, entry, group,
+                                          "CORRECTION", correction_id, reason,
+                                          corrected_amount=amount)
+            audit106(db, actor, "g106.opening.correction",
+                     "migration_batch_items", correction_id, ref=str(root_id), note=reason)
+            return {
+                "item": present(get(db, "migration_batch_items", correction_id)),
+                "before_amount": before, "after_amount": amount,
+            }
+        return write(operation)
+
+    def opening_reversal_dependencies(db, batch_id):
+        # All joins are tenant-scoped, including nullable batch IDs on
+        # downstream ledger entries. A NULL batch is outside this batch.
+        return db.execute(
+            """SELECT COALESCE(i.root_item_id, i.id) AS item_id,
+                      'DOWNSTREAM_REVERSAL' AS kind, r.id AS detail
+               FROM fund_ledger_entries e
+               JOIN fund_ledger_entries r
+                 ON r.tenant_id=e.tenant_id AND r.reversal_of_id=e.id
+               LEFT JOIN migration_batch_items i
+                 ON i.tenant_id=e.tenant_id AND i.batch_id=e.migration_batch_id
+                 AND i.id=e.source_id
+               WHERE e.tenant_id=? AND e.migration_batch_id=?
+                 AND (r.migration_batch_id IS NULL OR r.migration_batch_id<>?)
+               UNION ALL
+               SELECT i.id, 'PAYMENT_ALLOCATED', a.id
+               FROM migration_batch_items i
+               JOIN payment_allocations a
+                 ON a.tenant_id=i.tenant_id AND a.payment_id=i.target_entity_id
+               WHERE i.tenant_id=? AND i.batch_id=? AND i.item_role='ROOT'
+                 AND i.result='POSTED' AND i.target_entity_type='payments'
+               UNION ALL
+               SELECT i.id, 'EXECUTION_BLOCK', b.id
+               FROM migration_batch_items i
+               JOIN owner_settlements s
+                 ON s.tenant_id=i.tenant_id AND s.id=i.target_entity_id
+               JOIN remittance_obligations o
+                 ON o.tenant_id=s.tenant_id AND o.settlement_id=s.id
+                 AND o.migration_batch_id=i.batch_id
+               JOIN execution_blocks b
+                 ON b.tenant_id=o.tenant_id AND b.obligation_id=o.id
+               WHERE i.tenant_id=? AND i.batch_id=? AND i.item_role='ROOT'
+                 AND i.result='POSTED' AND i.target_entity_type='owner_settlements'
+                 AND b.status='ACTIVE'
+                 AND EXISTS (SELECT 1 FROM payments p
+                             WHERE p.tenant_id=s.tenant_id
+                               AND p.management_contract_id=s.management_contract_id)
+               ORDER BY item_id, kind, detail""",
+            (TENANT_ID, batch_id, batch_id,
+             TENANT_ID, batch_id, TENANT_ID, batch_id)).fetchall()
+
+    @router.post("/opening-batches/{batch_id}/reverse",
+                 dependencies=[Depends(executive)])
+    def reverse_opening_batch(batch_id: int, payload: dict,
+                              actor=Depends(require_actor)):
+        values = body_of(payload, ("reason",), required=("reason",))
+        reason = _check_str(values["reason"], "reason", 120)
+
+        def operation(db):
+            batch = get(db, "migration_batches", batch_id, lock=True)
+            if batch["status"] not in ("POSTED", "RECONCILED") \
+                    or not batch["batch_code"].startswith("OPN-"):
+                conflict("E-REVERSAL-STATE: a posted or reconciled OPENING batch is required")
+            job = opening_batch_job(db, batch)
+            if job is not None and actor.user_id == job["requested_by"]:
+                conflict("E-REVERSAL-APPROVER: approver must differ from registrar")
+
+            roots = db.execute(
+                """SELECT * FROM migration_batch_items WHERE tenant_id=? AND batch_id=?
+                   AND item_role='ROOT' AND result='POSTED' ORDER BY id FOR UPDATE""",
+                (TENANT_ID, batch_id)).fetchall()
+            items = db.execute(
+                """SELECT id, root_item_id FROM migration_batch_items
+                   WHERE tenant_id=? AND batch_id=?""",
+                (TENANT_ID, batch_id)).fetchall()
+            root_by_source = {item["id"]: item["root_item_id"] or item["id"] for item in items}
+            entries = db.execute(
+                """SELECT * FROM fund_ledger_entries WHERE tenant_id=? AND migration_batch_id=?
+                   ORDER BY fund_account_id, id FOR UPDATE""",
+                (TENANT_ID, batch_id)).fetchall()
+            root_by_entry = {entry["id"]: root_by_source.get(entry["source_id"])
+                             for entry in entries}
+            segments = db.execute(
+                """SELECT s.* FROM opening_fund_segments s
+                   JOIN fund_ledger_entries e ON e.tenant_id=s.tenant_id
+                     AND e.id=s.fund_entry_id
+                   WHERE e.tenant_id=? AND e.migration_batch_id=?
+                   ORDER BY s.id FOR UPDATE""",
+                (TENANT_ID, batch_id)).fetchall()
+            root_by_segment = {s["id"]: root_by_entry[s["fund_entry_id"]] for s in segments}
+            allocations = db.execute(
+                """SELECT a.* FROM opening_allocations a
+                   JOIN opening_fund_segments s ON s.tenant_id=a.tenant_id
+                     AND s.id=a.segment_id
+                   JOIN fund_ledger_entries e ON e.tenant_id=s.tenant_id
+                     AND e.id=s.fund_entry_id
+                   WHERE e.tenant_id=? AND e.migration_batch_id=?
+                   ORDER BY a.id FOR UPDATE""",
+                (TENANT_ID, batch_id)).fetchall()
+            for root in roots:
+                if root["target_entity_type"] == "payments":
+                    get(db, "payments", root["target_entity_id"], lock=True)
+            blockers = list(opening_reversal_dependencies(db, batch_id))
+            for segment in segments:
+                if segment["status"] != "ACTIVE":
+                    blockers.append({"item_id": root_by_segment[segment["id"]],
+                                     "kind": "SEGMENT_INACTIVE", "detail": segment["id"]})
+            for allocation in allocations:
+                if allocation["status"] != "ACTIVE":
+                    blockers.append({"item_id": root_by_segment[allocation["segment_id"]],
+                                     "kind": "ALLOCATION_INACTIVE", "detail": allocation["id"]})
+            if blockers:
+                # This audit is the connection record until B6 operation_cases.
+                audit106(db, actor, "g106.opening.reversal_blocked",
+                         "migration_batches", batch_id, result="BLOCKED", note=blockers)
+                return {"blockers": blockers}
+
+            reversal_ids = {}
+            for root in roots:
+                latest = latest_opening_correction(db, root)
+                seq = 1 if latest is None else latest["correction_seq"] + 1
+                reversal_ids[root["id"]] = append_opening_correction(
+                    db, actor, root, seq, "REV",
+                    {"kind": "BATCH_REVERSAL", "reason": reason},
+                    -int(root["source_amount"]), -posted_item_amount(root))
+            reversed_entries = {entry["reversal_of_id"] for entry in entries
+                                if entry["reversal_of_id"] is not None}
+            for entry in entries:
+                if (entry["id"] in reversed_entries or entry["reversal_of_id"] is not None
+                        or entry["entry_type"] == "REVERSAL"):
+                    continue
+                adjust_opening_ledger(
+                    db, actor, batch, entry, f"g106-reversal:{batch_id}",
+                    "BATCH_REVERSAL",
+                    reversal_ids.get(root_by_entry[entry["id"]], batch_id), reason)
+            for allocation in allocations:
+                update(db, actor, "opening_allocations", allocation, {"status": "RELEASED"})
+            for segment in segments:
+                update(db, actor, "opening_fund_segments", segment, {"status": "RELEASED"})
+            for root in roots:
+                update(db, actor, "migration_batch_items", root, {
+                    "result": "REVERSED", "correction_item_id": reversal_ids[root["id"]],
+                })
+            update(db, actor, "migration_batches", batch, {
+                "status": "REVERSED", "reversed_by": actor.user_id,
+                "reversal_approval_ref": reason,
+            })
+            record_procedure_completion(
+                db, actor, "BATCH_REVERSAL", str(batch_id),
+                job["id"] if job is not None else None, batch_id,
+                {"blockers": 0, "items": len(roots)})
+            if job is not None and job["status"] in ("POSTED", "RECONCILED", "CLOSED"):
+                transition_job(db, actor, job, "REVERSED")
+            audit106(db, actor, "g106.opening.batch_reversed",
+                     "migration_batches", batch_id, note=reason)
+            return {"batch": present(get(db, "migration_batches", batch_id))}
+
+        outcome = write(operation)
+        if "blockers" in outcome:
+            conflict("E-REVERSAL-DEPENDENCY: " + _canonical(outcome["blockers"]))
+        return outcome
 
     # -- posting (spec 2.3 / 2.5, MASTER track) ------------------------------
     @router.post("/jobs/{job_id}/execute-posting",
@@ -6503,12 +6973,30 @@ def register_g106_routes(app, connect, require_actor, audit,
 
         def operation(db):
             unit = db.execute(
-                "SELECT id FROM units WHERE tenant_id=? AND id=?",
+                "SELECT id, owner_party_id FROM units WHERE tenant_id=? AND id=?",
                 (TENANT_ID, values["unit_id"])).fetchone()
             if unit is None:
                 raise HTTPException(404, "対象データが見つかりません")
             violations = share_gate_violations(
                 db, TENANT_ID, values["unit_id"], start, end)
+            # A revoked unit or holder blocks the share gate for this period.
+            revoked_parties = db.execute(
+                """SELECT DISTINCT p.id FROM ownership_shares s
+                   JOIN parties p ON p.tenant_id=s.tenant_id AND p.id=s.party_id
+                   WHERE s.tenant_id=? AND s.unit_id=?
+                     AND p.registration_revoked_at IS NOT NULL
+                     AND (s.valid_to IS NULL OR s.valid_to>?)
+                     AND (? IS NULL OR s.valid_from<=?)
+                   ORDER BY p.id""",
+                (TENANT_ID, values["unit_id"], start, end, end)).fetchall()
+            revoked_party_ids = {row["id"] for row in revoked_parties}
+            owner_id = unit["owner_party_id"]
+            if owner_id is not None and entity_revoked(db, "parties", owner_id):
+                revoked_party_ids.add(owner_id)
+            if entity_revoked(db, "units", values["unit_id"]) or revoked_party_ids:
+                violations.append({"reason": "E-REVOKED-ENTITY",
+                                   "unit_id": values["unit_id"],
+                                   "party_ids": sorted(revoked_party_ids)})
             return {"allowed": not violations, "violations": violations}
         return write(operation)
 
