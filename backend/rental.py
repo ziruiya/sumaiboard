@@ -1947,6 +1947,27 @@ TABLE_DEFINITIONS = {
         disposition_record JSON NULL, archived_at DATETIME(6) NOT NULL,
         UNIQUE (tenant_id, job_id, file_seq, sheet_kind, row_no)
     """,
+    # G1-06 B3 (spec 6.3 / M-032): migration obligation notes. The
+    # note is the evidence / tracking layer only; the formal record
+    # lives in the owning frozen domain and holds this note's id.
+    "migration_obligation_notes": """
+        target_type VARCHAR(24) NOT NULL, target_id BIGINT NOT NULL,
+        obligation_type VARCHAR(48) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        evidence_ref VARCHAR(255) NULL, due_date DATE NULL,
+        assignee_user_id INT NULL,
+        domain_record_type VARCHAR(32) NULL, domain_record_id BIGINT NULL,
+        job_id BIGINT NOT NULL, staging_row_id BIGINT NULL,
+        closed_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, staging_row_id),
+        CONSTRAINT ck_mon_target CHECK
+            (target_type IN ('MGMT_CONTRACT','LEASE')),
+        CONSTRAINT ck_mon_status CHECK
+            (status IN ('DONE','PENDING','UNKNOWN')),
+        CONSTRAINT ck_mon_domain CHECK
+            (domain_record_type IS NULL OR domain_record_type IN
+             ('DOCUMENT_INSTANCE','RENEWAL_CASE','TERMINATION_CASE'))
+    """,
     "import_templates": """
         template_code VARCHAR(32) NOT NULL, template_version VARCHAR(32) NOT NULL,
         eligibility VARCHAR(16) NOT NULL DEFAULT 'ELIGIBLE',
@@ -1968,6 +1989,11 @@ RELATIONSHIPS = {
         "job_id": "onboarding_import_jobs",
     },
     "posting_receipts": {"job_id": "onboarding_import_jobs"},
+    "migration_obligation_notes": {
+        "job_id": "onboarding_import_jobs",
+        "staging_row_id": "import_staging_rows",
+        "assignee_user_id": "users",
+    },
     "import_evidence_archive": {"job_id": "onboarding_import_jobs"},
 
     "lifecycle_events": {"evidence_file_id": "stored_files"},
@@ -5954,6 +5980,84 @@ def verify_g106_b2_schema(db):
     return True
 
 
+G106_B3_NEW_TABLES = (
+    "migration_obligation_notes",
+)
+
+G106_B3_COLUMN_SPECS = (
+    ("migration_obligation_notes", "target_type", "varchar(24)", "NO"),
+    ("migration_obligation_notes", "target_id", "bigint", "NO"),
+    ("migration_obligation_notes", "obligation_type", "varchar(48)", "NO"),
+    ("migration_obligation_notes", "status", "varchar(16)", "NO"),
+    ("migration_obligation_notes", "evidence_ref", "varchar(255)", "YES"),
+    ("migration_obligation_notes", "due_date", "date", "YES"),
+    ("migration_obligation_notes", "assignee_user_id", "int", "YES"),
+    ("migration_obligation_notes", "domain_record_type", "varchar(32)", "YES"),
+    ("migration_obligation_notes", "domain_record_id", "bigint", "YES"),
+    ("migration_obligation_notes", "job_id", "bigint", "NO"),
+    ("migration_obligation_notes", "staging_row_id", "bigint", "YES"),
+    ("migration_obligation_notes", "closed_at", "datetime(6)", "YES"),
+    ("management_contracts", "remittance_destination_id", "bigint", "YES"),
+    ("document_instances", "migration_obligation_note_id", "bigint", "YES"),
+    ("renewal_cases", "migration_obligation_note_id", "bigint", "YES"),
+    ("termination_cases", "migration_obligation_note_id", "bigint", "YES"),
+)
+
+G106_B3_UNIQUES = (
+    ("migration_obligation_notes", ("tenant_id", "staging_row_id")),
+)
+
+G106_B3_NAMED_CHECKS = (
+    ("migration_obligation_notes", "ck_mon_target"),
+    ("migration_obligation_notes", "ck_mon_status"),
+    ("migration_obligation_notes", "ck_mon_domain"),
+)
+
+
+def add_g106_b3_schema(db):
+    """G1-06 B3 migration v29: migration_obligation_notes (spec 6.3
+    / M-032), the management_contracts remittance destination
+    reference column (coordinator pre-ruling 1: guarded add, existing
+    rows stay NULL) and the M-032 carry-over key column on the three
+    domain record tables (pre-ruling 2). Additive only."""
+    for table in G106_B3_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g102_add_column(db, "management_contracts",
+                     "remittance_destination_id",
+                     "remittance_destination_id BIGINT NULL")
+    for table in ("document_instances", "renewal_cases",
+                  "termination_cases"):
+        _g102_add_column(db, table, "migration_obligation_note_id",
+                         "migration_obligation_note_id BIGINT NULL")
+
+
+def verify_g106_b3_schema(db):
+    """Startup gate for the G1-06 B3 v29 objects (same discipline as
+    the B1 / B2 gates)."""
+    prefix = "G1-06 B3 migration v29 blocked: "
+    missing = []
+    for table in G106_B3_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B3_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B3_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B3_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -5987,7 +6091,8 @@ def ensure_rental_schema(db):
                              (25, add_g105_b6_schema),
                              (26, add_g105_final_schema),
                              (27, add_g106_b1_schema),
-                             (28, add_g106_b2_schema)):
+                             (28, add_g106_b2_schema),
+                             (29, add_g106_b3_schema)):
         if version in applied:
             continue
         if migrate:
@@ -6027,6 +6132,7 @@ def ensure_rental_schema(db):
     verify_g105_final_schema(db)
     verify_g106_b1_schema(db)
     verify_g106_b2_schema(db)
+    verify_g106_b3_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)

@@ -508,9 +508,12 @@ m5_job = mk_job()
 status, body = upload(manager, m5_job, "m5.csv",
                       make_csv(M1_HEADER, [m1_row("K-M5", "B-M5")]),
                       manifest=manifest_for("M5"))
-check("template: whitelisted but unsupported M5 -> E-TEMPLATE refusal",
-      status == 200 and body.get("accepted") is False
-      and body.get("error_code") == "E-TEMPLATE", f"{status} {body}")
+# B3 supersession: M5 became a supported kind in G1-06 B3 (spec
+# section 6), so the B2-era refusal premise no longer holds; the
+# check now asserts the supported behaviour instead (count kept).
+check("template: M5 supported since B3 -> CSV accepted and parsed",
+      status == 200 and body.get("error_code") is None
+      and body.get("rows_created") == 1, f"{status} {body}")
 
 # =====================================================================
 # Mapping profiles
