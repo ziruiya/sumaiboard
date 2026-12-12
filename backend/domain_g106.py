@@ -66,6 +66,43 @@ E-JOB-OPENING-DATES, E-TRANSITION, E-POST-DIRECT, E-POST-VIA-EXECUTE,
 E-POST-STATE, E-POST-SCOPE, E-POST-TARGET, E-APPROVAL-EXPIRED,
 E-NOT-EXPIRED, E-DUP-ROOT, E-FENCED, E-EXEC-RUNNING,
 E-REVERSAL-GUARD.
+
+B3 batch (spec section 6, coordinator pre-rulings in the build brief
+section 4): M5 management contracts and M6 leases (with contract_units
+and lease_parties children) become parseable categories
+MGMT_CONTRACT / CONTRACT_UNIT / LEASE / LEASE_PARTY on the same intake
+machinery. Established states are reachable only through this posting
+path (the section 6.3 migration entry): the whitelists are
+MGMT_CONTRACT {ACTIVE, ENDED} and LEASE {SIGNED, OCCUPIED,
+TERMINATION_PENDING, ENDED}; DRAFT and any other stated state are
+rejected, a missing state is HELD (never inferred). Every M5 / M6 row
+must carry a source evidence reference and a migration baseline date;
+a missing one is HELD. Posting is aggregate-atomic (spec 2.6): a
+HELD / REJECTED mandatory child holds the whole aggregate, a rejected
+parent posts no children. Contract rows run the section 5.3 share gate
+at validation and again inside the posting transaction over the
+merged newest state (O-B2-1), together with the M-026 coverage
+uniqueness and party-standing re-checks. Terms V1 is generated
+atomically with the contract (source MIGRATION, effective_from = the
+migration baseline date). lease_parties rows are registered as
+LEASE_PARTY roots whose identity key is the parent lease root key
+plus the derived child identifier (role + party source key +
+valid_from, spec 3.5); contract_units carry no root and belong to the
+parent contract's root. Lease mirrors are derived from the current
+lease_parties rows; a source mirror value that disagrees makes the
+lease row HELD (the derived value wins, the source value stays as
+evidence in staging / registry payloads). Migration obligations
+(M-032) are recorded in migration_obligation_notes in the same
+transaction; PENDING / UNKNOWN obligations also create the owning
+frozen domain's formal record in its earliest state (document
+DRAFT / renewal case OPEN / termination case OPEN) holding the note
+id, DONE obligations are evidence only. A note closes only when its
+domain record reaches its completion state
+(try_close_obligation_notes). Self-assigned B3 codes:
+E-SHARE-GATE, E-LEASE-PARTY, W-MIGRATION-STATE-UNKNOWN,
+W-MIGRATION-EVIDENCE, W-REF-UNRESOLVED, W-ASSIGNEE-UNRESOLVED,
+W-FEE-PLAN-UNRESOLVED, W-DESTINATION-UNREGISTERED,
+W-DESTINATION-UNCONFIRMED, W-SHARE-GATE-CHANGED.
 """
 
 import csv
@@ -984,7 +1021,8 @@ def register_g106_routes(app, connect, require_actor, audit,
             return None
         rest = value[len(NATIVE_PREFIX):]
         category, _, code = rest.partition(":")
-        if category not in ("BUILDING", "PARTY", "UNIT", "SHARE") \
+        if category not in ("BUILDING", "PARTY", "UNIT", "SHARE",
+                            "MGMT_CONTRACT", "LEASE") \
                 or not code:
             return None
         return category, code
@@ -1002,6 +1040,18 @@ def register_g106_routes(app, connect, require_actor, audit,
                    WHERE tenant_id=? AND party_code=?""",
                 (TENANT_ID, code)).fetchone()
             return ("PARTY", row["id"]) if row else None
+        if category == "MGMT_CONTRACT":
+            row = db.execute(
+                """SELECT id FROM management_contracts
+                   WHERE tenant_id=? AND contract_code=?""",
+                (TENANT_ID, code)).fetchone()
+            return ("MGMT_CONTRACT", row["id"]) if row else None
+        if category == "LEASE":
+            row = db.execute(
+                """SELECT id FROM leases
+                   WHERE tenant_id=? AND lease_code=?""",
+                (TENANT_ID, code)).fetchone()
+            return ("LEASE", row["id"]) if row else None
         if category == "UNIT":
             building_code, _, unit_number = str(code).partition(":")
             row = db.execute(
@@ -1157,6 +1207,19 @@ def register_g106_routes(app, connect, require_actor, audit,
                 return code, None
         return None, "E-DOMAIN"
 
+    def norm_bool(value):
+        if value is None or value == "":
+            return None, None
+        if value is True or value == 1 or (
+                isinstance(value, str)
+                and value.strip().upper() in ("TRUE", "1", "YES")):
+            return 1, None
+        if value is False or value == 0 or (
+                isinstance(value, str)
+                and value.strip().upper() in ("FALSE", "0", "NO")):
+            return 0, None
+        return None, "E-TYPE"
+
     def norm_phone(value):
         if value is None:
             return None, None
@@ -1233,6 +1296,95 @@ def register_g106_routes(app, connect, require_actor, audit,
             "acquisition_reason": ("enum:acquisition_reason", True, True),
             "notes": ("str", False, False),
         },
+        # Spec 6.1 (M5). Fields whose absence is a HELD condition
+        # rather than a hard required error (destination, assignee,
+        # migration evidence / baseline, status) are declared
+        # not-required here and are judged in the B3 validation phase.
+        "MGMT_CONTRACT": {
+            "contract_code": ("str_id", True, True),
+            "owner_key": ("str_id", True, True),
+            "principal_key": ("str_id", True, True),
+            "payee_key": ("str_id", True, True),
+            "destination_version": ("int", False, True),
+            "branch_code": ("str_id", False, True),
+            "acquisition_channel": ("str", True, False),
+            "accepted_date": ("date", True, True),
+            "acquired_date": ("date", False, True),
+            "start_date": ("date", True, True),
+            "end_date": ("date", False, True),
+            "previous_manager_name": ("str", False, False),
+            "assigned_user_key": ("str_id", False, True),
+            "fee_plan_code": ("str_id", True, True),
+            "fee_plan_version": ("int", True, True),
+            "fee_rate_type": ("str", False, False),
+            "fee_rate_value": ("decimal", False, False),
+            "fee_charge_scope": ("str", False, False),
+            "proration_rule": ("str", False, False),
+            "tax_treatment": ("str", False, False),
+            "settlement_cutoff_day": ("int", True, False),
+            "remittance_day": ("int", True, False),
+            "deposit_custodian": ("str", True, False),
+            "status": ("str", False, False),
+            "termination_reason": ("str", False, False),
+            "migration_baseline_date": ("date", False, True),
+            "evidence_ref": ("str", False, False),
+            "obligation_type": ("str", False, False),
+            "obligation_status": ("str", False, False),
+            "obligation_evidence_ref": ("str", False, False),
+            "obligation_due_date": ("date", False, True),
+            "obligation_assignee_key": ("str_id", False, True),
+            "notes": ("str", False, False),
+        },
+        "CONTRACT_UNIT": {
+            "contract_key": ("str_id", True, True),
+            "unit_key": ("str_id", True, True),
+            "valid_from": ("date", True, True),
+            "valid_to": ("date", False, True),
+            "notes": ("str", False, False),
+        },
+        # Spec 6.2 (M6).
+        "LEASE": {
+            "lease_code": ("str_id", True, True),
+            "unit_key": ("str_id", True, True),
+            "tenant_key": ("str_id", True, True),
+            "guarantor_key": ("str_id", False, True),
+            "contract_type": ("str", True, False),
+            "signed_date": ("date", False, True),
+            "start_date": ("date", True, True),
+            "scheduled_end_date": ("date", False, True),
+            "actual_move_in_date": ("date", False, True),
+            "rent_amount": ("money", True, True),
+            "common_fee_amount": ("money", False, True),
+            "deposit_amount": ("money", True, True),
+            "key_money_amount": ("money", False, True),
+            "payment_due_day": ("int", True, False),
+            "proration_rule": ("str", True, False),
+            "external_signature_status": ("str", True, False),
+            "termination_notice_date": ("date", False, True),
+            "scheduled_move_out_date": ("date", False, True),
+            "actual_move_out_date": ("date", False, True),
+            "status": ("str", False, False),
+            "termination_reason": ("str", False, False),
+            "reason_code": ("str_id", False, True),
+            "migration_baseline_date": ("date", False, True),
+            "evidence_ref": ("str", False, False),
+            "obligation_type": ("str", False, False),
+            "obligation_status": ("str", False, False),
+            "obligation_evidence_ref": ("str", False, False),
+            "obligation_due_date": ("date", False, True),
+            "obligation_assignee_key": ("str_id", False, True),
+            "notes": ("str", False, False),
+        },
+        # Spec 6.4 lease_parties child rows.
+        "LEASE_PARTY": {
+            "lease_key": ("str_id", True, True),
+            "party_key": ("str_id", True, True),
+            "party_role": ("str", True, False),
+            "is_primary": ("bool", False, False),
+            "valid_from": ("date", True, True),
+            "valid_to": ("date", False, True),
+            "notes": ("str", False, False),
+        },
     }
 
     STANDARD_COLUMNS = {
@@ -1260,11 +1412,67 @@ def register_g106_routes(app, connect, require_actor, audit,
                "持分分母": "share_denominator", "効力開始日": "valid_from",
                "効力終了日": "valid_to", "取得事由": "acquisition_reason",
                "備考": "notes"},
+        "M5": {"契約キー": "__key__", "契約コード": "contract_code",
+               "所有者キー": "owner_key", "精算主体キー": "principal_key",
+               "送金先当事者キー": "payee_key",
+               "送金目的地バージョン": "destination_version",
+               "営業所コード": "branch_code",
+               "取得経路": "acquisition_channel", "受託日": "accepted_date",
+               "取得日": "acquired_date", "開始日": "start_date",
+               "終了日": "end_date", "前管理会社名": "previous_manager_name",
+               "担当者キー": "assigned_user_key",
+               "料率プランコード": "fee_plan_code",
+               "料率プランバージョン": "fee_plan_version",
+               "料率種別": "fee_rate_type", "料率値": "fee_rate_value",
+               "課金対象範囲": "fee_charge_scope",
+               "日割規則": "proration_rule", "消費税扱い区分": "tax_treatment",
+               "締め日": "settlement_cutoff_day", "送金日": "remittance_day",
+               "敷金保管者": "deposit_custodian", "状態": "status",
+               "終了理由": "termination_reason",
+               "迁移基準日": "migration_baseline_date",
+               "証拠参照": "evidence_ref",
+               "義務種別": "obligation_type", "義務状態": "obligation_status",
+               "義務証拠参照": "obligation_evidence_ref",
+               "義務期限": "obligation_due_date",
+               "義務担当者キー": "obligation_assignee_key",
+               "備考": "notes"},
+        "M5U": {"被覆キー": "__key__", "契約キー": "contract_key",
+                "部屋キー": "unit_key", "効力開始日": "valid_from",
+                "効力終了日": "valid_to", "備考": "notes"},
+        "M6": {"賃貸契約キー": "__key__", "契約コード": "lease_code",
+               "部屋キー": "unit_key", "借主キー": "tenant_key",
+               "保証人キー": "guarantor_key", "契約種別": "contract_type",
+               "署名日": "signed_date", "開始日": "start_date",
+               "予定終了日": "scheduled_end_date",
+               "入居日": "actual_move_in_date", "賃料": "rent_amount",
+               "共益費": "common_fee_amount", "敷金": "deposit_amount",
+               "礼金": "key_money_amount", "支払日": "payment_due_day",
+               "日割規則": "proration_rule",
+               "外部署名状態": "external_signature_status",
+               "解約予告日": "termination_notice_date",
+               "退去予定日": "scheduled_move_out_date",
+               "退去実績日": "actual_move_out_date", "状態": "status",
+               "終了理由": "termination_reason", "事由コード": "reason_code",
+               "迁移基準日": "migration_baseline_date",
+               "証拠参照": "evidence_ref",
+               "義務種別": "obligation_type", "義務状態": "obligation_status",
+               "義務証拠参照": "obligation_evidence_ref",
+               "義務期限": "obligation_due_date",
+               "義務担当者キー": "obligation_assignee_key",
+               "備考": "notes"},
+        "M6P": {"契約当事者キー": "__key__", "賃貸契約キー": "lease_key",
+                "当事者キー": "party_key", "役割": "party_role",
+                "主担当": "is_primary", "効力開始日": "valid_from",
+                "効力終了日": "valid_to", "備考": "notes"},
     }
     KEY_COLUMNS = {"M1": "物件キー", "M3": "当事者キー",
-                   "M2": "部屋キー", "M4": "持分キー"}
+                   "M2": "部屋キー", "M4": "持分キー",
+                   "M5": "契約キー", "M5U": "被覆キー",
+                   "M6": "賃貸契約キー", "M6P": "契約当事者キー"}
     KIND_CATEGORY = {"M1": "BUILDING", "M3": "PARTY",
-                     "M2": "UNIT", "M4": "SHARE"}
+                     "M2": "UNIT", "M4": "SHARE",
+                     "M5": "MGMT_CONTRACT", "M5U": "CONTRACT_UNIT",
+                     "M6": "LEASE", "M6P": "LEASE_PARTY"}
     STATE_COLUMNS = ("管理状態", "占有状態",
                      "management_status", "occupancy_status")
 
@@ -1297,6 +1505,8 @@ def register_g106_routes(app, connect, require_actor, audit,
                 result, error = norm_str_id(value), None
             elif kind == "str":
                 result, error = norm_str(value), None
+            elif kind == "bool":
+                result, error = norm_bool(value)
             elif kind in ("int", "money"):
                 result, error = norm_number(value)
             elif kind == "decimal":
@@ -1357,6 +1567,60 @@ def register_g106_routes(app, connect, require_actor, audit,
                 if amount is not None and amount < 0:
                     errors.append(("E-VALUE", field,
                                    f"{field} は 0 以上です"))
+        if category == "MGMT_CONTRACT":
+            for field in ("settlement_cutoff_day", "remittance_day"):
+                day = normalized.get(field)
+                if day is not None and not (1 <= day <= 28 or day == 31):
+                    errors.append(("E-VALUE", field,
+                                   f"{field} は 1–28 又は 31 です"))
+            custodian = normalized.get("deposit_custodian")
+            if custodian is not None and custodian not in (
+                    "COMPANY", "OWNER", "OTHER"):
+                # Section 6.1: the contract-side domain intersected
+                # with the section 7.3 F4 custodian_type domain
+                # (COMPANY / MANAGER / OWNER / OTHER).
+                errors.append(("E-VALUE", "deposit_custodian",
+                               "敷金保管者の値域が正しくありません"))
+            channel = normalized.get("acquisition_channel")
+            if channel is not None and channel not in (
+                    "OWN_SALE", "OTHER_PURCHASE", "INHERITANCE",
+                    "MANAGEMENT_TRANSFER", "OTHER"):
+                errors.append(("E-VALUE", "acquisition_channel",
+                               "取得経路の値域が正しくありません"))
+            plan_version = normalized.get("fee_plan_version")
+            if plan_version is not None and plan_version <= 0:
+                errors.append(("E-VALUE", "fee_plan_version",
+                               "料率プランバージョンは正数です"))
+        if category == "CONTRACT_UNIT":
+            valid_from = normalized.get("valid_from")
+            valid_to = normalized.get("valid_to")
+            if valid_from and valid_to and valid_to < valid_from:
+                errors.append(("E-VALUE", "valid_to",
+                               "効力終了日は開始日以降です"))
+        if category == "LEASE":
+            for field in ("rent_amount", "common_fee_amount",
+                          "deposit_amount", "key_money_amount"):
+                amount = normalized.get(field)
+                if amount is not None and amount < 0:
+                    errors.append(("E-VALUE", field,
+                                   f"{field} は 0 以上です"))
+            due_day = normalized.get("payment_due_day")
+            if due_day is not None and not (1 <= due_day <= 28
+                                            or due_day == 31):
+                errors.append(("E-VALUE", "payment_due_day",
+                               "支払日は 1–28 又は 31 です"))
+        if category == "LEASE_PARTY":
+            role = normalized.get("party_role")
+            if role is not None and role not in (
+                    "LESSEE", "CO_OCCUPANT", "GUARANTOR",
+                    "EMERGENCY_CONTACT", "CORPORATE_RESIDENT"):
+                errors.append(("E-VALUE", "party_role",
+                               "役割の値域が正しくありません"))
+            valid_from = normalized.get("valid_from")
+            valid_to = normalized.get("valid_to")
+            if valid_from and valid_to and valid_to <= valid_from:
+                errors.append(("E-VALUE", "valid_to",
+                               "効力終了日は開始日より後です"))
         if category == "SHARE":
             numerator = normalized.get("share_numerator")
             denominator = normalized.get("share_denominator")
@@ -1488,6 +1752,333 @@ def register_g106_routes(app, connect, require_actor, audit,
             update(db, actor, "units", unit, changes)
         return representative
 
+    # ---- B3 helpers (spec section 6) -----------------------------------
+    B3_HELD_CODES = {
+        "W-MIGRATION-STATE-UNKNOWN", "W-MIGRATION-EVIDENCE",
+        "W-REF-UNRESOLVED", "W-ASSIGNEE-UNRESOLVED",
+        "W-FEE-PLAN-UNRESOLVED", "W-DESTINATION-UNREGISTERED",
+        "W-DESTINATION-UNCONFIRMED", "W-SHARE-INCOMPLETE",
+        "W-AGGREGATE-CHILD", "W-AGGREGATE-PARENT", "W-MIRROR-MISMATCH",
+    }
+    MGMT_MIGRATION_STATES = ("ACTIVE", "ENDED")
+    LEASE_MIGRATION_STATES = ("SIGNED", "OCCUPIED",
+                              "TERMINATION_PENDING", "ENDED")
+    LEASE_PARTY_ROLES = ("LESSEE", "CO_OCCUPANT", "GUARANTOR",
+                         "EMERGENCY_CONTACT", "CORPORATE_RESIDENT")
+    RENT_ZERO_REASON_CODES = {"USAGE_LOAN", "COMPANY_HOUSING",
+                              "EVIDENCED_OTHER"}
+    OBLIGATION_TYPES = {
+        "IMPORTANT_MATTER_EXPLANATION", "MANAGEMENT_REPORT",
+        "RENEWAL_PROCEDURE", "TERMINATION_PROCEDURE",
+    }
+    OBLIGATION_DOMAIN = {
+        "IMPORTANT_MATTER_EXPLANATION":
+            ("DOCUMENT_INSTANCE", "EXPLANATION_INITIAL",
+             "STATUTORY_EXPLANATION"),
+        "MANAGEMENT_REPORT":
+            ("DOCUMENT_INSTANCE", "PERIODIC_REPORT", "STATUTORY_REPORT"),
+        "RENEWAL_PROCEDURE": ("RENEWAL_CASE", None, None),
+        "TERMINATION_PROCEDURE": ("TERMINATION_CASE", None, None),
+    }
+
+    def resolve_user_id(db, key):
+        """Section 4 ruling 6: an assignee is resolved from the source
+        key only (an existing user's id or employee_code); there is no
+        department-head defaulting in this batch."""
+        if key is None:
+            return None
+        key = str(key)
+        row = None
+        if key.isdigit():
+            row = db.execute(
+                "SELECT id FROM users WHERE id=?",
+                (int(key),)).fetchone()
+        if row is None:
+            row = db.execute(
+                "SELECT id FROM users WHERE employee_code=?",
+                (key,)).fetchone()
+        return int(row["id"]) if row is not None else None
+
+    def find_fee_plan(db, plan_code, plan_version):
+        if plan_code is None or plan_version is None:
+            return None
+        return db.execute(
+            """SELECT * FROM fee_plans
+               WHERE tenant_id=? AND plan_code=? AND plan_version=?""",
+            (TENANT_ID, plan_code, plan_version)).fetchone()
+
+    def build_contract_snapshots(payload, plan):
+        """Compose the section 6.1 terms snapshots from the fee plan
+        version plus the contract's individual terms. Returns
+        (fee_plan_snapshot, charge_rule_snapshot, missing) where
+        missing lists the snapshot elements that could not be filled
+        (an empty / partial snapshot must never post)."""
+        def _num(value):
+            return str(value) if value is not None else None
+
+        included = plan["included_charge_types"]
+        if isinstance(included, str):
+            included = _loads(included)
+        rate_type = payload.get("fee_rate_type") \
+            or plan["calculation_basis"]
+        rate_value = payload.get("fee_rate_value")
+        if rate_value is None:
+            rate_value = plan["rate"]
+        charge_scope = payload.get("fee_charge_scope") or included
+        fee_snapshot = {
+            "plan_code": plan["plan_code"],
+            "plan_version": plan["plan_version"],
+            "rate_type": rate_type,
+            "rate_value": _num(rate_value),
+            "charge_scope": charge_scope,
+            "settlement_cutoff_day": payload.get("settlement_cutoff_day"),
+            "remittance_day": payload.get("remittance_day"),
+            "proration_rule": payload.get("proration_rule"),
+            "tax_treatment": payload.get("tax_treatment"),
+            "tax_inclusive": bool(plan["tax_inclusive"]),
+            "tax_rate": _num(plan["tax_rate"]),
+            "rounding_rule": plan["rounding_rule"],
+            "minimum_fee": plan["minimum_fee"],
+            "vacancy_exempt": bool(plan["vacancy_exempt"]),
+        }
+        charge_snapshot = {
+            "settlement_cutoff_day": payload.get("settlement_cutoff_day"),
+            "remittance_day": payload.get("remittance_day"),
+            "proration_rule": payload.get("proration_rule"),
+            "deposit_custodian": payload.get("deposit_custodian"),
+            "rate_type": rate_type,
+            "rate_value": _num(rate_value),
+            "charge_scope": charge_scope,
+        }
+        missing = []
+        for element in ("rate_type", "rate_value", "charge_scope",
+                        "settlement_cutoff_day", "remittance_day",
+                        "proration_rule", "tax_treatment"):
+            value = fee_snapshot[element]
+            if value is None or value == "" or value == []:
+                missing.append(element)
+        return fee_snapshot, charge_snapshot, missing
+
+    def create_obligation_domain_record(db, actor, note_id, otype,
+                                        target_type, target_id, payload):
+        """M-032: create the owning frozen domain's formal record in
+        its earliest state, holding the note id as the carry-over key
+        (design memo recorded before implementation). Returns
+        (domain_record_type, domain_record_id) or None when no
+        earliest-state form exists for this target (build brief
+        section 4 ruling 3: never invent one)."""
+        spec = OBLIGATION_DOMAIN.get(otype)
+        if spec is None:
+            return None
+        kind = spec[0]
+        if kind == "DOCUMENT_INSTANCE":
+            _kind, doc_type, legal_class = spec
+            if target_type == "MGMT_CONTRACT":
+                contract = get(db, "management_contracts", target_id)
+                mgmt_id, lease_id = target_id, None
+                recipient = contract["owner_party_id"]
+            else:
+                lease = get(db, "leases", target_id)
+                mgmt_id, lease_id = None, target_id
+                recipient = lease["tenant_party_id"]
+            snapshot = {
+                "migration_obligation_note_id": note_id,
+                "obligation_type": otype,
+                "target_type": target_type,
+                "target_id": target_id,
+                "source": "MIGRATION",
+            }
+            instance_id = insert(db, actor, "document_instances", {
+                "doc_number": f"MIG-{note_id}",
+                "document_type": doc_type,
+                "legal_class": legal_class,
+                "legal_applicability": "STATUTORY",
+                "applicability_mode": None,
+                "intake_kind": "MIGRATION",
+                "template_version_id": 0,
+                "management_contract_id": mgmt_id,
+                "lease_id": lease_id,
+                "recipient_party_id": recipient,
+                "subject_refs": _canonical(snapshot),
+                "business_root_key": f"MIGRATION-OBLIGATION:{note_id}",
+                "revision_no": 1,
+                "content_snapshot": _canonical(snapshot),
+                "content_hash": _sha256(_canonical(snapshot)),
+                "source_fact_type": "DRAFT",
+                "source_event_id": None,
+                "file_id": None,
+                "status": "DRAFT",
+                "migration_obligation_note_id": note_id,
+            })
+            return ("DOCUMENT_INSTANCE", instance_id)
+        if kind == "RENEWAL_CASE":
+            if target_type == "MGMT_CONTRACT":
+                contract = get(db, "management_contracts", target_id)
+                subject_type, subject_id = "MANAGEMENT_CONTRACT", target_id
+                contract_id = target_id
+                term_start = contract["start_date"]
+                term_end = contract["end_date"] \
+                    or payload.get("migration_baseline_date")
+            else:
+                lease = get(db, "leases", target_id)
+                covering = db.execute(
+                    """SELECT mc.id AS id FROM management_contracts mc
+                       JOIN management_contract_units cu
+                         ON cu.tenant_id=mc.tenant_id
+                         AND cu.management_contract_id=mc.id
+                       WHERE mc.tenant_id=? AND cu.unit_id=?
+                       ORDER BY mc.id LIMIT 1""",
+                    (TENANT_ID, lease["unit_id"])).fetchone()
+                if covering is None:
+                    return None
+                subject_type, subject_id = "LEASE", target_id
+                contract_id = int(covering["id"])
+                term_start = lease["start_date"]
+                term_end = lease["scheduled_end_date"] \
+                    or payload.get("migration_baseline_date")
+            if term_start is None or term_end is None:
+                return None
+            case_id = db.execute(
+                """SELECT COALESCE(MAX(case_id),0)+1 AS n
+                   FROM renewal_cases WHERE tenant_id=?""",
+                (TENANT_ID,)).fetchone()["n"]
+            row_id = insert(db, actor, "renewal_cases", {
+                "case_id": case_id,
+                "subject_type": subject_type,
+                "subject_id": subject_id,
+                "contract_id": contract_id,
+                "term_identity": f"MIGRATION-OBLIGATION:{note_id}",
+                "term_start": term_start,
+                "term_end": term_end,
+                "case_status": "OPEN",
+                "superseded_by_case_id": None,
+                "escalated": 0,
+                "created_actor_type": "MIGRATION",
+                "migration_obligation_note_id": note_id,
+            })
+            return ("RENEWAL_CASE", row_id)
+        # TERMINATION_CASE (G1-05 B3 form, earliest state OPEN).
+        if target_type == "MGMT_CONTRACT":
+            subject_type, subject_id = "MANAGEMENT_CONTRACT", target_id
+            contract_id = target_id
+        else:
+            subject_type, subject_id = "LEASE", target_id
+            contract_id = None
+        row_id = insert(db, actor, "termination_cases", {
+            "case_id": 0,
+            "termination_process_id": None,
+            "subject_type": subject_type,
+            "subject_id": subject_id,
+            "contract_id": contract_id,
+            "case_status": "OPEN",
+            "tracking_only": 0,
+            "prior_case_id": None,
+            "created_actor_type": "MIGRATION",
+            "migration_obligation_note_id": note_id,
+        })
+        db.execute(
+            """UPDATE termination_cases
+               SET case_id=?, termination_process_id=?
+               WHERE tenant_id=? AND id=?""",
+            (row_id, row_id, TENANT_ID, row_id))
+        return ("TERMINATION_CASE", row_id)
+
+    def create_obligation_note(db, actor, job, row, target_type,
+                               target_id):
+        """M-032 note registration in the posting transaction. DONE
+        obligations are evidence only (no domain event is forged);
+        PENDING / UNKNOWN obligations also create the domain record."""
+        payload = _loads(row["normalized_payload"]) or {}
+        otype = payload.get("obligation_type")
+        if not otype:
+            return None
+        existing = db.execute(
+            """SELECT id FROM migration_obligation_notes
+               WHERE tenant_id=? AND staging_row_id=?""",
+            (TENANT_ID, row["id"])).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+        ostatus = payload.get("obligation_status") or "PENDING"
+        note_id = insert_append(db, actor, "migration_obligation_notes", {
+            "target_type": target_type,
+            "target_id": target_id,
+            "obligation_type": otype,
+            "status": ostatus,
+            "evidence_ref": payload.get("obligation_evidence_ref")
+                            or payload.get("evidence_ref"),
+            "due_date": payload.get("obligation_due_date"),
+            "assignee_user_id": resolve_user_id(
+                db, payload.get("obligation_assignee_key")),
+            "domain_record_type": None,
+            "domain_record_id": None,
+            "job_id": job["id"],
+            "staging_row_id": row["id"],
+            "closed_at": None,
+        })
+        if ostatus == "DONE":
+            return note_id
+        domain = create_obligation_domain_record(
+            db, actor, note_id, otype, target_type, target_id, payload)
+        if domain is not None:
+            note = get(db, "migration_obligation_notes", note_id)
+            update(db, actor, "migration_obligation_notes", note, {
+                "domain_record_type": domain[0],
+                "domain_record_id": domain[1],
+            })
+        return note_id
+
+    def obligation_domain_completed(db, domain_type, domain_id):
+        if domain_type == "DOCUMENT_INSTANCE":
+            row = db.execute(
+                """SELECT status FROM document_instances
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, domain_id)).fetchone()
+            return row is not None and row["status"] == "ISSUED"
+        if domain_type == "RENEWAL_CASE":
+            row = db.execute(
+                """SELECT case_status FROM renewal_cases
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, domain_id)).fetchone()
+            return row is not None and row["case_status"] == "FULLY_CLOSED"
+        if domain_type == "TERMINATION_CASE":
+            row = db.execute(
+                """SELECT case_status FROM termination_cases
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, domain_id)).fetchone()
+            return row is not None and row["case_status"] == "CLOSED"
+        return False
+
+    def try_close_obligation_notes(db, actor, note_ids):
+        """Section 4 ruling 4: a note closes only when its domain
+        record has reached its completion state. UNKNOWN is carried
+        as incomplete, never as done. DONE notes (evidence only, no
+        domain record) close on their fulfilled-evidence status."""
+        closed = []
+        for note_id in note_ids:
+            note = db.execute(
+                """SELECT * FROM migration_obligation_notes
+                   WHERE tenant_id=? AND id=? FOR UPDATE""",
+                (TENANT_ID, note_id)).fetchone()
+            if note is None or note["closed_at"] is not None:
+                continue
+            if note["status"] == "DONE":
+                update(db, actor, "migration_obligation_notes", note, {
+                    "closed_at": datetime.utcnow().strftime(
+                        "%Y-%m-%d %H:%M:%S.%f")})
+                closed.append(int(note_id))
+                continue
+            if not note["domain_record_type"] \
+                    or not note["domain_record_id"]:
+                continue
+            if obligation_domain_completed(
+                    db, note["domain_record_type"],
+                    int(note["domain_record_id"])):
+                update(db, actor, "migration_obligation_notes", note, {
+                    "closed_at": datetime.utcnow().strftime(
+                        "%Y-%m-%d %H:%M:%S.%f")})
+                closed.append(int(note_id))
+        return closed
+
     # ---- entity creation for posting (spec 5.2) -------------------------
     def create_entity_for_row(db, actor, job, row, touched_units):
         payload = _loads(row["normalized_payload"]) or {}
@@ -1584,6 +2175,201 @@ def register_g106_routes(app, connect, require_actor, audit,
             })
             touched_units.add(unit[1])
             return "OWNERSHIP_SHARE", new_id
+        if category == "MGMT_CONTRACT":
+            owner = resolve_ref_entity(
+                db, job, "PARTY", payload.get("owner_key"))
+            principal = resolve_ref_entity(
+                db, job, "PARTY", payload.get("principal_key"))
+            payee = resolve_ref_entity(
+                db, job, "PARTY", payload.get("payee_key"))
+            user_id = resolve_user_id(
+                db, payload.get("assigned_user_key"))
+            plan = find_fee_plan(db, payload.get("fee_plan_code"),
+                                 payload.get("fee_plan_version"))
+            if owner is None or principal is None or payee is None \
+                    or user_id is None or plan is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "管理契约の当事者／担当者／料率プランを解決できません")
+            fee_snap, charge_snap, missing = build_contract_snapshots(
+                payload, plan)
+            if missing:
+                raise _PostingFailure(
+                    "E-VALUE", row["id"],
+                    "条款快照の構成要素が欠落しています: "
+                    + ", ".join(missing))
+            branch_id = None
+            branch_code = payload.get("branch_code")
+            if branch_code:
+                branch = db.execute(
+                    """SELECT id FROM branches
+                       WHERE tenant_id=? AND branch_code=?""",
+                    (TENANT_ID, branch_code)).fetchone()
+                branch_id = branch["id"] if branch else None
+            if branch_id is None:
+                # Section 6.1: the default branch follows the covered
+                # unit's building; fall back to MAIN.
+                for child in db.execute(
+                        """SELECT * FROM import_staging_rows
+                           WHERE tenant_id=? AND job_id=?
+                             AND object_category='CONTRACT_UNIT'""",
+                        (TENANT_ID, job["id"])).fetchall():
+                    child_payload = _loads(
+                        child["normalized_payload"]) or {}
+                    if child_payload.get("contract_key") != \
+                            row["source_record_key"]:
+                        continue
+                    unit = resolve_ref_entity(
+                        db, job, "UNIT", child_payload.get("unit_key"))
+                    if unit is None:
+                        continue
+                    building = db.execute(
+                        """SELECT b.branch_id AS branch_id FROM units u
+                           JOIN buildings b
+                             ON b.tenant_id=u.tenant_id AND b.id=u.building_id
+                           WHERE u.tenant_id=? AND u.id=?""",
+                        (TENANT_ID, unit[1])).fetchone()
+                    if building is not None and building["branch_id"]:
+                        branch_id = int(building["branch_id"])
+                        break
+            if branch_id is None:
+                branch = db.execute(
+                    """SELECT id FROM branches
+                       WHERE tenant_id=? AND branch_code='MAIN'""",
+                    (TENANT_ID,)).fetchone()
+                branch_id = branch["id"] if branch else None
+            dest_id = None
+            if payload.get("destination_version") is not None:
+                dest = db.execute(
+                    """SELECT id FROM remittance_destinations
+                       WHERE tenant_id=? AND payee_party_id=?
+                         AND destination_version=?""",
+                    (TENANT_ID, payee[1],
+                     payload["destination_version"])).fetchone()
+                dest_id = dest["id"] if dest else None
+            new_id = insert(db, actor, "management_contracts", {
+                "contract_code": payload.get("contract_code"),
+                "owner_party_id": owner[1],
+                "principal_party_id": principal[1],
+                "payee_party_id": payee[1],
+                "acquisition_channel": payload.get("acquisition_channel"),
+                "accepted_date": payload.get("accepted_date"),
+                "acquired_date": payload.get("acquired_date"),
+                "start_date": payload.get("start_date"),
+                "end_date": payload.get("end_date"),
+                "previous_manager_name":
+                    payload.get("previous_manager_name"),
+                "assigned_user_id": user_id,
+                "fee_plan_id": plan["id"],
+                "fee_plan_version": plan["plan_version"],
+                "fee_plan_snapshot": _canonical(fee_snap),
+                "charge_rule_snapshot": _canonical(charge_snap),
+                "settlement_cutoff_day":
+                    payload.get("settlement_cutoff_day"),
+                "remittance_day": payload.get("remittance_day"),
+                "deposit_custodian": payload.get("deposit_custodian"),
+                "status": payload.get("status"),
+                "termination_reason": payload.get("termination_reason"),
+                "notes": payload.get("notes"),
+                "branch_id": branch_id,
+                "remittance_destination_id": dest_id,
+            })
+            # Terms V1, generated atomically with the contract row
+            # (spec 6.1 / INV-I): source MIGRATION, effective from the
+            # migration baseline date, with the migration annotations
+            # inside the snapshot.
+            terms_snapshot = {
+                "fee_plan_snapshot": fee_snap,
+                "charge_rule_snapshot": charge_snap,
+                "source": "MIGRATION",
+                "migration": {
+                    "source": "MIGRATION",
+                    "baseline_date": payload.get("migration_baseline_date"),
+                    "historical_recalculation_start":
+                        payload.get("migration_baseline_date"),
+                    "evidence_ref": payload.get("evidence_ref"),
+                    "source_trust_note":
+                        "来源台帳行＋payload_hash による証拠参照の範囲で"
+                        "可信とする（迁移基準日以降が歴史可復算起点）",
+                },
+            }
+            insert_append(db, actor, "contract_terms_versions", {
+                "contract_id": new_id,
+                "terms_version": 1,
+                "terms_snapshot": _canonical(terms_snapshot),
+                "effective_from": payload.get("migration_baseline_date"),
+                "effective_to": None,
+                "source_amendment_id": None,
+                "supersedes_version_id": None,
+                "version_status": "EFFECTIVE",
+                "source": "MIGRATION",
+                "created_actor_type": "MIGRATION",
+            })
+            return "MGMT_CONTRACT", new_id
+        if category == "LEASE":
+            unit = resolve_ref_entity(
+                db, job, "UNIT", payload.get("unit_key"))
+            tenant = resolve_ref_entity(
+                db, job, "PARTY", payload.get("tenant_key"))
+            guarantor = resolve_ref_entity(
+                db, job, "PARTY", payload.get("guarantor_key"))
+            if unit is None or tenant is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "賃貸契约の部屋／借主を解決できません")
+            if payload.get("guarantor_key") and guarantor is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "賃貸契约の保証人を解決できません")
+            new_id = insert(db, actor, "leases", {
+                "lease_code": payload.get("lease_code"),
+                "application_id": None,
+                "unit_id": unit[1],
+                "tenant_party_id": tenant[1],
+                "guarantor_party_id": guarantor[1] if guarantor else None,
+                "contract_type": payload.get("contract_type"),
+                "signed_date": payload.get("signed_date"),
+                "start_date": payload.get("start_date"),
+                "scheduled_end_date": payload.get("scheduled_end_date"),
+                "actual_move_in_date": payload.get("actual_move_in_date"),
+                "rent_amount": payload.get("rent_amount"),
+                "common_fee_amount": payload.get("common_fee_amount") or 0,
+                "deposit_amount": payload.get("deposit_amount"),
+                "key_money_amount": payload.get("key_money_amount") or 0,
+                "payment_due_day": payload.get("payment_due_day"),
+                "proration_rule": payload.get("proration_rule"),
+                "external_signature_status":
+                    payload.get("external_signature_status"),
+                "termination_notice_date":
+                    payload.get("termination_notice_date"),
+                "scheduled_move_out_date":
+                    payload.get("scheduled_move_out_date"),
+                "actual_move_out_date":
+                    payload.get("actual_move_out_date"),
+                "termination_reason": payload.get("termination_reason"),
+                "status": payload.get("status"),
+            })
+            return "LEASE", new_id
+        if category == "LEASE_PARTY":
+            lease = resolve_ref_entity(
+                db, job, "LEASE", payload.get("lease_key"))
+            party = resolve_ref_entity(
+                db, job, "PARTY", payload.get("party_key"))
+            if lease is None or party is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "lease_parties の lease／当事者を解決できません")
+            new_id = insert(db, actor, "lease_parties", {
+                "lease_id": lease[1],
+                "party_id": party[1],
+                "party_role": payload.get("party_role"),
+                "is_primary": 1 if payload.get("is_primary") else 0,
+                "valid_from": payload.get("valid_from"),
+                "valid_to": payload.get("valid_to"),
+                "notes": payload.get("notes"),
+                "created_actor_type": "MIGRATION",
+            })
+            return "LEASE_PARTY", new_id
         raise _PostingFailure(
             "E-POST-TARGET", row["id"],
             f"object_category {category} の实体生成は未対応です")
@@ -1911,12 +2697,376 @@ def register_g106_routes(app, connect, require_actor, audit,
                              "完全構成が揃うまで和校验を保留します"
                              "（HELD）"))
 
+        # ---- B3 validation phase (spec section 6) ------------------
+        def _hold(outcome, code, field, message):
+            outcome["held"] = True
+            outcome["warnings"].append((code, field, message))
+
+        def _obligation_validate(outcome):
+            n = outcome["normalized"]
+            otype = n.get("obligation_type")
+            if otype is None:
+                return
+            if otype not in OBLIGATION_TYPES:
+                outcome["errors"].append(
+                    ("E-VALUE", "obligation_type",
+                     "義務種別が登録値域にありません"))
+            ostatus = n.get("obligation_status")
+            if ostatus is not None and ostatus not in (
+                    "DONE", "PENDING", "UNKNOWN"):
+                outcome["errors"].append(
+                    ("E-VALUE", "obligation_status",
+                     "義務状態は DONE／PENDING／UNKNOWN です"))
+            if n.get("obligation_assignee_key") is not None \
+                    and resolve_user_id(
+                        db, n.get("obligation_assignee_key")) is None:
+                _hold(outcome, "W-ASSIGNEE-UNRESOLVED",
+                      "obligation_assignee_key",
+                      "義務担当者を解決できません")
+
+        b3_parents = {}
+        for _o in outcomes.values():
+            if _o["category"] in ("MGMT_CONTRACT", "LEASE"):
+                b3_parents[_o["row"]["source_record_key"]] = _o
+        cu_by_parent = {}
+        lp_by_parent = {}
+        for _o in outcomes.values():
+            if _o["category"] == "CONTRACT_UNIT":
+                cu_by_parent.setdefault(
+                    _o["normalized"].get("contract_key"), []).append(_o)
+            elif _o["category"] == "LEASE_PARTY":
+                lp_by_parent.setdefault(
+                    _o["normalized"].get("lease_key"), []).append(_o)
+
+        for outcome in outcomes.values():
+            category = outcome["category"]
+            n = outcome["normalized"]
+            row = outcome["row"]
+            if category == "MGMT_CONTRACT":
+                if outcome["errors"]:
+                    continue
+                status = n.get("status")
+                if status is None:
+                    _hold(outcome, "W-MIGRATION-STATE-UNKNOWN", "status",
+                          "来源に状態記載が無いため HELD とします"
+                          "（状態を推定しません）")
+                elif status not in MGMT_MIGRATION_STATES:
+                    outcome["errors"].append(
+                        ("E-VALUE", "status",
+                         "既成状態の白名单外です（迁移入口）"))
+                if status == "ENDED" and not n.get("termination_reason"):
+                    outcome["errors"].append(
+                        ("E-VALUE", "termination_reason",
+                         "ENDED の契约には終了理由が必須です"))
+                if not n.get("migration_baseline_date") \
+                        or not n.get("evidence_ref"):
+                    _hold(outcome, "W-MIGRATION-EVIDENCE", "evidence_ref",
+                          "来源証拠参照／迁移基準日が欠落しています")
+                for key_field in ("owner_key", "principal_key",
+                                  "payee_key"):
+                    if resolve_ref_entity(
+                            db, job, "PARTY",
+                            n.get(key_field)) is None:
+                        _hold(outcome, "W-REF-UNRESOLVED", key_field,
+                              f"{key_field} を解決できません")
+                if resolve_user_id(
+                        db, n.get("assigned_user_key")) is None:
+                    _hold(outcome, "W-ASSIGNEE-UNRESOLVED",
+                          "assigned_user_key", "担当者を解決できません")
+                plan = find_fee_plan(db, n.get("fee_plan_code"),
+                                     n.get("fee_plan_version"))
+                if plan is None:
+                    _hold(outcome, "W-FEE-PLAN-UNRESOLVED",
+                          "fee_plan_code",
+                          "既存 fee_plan を解決できません"
+                          "（导入で新規プランは作りません）")
+                else:
+                    _fee, _charge, _missing = build_contract_snapshots(
+                        n, plan)
+                    for element in _missing:
+                        outcome["errors"].append(
+                            ("E-VALUE", element,
+                             f"条款快照の構成要素 {element} が欠落して"
+                             "います（空快照は落位できません）"))
+                payee = resolve_ref_entity(db, job, "PARTY",
+                                           n.get("payee_key"))
+                version_no = n.get("destination_version")
+                dest = None
+                mismatch = False
+                if payee is not None and version_no is not None:
+                    dest = db.execute(
+                        """SELECT * FROM remittance_destinations
+                           WHERE tenant_id=? AND payee_party_id=?
+                             AND destination_version=?""",
+                        (TENANT_ID, payee[1], version_no)).fetchone()
+                    if dest is None:
+                        other = db.execute(
+                            """SELECT id FROM remittance_destinations
+                               WHERE tenant_id=?
+                                 AND destination_version=?""",
+                            (TENANT_ID, version_no)).fetchone()
+                        mismatch = other is not None
+                if mismatch:
+                    outcome["errors"].append(
+                        ("E-VALUE", "destination_version",
+                         "送金目的地の権利主体が payee と一致しません"))
+                elif dest is None:
+                    _hold(outcome, "W-DESTINATION-UNREGISTERED",
+                          "destination_version",
+                          "送金目的地が未登记です（契约行 HELD）")
+                elif dest["status"] != "ACTIVE":
+                    _hold(outcome, "W-DESTINATION-UNCONFIRMED",
+                          "destination_version",
+                          "送金目的地が確定済（ACTIVE）ではありません")
+                if n.get("branch_code") is not None:
+                    branch = db.execute(
+                        """SELECT id FROM branches
+                           WHERE tenant_id=? AND branch_code=?""",
+                        (TENANT_ID, n["branch_code"])).fetchone()
+                    if branch is None:
+                        outcome["errors"].append(
+                            ("E-VALUE", "branch_code",
+                             "営業所コードが存在しません"))
+                if resolved_target(outcome) is None:
+                    existing = db.execute(
+                        """SELECT id FROM management_contracts
+                           WHERE tenant_id=? AND contract_code=?""",
+                        (TENANT_ID, n.get("contract_code"))).fetchone()
+                    if existing is not None:
+                        outcome["errors"].append(
+                            ("E-DUP-BIZKEY", "contract_code",
+                             "契約コードが既存契约と衝突しています"
+                             "（既有契约の owner／principal 改写は"
+                             "导入では行いません）"))
+                _obligation_validate(outcome)
+                # Share gate at validation time (O-B2-1 (a)): every
+                # coverage period of this contract is run through the
+                # B2 predicate; shares themselves still register.
+                for child in cu_by_parent.get(
+                        row["source_record_key"], []):
+                    if child["errors"]:
+                        continue
+                    cn = child["normalized"]
+                    unit = resolve_ref_entity(
+                        db, job, "UNIT", cn.get("unit_key"))
+                    if unit is None:
+                        continue
+                    token = cn.get("unit_key")
+                    incomplete = any(
+                        o["category"] == "SHARE"
+                        and o["normalized"].get("unit_key") == token
+                        and (o["errors"] or o["held"])
+                        for o in outcomes.values())
+                    if incomplete:
+                        _hold(outcome, "W-SHARE-INCOMPLETE",
+                              "contract_units",
+                              "対象 unit の SHARE グループが未完成の"
+                              "ため契约は HELD です")
+                        continue
+                    end = cn.get("valid_to") or n.get("end_date")
+                    violations = share_gate_violations(
+                        db, TENANT_ID, unit[1],
+                        date.fromisoformat(cn["valid_from"]),
+                        date.fromisoformat(end) if end else None)
+                    for violation in violations:
+                        outcome["errors"].append(
+                            ("E-SHARE-GATE", "contract_units",
+                             "E-SHARE-GATE: "
+                             f"unit={token} "
+                             f"権利主体={violation['party_ids']} "
+                             f"共有区間={violation['from']}"
+                             f"..{violation['to']}"))
+            elif category == "LEASE":
+                if outcome["errors"]:
+                    continue
+                status = n.get("status")
+                if status is None:
+                    _hold(outcome, "W-MIGRATION-STATE-UNKNOWN", "status",
+                          "来源に状態記載が無いため HELD とします"
+                          "（状態を推定しません）")
+                elif status not in LEASE_MIGRATION_STATES:
+                    outcome["errors"].append(
+                        ("E-VALUE", "status",
+                         "既成状態の白名单外です（迁移入口）"))
+                if n.get("contract_type") == "FIXED_TERM" \
+                        and not n.get("scheduled_end_date"):
+                    outcome["errors"].append(
+                        ("E-VALUE", "scheduled_end_date",
+                         "定期借家は予定終了日が必須です"))
+                if status in ("OCCUPIED", "TERMINATION_PENDING",
+                              "ENDED") \
+                        and not n.get("actual_move_in_date"):
+                    outcome["errors"].append(
+                        ("E-VALUE", "actual_move_in_date",
+                         "OCCUPIED 以上は入居日が必須です"))
+                if status in ("TERMINATION_PENDING", "ENDED") \
+                        and not n.get("termination_notice_date"):
+                    outcome["errors"].append(
+                        ("E-VALUE", "termination_notice_date",
+                         "TERMINATION_PENDING 以上は解約予告日が"
+                         "必須です"))
+                if status == "ENDED" and not n.get("termination_reason"):
+                    outcome["errors"].append(
+                        ("E-VALUE", "termination_reason",
+                         "ENDED の lease には終了理由が必須です"))
+                if not n.get("migration_baseline_date") \
+                        or not n.get("evidence_ref"):
+                    _hold(outcome, "W-MIGRATION-EVIDENCE", "evidence_ref",
+                          "来源証拠参照／迁移基準日が欠落しています")
+                if resolve_ref_entity(
+                        db, job, "UNIT", n.get("unit_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "unit_key",
+                          "部屋を解決できません")
+                if resolve_ref_entity(
+                        db, job, "PARTY", n.get("tenant_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "tenant_key",
+                          "借主を解決できません")
+                if n.get("guarantor_key") and resolve_ref_entity(
+                        db, job, "PARTY",
+                        n.get("guarantor_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "guarantor_key",
+                          "保証人を解決できません")
+                if resolved_target(outcome) is None:
+                    existing = db.execute(
+                        """SELECT id FROM leases
+                           WHERE tenant_id=? AND lease_code=?""",
+                        (TENANT_ID, n.get("lease_code"))).fetchone()
+                    if existing is not None:
+                        outcome["errors"].append(
+                            ("E-DUP-BIZKEY", "lease_code",
+                             "契約コードが既存 lease と衝突しています"))
+                # M-035: rent 0 needs a registered qualification; a
+                # note in the remarks column never qualifies.
+                if n.get("rent_amount") == 0:
+                    reason = n.get("reason_code")
+                    qualified = (
+                        n.get("contract_type") in ("使用貸借",
+                                                   "USAGE_LOAN")
+                        or reason in RENT_ZERO_REASON_CODES)
+                    if reason == "EVIDENCED_OTHER" \
+                            and not n.get("evidence_ref"):
+                        qualified = False
+                    if not qualified:
+                        outcome["errors"].append(
+                            ("E-VALUE", "rent_amount",
+                             "賃料 0 の資格（使用貸借／社宅・会社負担／"
+                             "証拠付き事由）がありません"))
+                _obligation_validate(outcome)
+                # M-034 mirror derivation over the lease_parties
+                # children carried by this job.
+                children = [c for c in lp_by_parent.get(
+                    row["source_record_key"], []) if not c["errors"]]
+                all_children = lp_by_parent.get(
+                    row["source_record_key"], [])
+                if all_children or resolved_target(outcome) is None:
+                    ref_date = n.get("start_date")
+
+                    def _covers(child):
+                        cn = child["normalized"]
+                        return cn.get("valid_from") \
+                            and cn["valid_from"] <= ref_date \
+                            and (not cn.get("valid_to")
+                                 or cn["valid_to"] > ref_date)
+
+                    primaries = [c for c in children
+                                 if c["normalized"].get("party_role")
+                                 == "LESSEE"
+                                 and c["normalized"].get("is_primary")
+                                 and _covers(c)]
+                    if len(primaries) != 1:
+                        outcome["errors"].append(
+                            ("E-LEASE-PARTY", "lease_parties",
+                             "現在有効な主借主行が缺失／複数です"))
+                    else:
+                        derived_tenant = primaries[0]["normalized"].get(
+                            "party_key")
+                        if derived_tenant != n.get("tenant_key"):
+                            _hold(outcome, "W-MIRROR-MISMATCH",
+                                  "tenant_key",
+                                  "来源镜像列（借主）が lease_parties "
+                                  "派生と異なります（派生を正とし、"
+                                  "来源値は証拠として保持、行は HELD）")
+                        guarantors = sorted(
+                            (c for c in children
+                             if c["normalized"].get("party_role")
+                             == "GUARANTOR" and _covers(c)),
+                            key=lambda c: (
+                                c["normalized"]["valid_from"],
+                                c["row"]["id"]))
+                        derived_guarantor = (
+                            guarantors[0]["normalized"].get("party_key")
+                            if guarantors else None)
+                        if derived_guarantor != n.get("guarantor_key"):
+                            _hold(outcome, "W-MIRROR-MISMATCH",
+                                  "guarantor_key",
+                                  "来源镜像列（保証人）が lease_parties "
+                                  "派生と異なります（派生を正とし、"
+                                  "来源値は証拠として保持、行は HELD）")
+            elif category == "CONTRACT_UNIT":
+                if outcome["errors"]:
+                    continue
+                if b3_parents.get(n.get("contract_key")) is None \
+                        and resolve_ref_entity(
+                            db, job, "MGMT_CONTRACT",
+                            n.get("contract_key")) is None:
+                    outcome["errors"].append(
+                        ("E-VALUE", "contract_key",
+                         "親契约を解決できません"))
+                if resolve_ref_entity(
+                        db, job, "UNIT", n.get("unit_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "unit_key",
+                          "部屋を解決できません")
+            elif category == "LEASE_PARTY":
+                if outcome["errors"]:
+                    continue
+                if b3_parents.get(n.get("lease_key")) is None \
+                        and resolve_ref_entity(
+                            db, job, "LEASE",
+                            n.get("lease_key")) is None:
+                    outcome["errors"].append(
+                        ("E-VALUE", "lease_key",
+                         "親 lease を解決できません"))
+                if resolve_ref_entity(
+                        db, job, "PARTY",
+                        n.get("party_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "party_key",
+                          "当事者を解決できません")
+
+        # Aggregate propagation (spec 2.6 / M-037), both directions.
+        def _blocked(outcome):
+            if outcome["errors"] or outcome["held"]:
+                return True
+            return any(code in B3_HELD_CODES for code, _f, _m
+                       in outcome["warnings"])
+
+        for parent_key, children in list(cu_by_parent.items()) + \
+                list(lp_by_parent.items()):
+            parent = b3_parents.get(parent_key)
+            if parent is None:
+                continue
+            if parent["errors"]:
+                for child in children:
+                    if not child["errors"]:
+                        _hold(child, "W-AGGREGATE-PARENT", "parent",
+                              "親行が REJECTED のため子行は落位しません")
+            elif _blocked(parent):
+                for child in children:
+                    if not child["errors"]:
+                        _hold(child, "W-AGGREGATE-PARENT", "parent",
+                              "親行が HELD のため子行は落位しません")
+            if not parent["errors"] and any(
+                    _blocked(child) for child in children):
+                _hold(parent, "W-AGGREGATE-CHILD", "children",
+                      "必須子行が HELD／REJECTED のため聚合组全体が "
+                      "HELD です")
+
         summary = {"VALID": 0, "WARNING": 0, "HELD": 0, "REJECTED": 0}
         for outcome in outcomes.values():
             row = outcome["row"]
             errors = outcome["errors"]
             warnings = outcome["warnings"]
-            held_codes = {"W-DUP-HEURISTIC", "W-MIRROR", "W-STATUS-REF"}
+            held_codes = {"W-DUP-HEURISTIC", "W-MIRROR",
+                          "W-STATUS-REF"} | B3_HELD_CODES
             if errors:
                 status, candidate = "REJECTED", 0
             elif outcome["held"] or any(
@@ -2049,9 +3199,12 @@ def register_g106_routes(app, connect, require_actor, audit,
                    WHERE tenant_id=? AND job_id=? AND candidate_flag=1
                    ORDER BY id""",
                 (TENANT_ID, job_id)).fetchall()
-            # Spec 2.6 order: BUILDING -> PARTY -> UNIT -> SHARE.
+            # Spec 2.6 order: BUILDING -> PARTY -> UNIT -> SHARE ->
+            # MGMT_CONTRACT -> LEASE -> LEASE_PARTY (contract_units
+            # children are handled in the B3 pass below).
             category_order = {"BUILDING": 0, "PARTY": 1, "UNIT": 2,
-                              "SHARE": 3}
+                              "SHARE": 3, "MGMT_CONTRACT": 4, "LEASE": 5,
+                              "LEASE_PARTY": 6}
             candidates.sort(key=lambda r: (
                 category_order.get(r["object_category"], 4), r["id"]))
             registered = 0
@@ -2059,6 +3212,9 @@ def register_g106_routes(app, connect, require_actor, audit,
             restored = 0
             touched_units = set()
             share_units = set()
+            cu_rows = []
+            posted_contracts = {}
+            posted_leases = {}
 
             def note_share_target(target_id):
                 share = db.execute(
@@ -2074,8 +3230,27 @@ def register_g106_routes(app, connect, require_actor, audit,
                         422, "E-POST-TARGET: 候補行に object_category "
                              "がありません")
                 category = row["object_category"]
+                if category == "CONTRACT_UNIT":
+                    # Child rows carry no root (spec 3.5): they belong
+                    # to the parent contract's root and are posted in
+                    # the B3 pass below.
+                    cu_rows.append(row)
+                    continue
                 native = parse_native_key(row["source_record_key"])
-                if native is not None:
+                if category == "LEASE_PARTY":
+                    # Section 3.5 / brief 2(c): the LEASE_PARTY root
+                    # identity is derived deterministically from the
+                    # parent lease root key plus the child identifier
+                    # (role + party source key + valid_from).
+                    lp_payload = _loads(row["normalized_payload"]) or {}
+                    parent_key = (f"{job['source_system']}:"
+                                  f"{job['source_namespace']}:LEASE:"
+                                  f"{lp_payload.get('lease_key')}")
+                    key = (f"{parent_key}#"
+                           f"{lp_payload.get('party_role')}:"
+                           f"{lp_payload.get('party_key')}:"
+                           f"{lp_payload.get('valid_from')}")
+                elif native is not None:
                     key = row["source_record_key"]
                 else:
                     key = (f"{job['source_system']}:"
@@ -2122,6 +3297,12 @@ def register_g106_routes(app, connect, require_actor, audit,
                         note_share_target(int(row["target_entity_id"]))
                     if category == "UNIT":
                         touched_units.add(int(row["target_entity_id"]))
+                    if category == "MGMT_CONTRACT":
+                        posted_contracts[row["id"]] = (
+                            int(row["target_entity_id"]), row, False)
+                    if category == "LEASE":
+                        posted_leases[row["id"]] = (
+                            int(row["target_entity_id"]), row, False)
                     continue
                 # No root yet: resolve or create the target entity.
                 if native is not None:
@@ -2132,7 +3313,9 @@ def register_g106_routes(app, connect, require_actor, audit,
                             "E-POST-TARGET", row["id"],
                             "原生身份の实体を解決できません")
                     entity_type, entity_id = resolved
-                elif category in ("BUILDING", "PARTY", "UNIT", "SHARE") \
+                elif category in ("BUILDING", "PARTY", "UNIT", "SHARE",
+                                  "MGMT_CONTRACT", "LEASE",
+                                  "LEASE_PARTY") \
                         and row["target_entity_id"] is None:
                     entity_type, entity_id = create_entity_for_row(
                         db, actor, job, row, share_units)
@@ -2168,6 +3351,166 @@ def register_g106_routes(app, connect, require_actor, audit,
                     note_share_target(entity_id)
                 if category == "UNIT":
                     touched_units.add(entity_id)
+                if category == "MGMT_CONTRACT":
+                    posted_contracts[row["id"]] = (entity_id, row, True)
+                if category == "LEASE":
+                    posted_leases[row["id"]] = (entity_id, row, True)
+            # ---- B3 pass (spec 6 / 2.6 / M-026) ---------------------
+            # contract_units children (no roots of their own) attach
+            # to their parent contract inside the same transaction.
+            for cu_row in cu_rows:
+                cu_payload = _loads(cu_row["normalized_payload"]) or {}
+                parent = resolve_ref_entity(
+                    db, job, "MGMT_CONTRACT",
+                    cu_payload.get("contract_key"))
+                unit = resolve_ref_entity(
+                    db, job, "UNIT", cu_payload.get("unit_key"))
+                if parent is None or unit is None:
+                    raise _PostingFailure(
+                        "E-POST-TARGET", cu_row["id"],
+                        "被覆行の親契约／部屋を解決できません")
+                exists = db.execute(
+                    """SELECT id FROM management_contract_units
+                       WHERE tenant_id=? AND management_contract_id=?
+                         AND unit_id=? AND valid_from=?""",
+                    (TENANT_ID, parent[1], unit[1],
+                     cu_payload.get("valid_from"))).fetchone()
+                if exists is None:
+                    insert(db, actor, "management_contract_units", {
+                        "management_contract_id": parent[1],
+                        "unit_id": unit[1],
+                        "valid_from": cu_payload.get("valid_from"),
+                        "valid_to": cu_payload.get("valid_to"),
+                    })
+                fresh = get(db, "import_staging_rows", cu_row["id"])
+                update(db, actor, "import_staging_rows", fresh, {
+                    "target_entity_type": "MGMT_CONTRACT",
+                    "target_entity_id": parent[1],
+                })
+                for _idx, _cand in enumerate(candidates):
+                    if _cand["id"] == cu_row["id"]:
+                        _replacement = dict(_cand)
+                        _replacement["target_entity_type"] = \
+                            "MGMT_CONTRACT"
+                        _replacement["target_entity_id"] = parent[1]
+                        _replacement["version"] = _cand["version"] + 1
+                        candidates[_idx] = _replacement
+                        break
+            # Lease mirrors are derived from the posted lease_parties
+            # rows (M-034): the current primary lessee at the lease
+            # start date, and the first current guarantor.
+            for lease_id, (lease_entity_id, lease_row, is_new) \
+                    in posted_leases.items():
+                if not is_new:
+                    continue
+                lease = get(db, "leases", lease_entity_id, lock=True)
+                parties = db.execute(
+                    """SELECT * FROM lease_parties
+                       WHERE tenant_id=? AND lease_id=?
+                       ORDER BY valid_from, id""",
+                    (TENANT_ID, lease_entity_id)).fetchall()
+
+                def _covers_lp(lp_row):
+                    return lp_row["valid_from"] <= lease["start_date"] \
+                        and (lp_row["valid_to"] is None
+                             or lp_row["valid_to"] > lease["start_date"])
+
+                primaries = [p for p in parties
+                             if p["party_role"] == "LESSEE"
+                             and p["is_primary"] and _covers_lp(p)]
+                if len(primaries) != 1:
+                    raise _PostingFailure(
+                        "E-LEASE-PARTY", lease_row["id"],
+                        "現在有効な主借主行が缺失／複数です")
+                guarantors = [p for p in parties
+                              if p["party_role"] == "GUARANTOR"
+                              and _covers_lp(p)]
+                derived = {
+                    "tenant_party_id": int(primaries[0]["party_id"]),
+                    "guarantor_party_id": (
+                        int(guarantors[0]["party_id"])
+                        if guarantors else None),
+                }
+                changes = {k: v for k, v in derived.items()
+                           if lease[k] != v}
+                if changes:
+                    update(db, actor, "leases", lease, changes)
+            # M-032 obligation notes (+ domain records) for the
+            # aggregates posted by this job, same transaction.
+            for contract_entity_id, contract_row, is_new \
+                    in posted_contracts.values():
+                if is_new:
+                    create_obligation_note(
+                        db, actor, job, contract_row, "MGMT_CONTRACT",
+                        contract_entity_id)
+            for lease_entity_id, lease_row, is_new \
+                    in posted_leases.values():
+                if is_new:
+                    create_obligation_note(
+                        db, actor, job, lease_row, "LEASE",
+                        lease_entity_id)
+            # M-026 in-transaction revalidation for contract rows
+            # (O-B2-1 (b)): share gate over the merged newest state,
+            # coverage uniqueness and party standing, all on the
+            # newest in-transaction state.
+            for contract_entity_id, contract_row, is_new \
+                    in posted_contracts.values():
+                contract = get(db, "management_contracts",
+                               contract_entity_id, lock=True)
+                for party_field in ("owner_party_id",
+                                    "principal_party_id"):
+                    party = db.execute(
+                        """SELECT status FROM parties
+                           WHERE tenant_id=? AND id=?""",
+                        (TENANT_ID, contract[party_field])).fetchone()
+                    if party is None or party["status"] != "ACTIVE":
+                        raise _PostingFailure(
+                            "E-PARTY-NOT-ACTIVE", contract_row["id"],
+                            "主体資格の事務内再校验に違反しました"
+                            f"（{party_field} が ACTIVE ではありません）")
+                units = db.execute(
+                    """SELECT * FROM management_contract_units
+                       WHERE tenant_id=? AND management_contract_id=?
+                       ORDER BY valid_from, id""",
+                    (TENANT_ID, contract_entity_id)).fetchall()
+                for cu in units:
+                    start = cu["valid_from"]
+                    end = cu["valid_to"]
+                    violations = share_gate_violations(
+                        db, TENANT_ID, int(cu["unit_id"]), start, end)
+                    if violations:
+                        violation = violations[0]
+                        raise _PostingFailure(
+                            "E-SHARE-GATE", contract_row["id"],
+                            "E-SHARE-GATE: "
+                            f"unit_id={cu['unit_id']} "
+                            f"権利主体={violation['party_ids']} "
+                            f"共有区間={violation['from']}"
+                            f"..{violation['to']}")
+                    new_end = (end + timedelta(days=1)) if end \
+                        else date(9999, 12, 31)
+                    conflicts = db.execute(
+                        """SELECT mc.contract_code AS code
+                           FROM management_contract_units cu2
+                           JOIN management_contracts mc
+                             ON mc.tenant_id=cu2.tenant_id
+                             AND mc.id=cu2.management_contract_id
+                           WHERE cu2.tenant_id=? AND cu2.unit_id=?
+                             AND mc.id<>? AND mc.status='ACTIVE'
+                             AND cu2.valid_from < ?
+                             AND ? < COALESCE(
+                                 DATE_ADD(cu2.valid_to,
+                                          INTERVAL 1 DAY),
+                                 '9999-12-31')""",
+                        (TENANT_ID, int(cu["unit_id"]),
+                         contract_entity_id, new_end,
+                         start)).fetchall()
+                    if conflicts:
+                        raise _PostingFailure(
+                            "E-COVERAGE-DUP", contract_row["id"],
+                            "被覆唯一性の事務内再校验に違反しました"
+                            f"（unit_id={cu['unit_id']} が "
+                            f"{conflicts[0]['code']} と同日に重叠します）")
             # Spec 5.3 third checkpoint + 5.1: inside the posting
             # transaction, re-run the merged-set validation for every
             # unit this job touches with SHARE rows, on the newest
@@ -2422,6 +3765,36 @@ def register_g106_routes(app, connect, require_actor, audit,
             return {"result": "undetermined", "job_status": "POST_UNKNOWN"}
         return write(operation)
 
+    # -- migration obligation notes (M-032 closure linkage) ----------
+    @router.post("/obligation-notes/try-close",
+                 dependencies=[Depends(g106_write)])
+    def try_close_obligation_note(payload: dict,
+                                  actor=Depends(require_actor)):
+        values = body_of(payload, ("note_id",), required=("note_id",))
+        if not _is_int(values["note_id"]):
+            invalid("note_id は整数で指定してください")
+
+        def operation(db):
+            closed = try_close_obligation_notes(
+                db, actor, [int(values["note_id"])])
+            note = get(db, "migration_obligation_notes",
+                       int(values["note_id"]))
+            return {"note_id": int(note["id"]),
+                    "closed": int(note["id"]) in closed
+                              or note["closed_at"] is not None,
+                    "status": note["status"],
+                    "domain_record_type": note["domain_record_type"],
+                    "domain_record_id": note["domain_record_id"]}
+        return write(operation)
+
+    @router.get("/obligation-notes/{note_id}",
+                dependencies=[Depends(g106_read)])
+    def get_obligation_note(note_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            return present(get(db, "migration_obligation_notes",
+                               note_id))
+        return write(operation)
+
     # -- templates (spec 3.1) -------------------------------------------
     template_write = require_roles("manager", "hq_finance", "executive")
 
@@ -2552,8 +3925,10 @@ def register_g106_routes(app, connect, require_actor, audit,
     CELL_TEXT_LIMIT = 32_000
     SHEET_COUNT_LIMIT = 32
     CSV_WHITELIST = ({"M1", "M2", "M3", "M4", "M5", "M6"}
+                     | {"M5U", "M6P"}
                      | {f"F{i}" for i in range(1, 12)})
-    PARSEABLE_KINDS = {"M1", "M2", "M3", "M4"}
+    PARSEABLE_KINDS = {"M1", "M2", "M3", "M4",
+                       "M5", "M5U", "M6", "M6P"}
 
     def parse_xlsx(content):
         """Two-pass openpyxl read. Returns (meta, sheets, limits) where
@@ -2881,6 +4256,22 @@ def register_g106_routes(app, connect, require_actor, audit,
                         source_key = "{}+{}+{}".format(
                             record.get("部屋キー"), record.get("所有者キー"),
                             record.get("効力開始日"))
+                    if not source_key and kind in ("M5U", "M6P"):
+                        mapped = {}
+                        for source_col, value in record.items():
+                            mapped[mapping.get(
+                                source_col, source_col)] = value
+                        if kind == "M5U":
+                            source_key = "{}+{}+{}".format(
+                                mapped.get("contract_key"),
+                                mapped.get("unit_key"),
+                                mapped.get("valid_from"))
+                        else:
+                            source_key = "{}+{}+{}+{}".format(
+                                mapped.get("lease_key"),
+                                mapped.get("party_role"),
+                                mapped.get("party_key"),
+                                mapped.get("valid_from"))
                     insert(db, actor, "import_staging_rows", {
                         "job_id": job_id,
                         "file_seq": file_seq,
