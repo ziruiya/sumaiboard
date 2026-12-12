@@ -237,6 +237,31 @@ def register_g103_routes(app, connect, require_actor, audit,
             raise HTTPException(404, "指定されたデータが見つかりません")
         return row
 
+    # -- G1-06 B5 road 3b (spec 9.5): registration-revocation eligibility.
+    # Mirror of the g106 entity_revoked helper / E-REVOKED-ENTITY form:
+    # an entity whose registration was revoked (registration_revoked_at
+    # IS NOT NULL) has lost ordinary business eligibility -- coverage
+    # calculation, occupancy derivation, fund calculation and payment
+    # authorisation in this domain must refuse it with an error, never
+    # silently pass it through (frozen spec 9.5, M-061).
+    REVOKED_TABLES103 = ("buildings", "units", "parties",
+                         "management_contracts", "leases")
+
+    def entity_revoked103(db, table, entity_id):
+        if table not in REVOKED_TABLES103 or entity_id is None:
+            return False
+        row = db.execute(
+            f"""SELECT registration_revoked_at FROM {table}
+                WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(entity_id))).fetchone()
+        return row is not None and row["registration_revoked_at"] is not None
+
+    def assert_not_revoked103(db, table, entity_id):
+        if entity_revoked103(db, table, entity_id):
+            conflict(f"E-REVOKED-ENTITY: {table} {entity_id} "
+                     "（登記撤銷済み対象は業務資格を喪失しています"
+                     "・冻结规格 §9.5）")
+
     def insert(db, actor, table, values):
         values = dict(values, tenant_id=TENANT_ID,
                       created_by=actor.user_id if actor else None,
@@ -4574,6 +4599,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                          "（先に §4.5 の消込取消を行ってください）"])
             contract = get(db, "management_contracts",
                            values["management_contract_id"])
+            assert_not_revoked103(db, "management_contracts", contract["id"])
             detail = values.get("basis_detail") or {}
             if values["basis_kind"] == "AUTO_NAME_MATCH":
                 blockers = []
@@ -4589,7 +4615,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                        JOIN parties p ON p.tenant_id=lp.tenant_id
                            AND p.id=lp.party_id
                        WHERE l.tenant_id=? AND l.status IN
-                           ('SIGNED','OCCUPIED','TERMINATION_PENDING')""",
+                           ('SIGNED','OCCUPIED','TERMINATION_PENDING')
+                         AND l.registration_revoked_at IS NULL
+                         AND p.registration_revoked_at IS NULL""",
                     (TENANT_ID,)).fetchall()
                 matches = [l for l in leases
                            if _normalize_name(l["display_name"]) ==
@@ -4831,6 +4859,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         if contract_id is None:
             blocked(["未識別の入金は消込できません（先に帰属を確定して"
                      "ください）"])
+        assert_not_revoked103(db, "management_contracts", contract_id)
+        if charge.get("lease_id"):
+            assert_not_revoked103(db, "leases", charge["lease_id"])
         if contract_id != charge["management_contract_id"]:
             blocked(["帰属先契约と請款の契约が一致しません"])
         if not _is_int(amount) or amount <= 0:
@@ -5373,6 +5404,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                         conflict("冪等キーが異なる返還内容で"
                                  "再使用されました")
                     return existing
+            if payment.get("management_contract_id"):
+                assert_not_revoked103(
+                    db, "management_contracts",
+                    payment["management_contract_id"])
             remainder = refund_remainder(db, payment)
             if values["amount"] > remainder:
                 blocked([f"有効返還累計が未消込・前受残額 {remainder} 円を"
@@ -6203,11 +6238,16 @@ def register_g103_routes(app, connect, require_actor, audit,
         month = _check_month(values["period_month"], "period_month")
         def operation(db):
             if values.get("management_contract_id"):
+                assert_not_revoked103(
+                    db, "management_contracts",
+                    int(values["management_contract_id"]))
                 contract_ids = [int(values["management_contract_id"])]
             else:
                 contract_ids = [row["id"] for row in db.execute(
                     """SELECT id FROM management_contracts WHERE tenant_id=?
-                       AND status='ACTIVE' ORDER BY id""", (TENANT_ID,)).fetchall()]
+                       AND status='ACTIVE'
+                       AND registration_revoked_at IS NULL
+                       ORDER BY id""", (TENANT_ID,)).fetchall()]
             status = _month_status(db, month)
             if status in ("PREPARED", "CLOSED"):
                 return {"period_month": month, "results": [
@@ -7112,6 +7152,9 @@ def register_g103_routes(app, connect, require_actor, audit,
             # runs inside the same locked transaction.
             lock_periods(db, [_month_of(_today_jst())], scope="expense")
             get(db, "management_contracts", int(values["management_contract_id"]))
+            assert_not_revoked103(
+                db, "management_contracts",
+                int(values["management_contract_id"]))
             row_id = insert(db, actor, "expense_items", dict(
                 work_order_id=values.get("work_order_id"),
                 source_type=values["source_type"],
@@ -7541,6 +7584,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         total separately. Returns the liability row."""
         liability = get(db, "expense_liabilities", int(line["liability_id"]))
         item = get(db, "expense_items", int(liability["expense_item_id"]))
+        if item.get("management_contract_id"):
+            assert_not_revoked103(
+                db, "management_contracts", item["management_contract_id"])
         if not expense_formally_confirmed(item):
             # M-24: DRAFT (CONFIRMED + confirmed_at NULL) is not a
             # formal confirmation and satisfies no consumer.
@@ -7650,6 +7696,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             if account["account_type"] != expected_type:
                 invalid("資金源と口座の性質が一致しません")
             payee = get(db, "parties", int(values["payee_party_id"]))
+            assert_not_revoked103(db, "parties", payee["id"])
             snapshot = values.get("payee_snapshot") or {
                 "party_id": int(payee["id"]),
                 "display_name": payee["display_name"]}
@@ -8794,6 +8841,21 @@ def register_g103_routes(app, connect, require_actor, audit,
                          required=("management_contract_id", "period_month"))
         month = _check_month(values["period_month"], "period_month")
         def operation(db):
+            # Road 3b: entity eligibility of the referenced contract is
+            # a pre-check (plain read, no lock taken -- the period-lock
+            # then entity-lock order below is unchanged): a revoked
+            # contract is not a valid reference at all, so it is refused
+            # before the first-month gate is evaluated.
+            _pre = db.execute(
+                """SELECT * FROM management_contracts
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, int(values["management_contract_id"]))).fetchone()
+            if _pre is not None:
+                assert_not_revoked103(db, "management_contracts", _pre["id"])
+                for _rp in ("owner_party_id", "principal_party_id",
+                            "payee_party_id"):
+                    if _pre.get(_rp):
+                        assert_not_revoked103(db, "parties", _pre[_rp])
             if g106_first_month_gate_blocks(db, "first_settlement_generate"):
                 raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for first_settlement_generate")
             lock_periods(db, [month])
@@ -9478,6 +9540,7 @@ def register_g103_routes(app, connect, require_actor, audit,
         # G1-05 spec 3.4 layer-1: the terms version applicable to the
         # settlement month must not be under VERSION_UNDER_REVIEW when
         # a remittance obligation is derived from the settlement.
+        assert_not_revoked103(db, "management_contracts", contract["id"])
         from backend.rental import g105_version_blocked
         _obl_month = settlement["settlement_month"]
         if isinstance(_obl_month, str):
@@ -12596,6 +12659,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             invalid("meter_type が正しくありません")
         def operation(db):
             get(db, "units", int(values["unit_id"]))
+            assert_not_revoked103(db, "units", int(values["unit_id"]))
             row_id = insert(db, actor, "utility_meters", dict(
                 meter_code=values["meter_code"],
                 unit_id=int(values["unit_id"]),
@@ -12614,15 +12678,20 @@ def register_g103_routes(app, connect, require_actor, audit,
         return write(operation)
 
     def lease_for_unit_at(db, unit_id, day):
-        return db.execute(
+        assert_not_revoked103(db, "units", unit_id)
+        row = db.execute(
             """SELECT * FROM leases WHERE tenant_id=? AND unit_id=?
                AND start_date<=?
                AND (actual_move_out_date IS NULL OR actual_move_out_date>=?)
                ORDER BY start_date DESC, id DESC LIMIT 1""",
             (TENANT_ID, unit_id, day, day)).fetchone()
+        if row is not None:
+            assert_not_revoked103(db, "leases", row["id"])
+        return row
 
     def contract_for_unit_at(db, unit_id, day):
-        return db.execute(
+        assert_not_revoked103(db, "units", unit_id)
+        row = db.execute(
             """SELECT mc.* FROM management_contract_units cu
                JOIN management_contracts mc ON mc.tenant_id=cu.tenant_id
                  AND mc.id=cu.management_contract_id
@@ -12630,6 +12699,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                  AND (cu.valid_to IS NULL OR cu.valid_to>=?)
                ORDER BY cu.valid_from DESC LIMIT 1""",
             (TENANT_ID, unit_id, day, day)).fetchone()
+        if row is not None:
+            assert_not_revoked103(db, "management_contracts", row["id"])
+        return row
 
     def tariff_for(db, unit_id, meter_type, month):
         building = db.execute(
@@ -12697,6 +12769,8 @@ def register_g103_routes(app, connect, require_actor, audit,
             lease = None
             if values.get("lease_id"):
                 lease = get(db, "leases", int(values["lease_id"]))
+                assert_not_revoked103(db, "leases", lease["id"])
+                assert_not_revoked103(db, "units", int(meter["unit_id"]))
             else:
                 lease = lease_for_unit_at(db, int(meter["unit_id"]),
                                           reading_date)
