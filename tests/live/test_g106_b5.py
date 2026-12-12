@@ -2833,3 +2833,80 @@ check("9.5 g103 meter create: revoked unit is blocked with "
       "E-REVOKED-ENTITY",
       c2_st == 409 and "E-REVOKED-ENTITY" in detail_of(c2_body),
       f"{c2_st} {detail_of(c2_body)}")
+
+
+# ==========================================================================
+# Coordinator supplementary section (integration): section 7.3 landing
+# revalidation connection for section 9.5 revocation. The integrated
+# candidate already carries the connection in domain_g106
+# (_revalidate_destination catches E-REVOKED-ENTITY from
+# resolve_ref_entity and fails the posting with E-REVALIDATION);
+# road 3b's fragment verified the g103 side only, so the landing-side
+# permanent checks are added here at integration (disclosed in the
+# review package).
+# ==========================================================================
+c2_job3, _s, _b = run_job({
+    "M3": [M3_H, row(M3_H, **{
+        "当事者キー": "PA-C2P", "当事者コード": "PA-C2P", "区分": "個人",
+        "氏名／法人名": "Party PA-C2P"})]})
+walk_to_approved(c2_job3)
+c2_st, c2_body = execute(c2_job3)
+check("c2/7.3 fixture: payee party job posts",
+      c2_st == 200 and job_status(c2_job3) == "POSTED",
+      f"{c2_st} {detail_of(c2_body)}")
+sql1(f"""INSERT INTO remittance_destinations
+  (tenant_id, payee_party_id, destination_version, bank_code,
+   branch_code, bank_account_type, bank_account_number,
+   bank_account_holder, status, effective_from, created_actor_type)
+  VALUES (1, {party_id('PA-C2P')}, 1, '0001', '001', 'ORDINARY',
+   '7654321', 'C2 Payee', 'ACTIVE', '2026-01-01', 'USER')""")
+sql1(f"""INSERT INTO remittance_destinations
+  (tenant_id, payee_party_id, destination_version, bank_code,
+   branch_code, bank_account_type, bank_account_number,
+   bank_account_holder, status, effective_from, created_actor_type)
+  VALUES (1, {party_id('PA-C2T')}, 1, '0001', '001', 'ORDINARY',
+   '7654322', 'C2 Tenant', 'ACTIVE', '2026-01-01', 'USER')""")
+c2_acct_st, c2_acct_body = exec_c.call("POST", f"{G103}/fund-accounts", {
+    "account_code": f"C2-{TAG}", "account_name": f"C2-{TAG}",
+    "account_type": "OWNER_FUNDS", "is_simulated": False,
+    "bank_code": "0010", "branch_code": "010",
+    "bank_account_type": "ORDINARY", "bank_account_number": "7654321",
+    "bank_account_holder": "ビーヨン",
+    "capabilities": ["CAN_COLLECT", "CAN_PAYOUT", "CAN_INTERNAL"]})
+check("c2/7.3 fixture: fund account created",
+      c2_acct_st in (200, 201), f"{c2_acct_st} {detail_of(c2_acct_body)}")
+c2_root_c2p = _int(sql1(
+    "SELECT id FROM master_source_registry WHERE tenant_id=1 "
+    f"AND source_identity_key='{SYSTEM}:{NS}:PARTY:PA-C2P'"))
+c2_st, c2_body = exec_c.call(
+    "POST", f"{G106}/registry/roots/{c2_root_c2p}/revoke-entity",
+    {"reason": "c2 landing revalidation fixture"})
+check("c2/7.3 fixture: payee party entity revocation lands",
+      c2_st == 200
+      and sql1("SELECT COALESCE(registration_revoked_at, 'NULL') "
+               f"FROM parties WHERE id={party_id('PA-C2P')}") != "NULL",
+      f"{c2_st} {detail_of(c2_body)}")
+
+
+def c2_f10_job(payee, basis, settlement):
+    return opening_job(
+        {"F10": [F10_H, row(F10_H, **{
+            "精算キー": settlement, "義務連番": 1, "帰属根拠キー": basis,
+            "未清償残額": 30000, "保管口座キー": f"C2-{TAG}",
+            "実行主体": "旧管理会社", "試行日": "2026-11-20",
+            "銀行証拠参照": "EV-C2", "出金証拠状態": "UNVERIFIABLE",
+            "送金先当事者キー": payee, "目的地バージョン": 1,
+            "契约キー": "MC-C2L", "試行金額": 30000})]},
+        declarations=(("MC-C2L", "ITEMS_DECLARED"),))
+
+
+c2_job_rev, (c2_st, c2_body) = c2_f10_job("PA-C2P", "BK-C2R", "STL-C2R")
+check("9.5/7.3 landing: F10 naming a revoked payee fails posting "
+      "(E-REVALIDATION via E-REVOKED-ENTITY), job not POSTED",
+      c2_st != 200 and job_status(c2_job_rev) != "POSTED",
+      f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_rev)}")
+c2_job_live, (c2_st, c2_body) = c2_f10_job("PA-C2T", "BK-C2L", "STL-C2L")
+check("9.5/7.3 landing (positive control): F10 naming the live payee "
+      "posts as before",
+      c2_st == 200 and job_status(c2_job_live) == "POSTED",
+      f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_live)}")
