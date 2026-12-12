@@ -39,6 +39,7 @@ from backend import domain_g102
 from backend import domain_g103
 from backend import domain_g104
 from backend import domain_g105
+from backend import domain_g106
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -8376,6 +8377,8 @@ domain_g103.register_g103_routes(app, connect, require_actor, audit,
 domain_g104.register_g104_routes(app, connect, require_actor, audit,
                                  normalize_role=_normalized_role)
 domain_g105.register_g105_routes(app, connect, require_actor, audit,
+                                 normalize_role=_normalized_role)
+domain_g106.register_g106_routes(app, connect, require_actor, audit,
                                  normalize_role=_normalized_role)
 
 
