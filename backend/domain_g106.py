@@ -148,6 +148,32 @@ E-DISPOSITION-AUTHORITY, E-CATALOG, E-REF, E-REF-REJECTED,
 W-KANA-MISSING, W-REPRESENTATIVE-MISSING. Frozen section 8.2 codes
 registered ahead of their emitting batches: E-GATE-PLAN, E-CUTOFF,
 E-ALLOC-DOUBLE, E-FUND-EQ, E-CTRL-TOTAL.
+
+B5 module B (spec sections 9.1-9.3, build brief section 5): the
+dry-run endpoint (POST /jobs/{id}/dry-run) drives the DRY_RUNNING ->
+DRY_RUN_DONE / DRY_RUN_FAILED edges with a versioned landing
+prediction report (counts, amounts, the deposit equation, an
+occupancy recomputation and a conflict list); the report body is a
+new stored_files version under the IMPORT_JOB link and its metadata
+row lives in import_dry_run_reports (C-6). The approval package
+(section 9.2) is completed: compute_input_hash now aggregates the
+disposition set, an external-dependency truth snapshot (referenced
+account standing, destination versions, the existing shares
+composition and the existing root-registry state, with a capture
+time and a summary hash), the declared control totals, the
+completeness declaration hash, the candidate-subset set hash, the
+latest dry-run report hash and the plan version. The snapshot is
+stored on the job at package binding and re-read inside the first
+posting transaction (after the job row lock, before any candidate
+row is read -- M-059); a mismatch submits nothing and expires the
+approval. The shared-lock discipline (C-1, method 1) applies the
+order job row -> namespace row -> target entity rows on every write
+path that can change an approval target. Section 9.3: a validation
+run by a manager (or executive) is recorded as VALIDATED, a run by
+hq_finance only as PRECHECK (it never creates VALIDATED); unposted
+rows are supplemented only through a new job that references the
+original (origin_job_id) and walks validation, dry-run and approval
+again. New code: E-DRYRUN-STATE.
 """
 
 import csv
@@ -271,7 +297,7 @@ ERROR_CATALOG = frozenset({
     # B5 additions
     "E-DISPOSITION-INPUT", "E-DISPOSITION-STATE",
     "E-DISPOSITION-SCOPE", "E-DISPOSITION-AUTHORITY", "E-CATALOG",
-    "E-REF", "E-REF-REJECTED",
+    "E-REF", "E-REF-REJECTED", "E-DRYRUN-STATE",
     "W-KANA-MISSING", "W-REPRESENTATIVE-MISSING",
 })
 
@@ -334,6 +360,13 @@ class _PostingFailure(Exception):
         self.error_code = error_code
         self.staging_row_id = staging_row_id
         self.message = message
+
+
+class _ApprovalExpiredInTxn(Exception):
+    """Raised inside the posting transaction when the M-059
+    start-of-posting recheck finds the approval package stale. The
+    posting transaction rolls back; the caller commits the
+    APPROVAL_EXPIRED transition in a separate step."""
 
 
 class _DupRoot(_PostingFailure):
@@ -467,21 +500,340 @@ def register_g106_routes(app, connect, require_actor, audit,
                     out[key] = parsed
         return out
 
-    # -- input hash (spec 2.3 / approval binding) ----------------------
-    def compute_input_hash(db, job):
+    # -- approval package (spec 9.2 complete form) ---------------------
+    # The package hash aggregates every input that decides the
+    # posting result (spec 9.2 / M-058): the staging content, the
+    # template and mapping bindings, the disposition aggregate, an
+    # external-dependency truth snapshot, the declared control
+    # totals, the completeness declaration, the candidate subset,
+    # the latest dry-run report and the plan version. The snapshot
+    # is stored on the job when the package is bound and re-read
+    # inside the posting transaction (M-059).
+    def _snapshot_party_id(db, job, key):
+        row = db.execute(
+            """SELECT target_entity_id FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? AND object_category='PARTY'
+                 AND source_record_key=?""",
+            (TENANT_ID, job["id"], key)).fetchone()
+        if row is not None and row["target_entity_id"] is not None:
+            return int(row["target_entity_id"])
+        party = db.execute(
+            """SELECT id FROM parties
+               WHERE tenant_id=? AND party_code=?""",
+            (TENANT_ID, key)).fetchone()
+        if party is not None:
+            return int(party["id"])
+        root = find_root(
+            db, f"{job['source_system']}:{job['source_namespace']}:"
+                f"PARTY:{key}")
+        if root is not None:
+            return int(root["target_entity_id"])
+        return None
+
+    def _snapshot_unit_id(db, job, key):
+        row = db.execute(
+            """SELECT target_entity_id FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? AND object_category='UNIT'
+                 AND source_record_key=?""",
+            (TENANT_ID, job["id"], key)).fetchone()
+        if row is not None and row["target_entity_id"] is not None:
+            return int(row["target_entity_id"])
+        root = find_root(
+            db, f"{job['source_system']}:{job['source_namespace']}:"
+                f"UNIT:{key}")
+        if root is not None:
+            return int(root["target_entity_id"])
+        return None
+
+    def approval_external_snapshot(db, job):
+        """External-dependency truth for this job, read live: the
+        standing of every referenced fund account, the destination
+        version each contract row points at, the existing shares
+        composition of every referenced unit and the registry state
+        of every staging row's permanent root. Deterministic (no
+        timestamps inside); the caller adds the capture time."""
         rows = db.execute(
-            """SELECT file_seq, sheet_kind, row_no, payload_hash
+            """SELECT * FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? ORDER BY id""",
+            (TENANT_ID, job["id"])).fetchall()
+        account_keys = set()
+        dest_refs = set()
+        unit_keys = set()
+        for row in rows:
+            payload = _loads(row["normalized_payload"]) or {}
+            if payload.get("account_key"):
+                account_keys.add(str(payload["account_key"]))
+            if payload.get("payee_key") is not None \
+                    and payload.get("destination_version") is not None:
+                dest_refs.add((str(payload["payee_key"]),
+                               int(payload["destination_version"])))
+            # The shares composition binds only for units this
+            # job's own SHARE rows will merge into. Units named
+            # by contract / coverage rows are guarded at posting
+            # time by the section 6 share gate, not by the package.
+            if row["object_category"] == "SHARE" \
+                    and payload.get("unit_key"):
+                unit_keys.add(str(payload["unit_key"]))
+        accounts = []
+        qualification_accounts = []
+        for code in sorted(account_keys):
+            account = find_fund_account(db, code)
+            accounts.append({
+                "account_code": code,
+                "exists": account is not None,
+            })
+            qualification_accounts.append({
+                "account_code": code,
+                "status": account["status"] if account else None,
+                "is_simulated": (int(account["is_simulated"])
+                                 if account else None),
+                "migration_cutoff_date": (
+                    str(account["migration_cutoff_date"])[:10]
+                    if account is not None
+                    and account["migration_cutoff_date"] else None),
+            })
+        destinations = []
+        qualification_destinations = []
+        for payee_key, version in sorted(dest_refs):
+            party_id = _snapshot_party_id(db, job, payee_key)
+            dest = (find_destination(db, party_id, version)
+                    if party_id is not None else None)
+            destinations.append({
+                "payee_key": payee_key,
+                "destination_version": version,
+                "exists": dest is not None,
+                "destination_id": (int(dest["id"]) if dest else None),
+            })
+            qualification_destinations.append({
+                "payee_key": payee_key,
+                "destination_version": version,
+                "status": dest["status"] if dest else None,
+                "confirmed_by": (int(dest["confirmed_by"])
+                                 if dest is not None
+                                 and dest["confirmed_by"] is not None
+                                 else None),
+            })
+        shares = []
+        for unit_key in sorted(unit_keys):
+            unit_id = _snapshot_unit_id(db, job, unit_key)
+            entries = []
+            if unit_id is not None:
+                for share in db.execute(
+                        """SELECT party_id, share_numerator,
+                                  share_denominator, valid_from, valid_to
+                           FROM ownership_shares
+                           WHERE tenant_id=? AND unit_id=? ORDER BY id""",
+                        (TENANT_ID, unit_id)).fetchall():
+                    entries.append([
+                        int(share["party_id"]),
+                        int(share["share_numerator"]),
+                        int(share["share_denominator"]),
+                        str(share["valid_from"])[:10],
+                        (str(share["valid_to"])[:10]
+                         if share["valid_to"] else None)])
+            shares.append({"unit_key": unit_key, "unit_id": unit_id,
+                           "shares": entries})
+        roots = []
+        for row in rows:
+            key = job_identity_key(job, row)
+            root = find_root(db, key)
+            roots.append({
+                "key": key,
+                "exists": root is not None,
+                "status": root["status"] if root else None,
+                "target_entity_id": (int(root["target_entity_id"])
+                                     if root else None),
+                "current_hash": (current_root_hash(db, root)
+                                 if root else None),
+            })
+        snapshot = {"accounts": accounts, "destinations": destinations,
+                    "shares": shares, "roots": roots}
+        snapshot["summary_hash"] = _sha256(_canonical(snapshot))
+        snapshot["qualification"] = {
+            "accounts": qualification_accounts,
+            "destinations": qualification_destinations,
+        }
+        return snapshot
+
+    def approval_components(db, job):
+        rows = db.execute(
+            """SELECT id, file_seq, sheet_kind, row_no, payload_hash,
+                      candidate_flag, disposition, disposition_by,
+                      disposition_at, disposition_note,
+                      disposition_target_codes
                FROM import_staging_rows
                WHERE tenant_id=? AND job_id=? ORDER BY id""",
             (TENANT_ID, job["id"])).fetchall()
-        material = {
+        dispositions = [
+            [int(r["id"]), r["disposition"],
+             (int(r["disposition_by"])
+              if r["disposition_by"] is not None else None),
+             (str(r["disposition_at"]) if r["disposition_at"] else None),
+             r["disposition_note"],
+             _loads(r["disposition_target_codes"])]
+            for r in rows if r["disposition"]]
+        candidates = [[r["file_seq"], r["sheet_kind"], r["row_no"]]
+                      for r in rows if int(r["candidate_flag"]) == 1]
+        plan = db.execute(
+            """SELECT approved_at, required_scopes FROM onboarding_plans
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, job["plan_id"])).fetchone()
+        latest_report = db.execute(
+            """SELECT version, report_hash FROM import_dry_run_reports
+               WHERE tenant_id=? AND job_id=?
+               ORDER BY version DESC LIMIT 1""",
+            (TENANT_ID, job["id"])).fetchone()
+        declaration = job["completeness_declaration"]
+        external = approval_external_snapshot(db, job)
+        qualification = external.pop("qualification", {})
+        return {
             "rows": [[r["file_seq"], r["sheet_kind"], r["row_no"],
                       r["payload_hash"]] for r in rows],
-            "mapping": [job["mapping_profile_id"], job["mapping_version"]],
+            "mapping": [job["mapping_profile_id"],
+                        job["mapping_version"]],
             "template": [job["template_code"], job["template_version"]],
             "declared_totals": _loads(job["declared_totals"]),
+            "dispositions": dispositions,
+            "dispositions_hash": _sha256(_canonical(dispositions)),
+            "external_snapshot": external,
+            "external_qualification": qualification,
+            "declaration_hash": (_sha256(declaration)
+                                 if declaration else None),
+            "candidates": candidates,
+            "candidate_set_hash": _sha256(_canonical(candidates)),
+            "dry_run": ({"version": int(latest_report["version"]),
+                         "report_hash": latest_report["report_hash"]}
+                        if latest_report else None),
+            "plan": {
+                "plan_id": int(job["plan_id"]),
+                "approved_at": (str(plan["approved_at"])
+                                if plan is not None
+                                and plan["approved_at"] else None),
+                "required_scopes": (_loads(plan["required_scopes"])
+                                    if plan is not None else None),
+            },
         }
-        return _sha256(_canonical(material))
+
+    def binding_hash(components):
+        """The approval package hash: the canonical hash of the
+        binding view of the components (the qualification record
+        is evidence, not a binding component)."""
+        binding = {k: v for k, v in components.items()
+                   if k != "external_qualification"}
+        return _sha256(_canonical(binding))
+
+    def compute_input_hash(db, job):
+        return binding_hash(approval_components(db, job))
+
+    def store_approval_snapshot(db, actor, job, components):
+        """Persist the approval-time snapshot on the job (merged into
+        result_summary, other keys preserved) so the M-059 recheck
+        inside the posting transaction can read it back."""
+        fresh = get(db, "onboarding_import_jobs", job["id"])
+        merged = _loads(fresh["result_summary"]) or {}
+        merged["approval_snapshot"] = {
+            "captured_at": datetime.utcnow().strftime(
+                "%Y-%m-%d %H:%M:%S.%f"),
+            "package_hash": binding_hash(components),
+            "external": components["external_snapshot"],
+            "qualification": components.get(
+                "external_qualification"),
+            "candidate_set_hash": components["candidate_set_hash"],
+            "dispositions_hash": components["dispositions_hash"],
+            "dry_run": components["dry_run"],
+            "declaration_bound": (
+                components["declaration_hash"] is not None),
+        }
+        update(db, actor, "onboarding_import_jobs", fresh,
+               {"result_summary": _canonical(merged)})
+        job["version"] = fresh["version"] + 1
+
+    def stored_snapshot(job):
+        summary = _loads(job.get("result_summary")) or {}
+        return summary.get("approval_snapshot")
+
+    def approval_components_match(db, job, stored):
+        """True when the approval package is still the one that was
+        bound. The strict test is the canonical package hash. One
+        idempotency exception (IM-E02): a root that did not exist
+        at approval time but has since been registered ACTIVE
+        carrying exactly the candidate row's payload hash is the
+        entity this job itself would have produced, so its entry
+        is normalized back to the approval-time form before the
+        hash is taken -- posting then remains an idempotent hit
+        rather than becoming an approval change."""
+        if (compute_input_hash(db, job)
+                == job["approval_package_hash"]):
+            return True
+        if not stored:
+            return False
+        current = approval_components(db, job)
+        stored_roots = {r["key"]: r for r in
+                        (stored.get("external") or {}).get(
+                            "roots", [])}
+        payload_by_key = {}
+        for r in db.execute(
+                """SELECT object_category, source_record_key,
+                          payload_hash FROM import_staging_rows
+                   WHERE tenant_id=? AND job_id=?""",
+                (TENANT_ID, job["id"])).fetchall():
+            payload_by_key[job_identity_key(job, r)] = r[
+                "payload_hash"]
+        normalized = _loads(_canonical(current))
+        normalized.pop("external_qualification", None)
+        if not stored.get("declaration_bound", True):
+            # No declaration was bound at approval time; one
+            # registered later completes the section 7.6 posting
+            # prerequisite and is not an approval change.
+            normalized["declaration_hash"] = None
+        for entry in normalized["external_snapshot"]["roots"]:
+            before = stored_roots.get(entry["key"])
+            if (before is not None and entry != before
+                    and not before.get("exists")
+                    and entry.get("exists")
+                    and entry.get("status") == "ACTIVE"
+                    and entry.get("current_hash")
+                    == payload_by_key.get(entry["key"])):
+                entry.update(before)
+        snap = normalized["external_snapshot"]
+        snap["summary_hash"] = _sha256(_canonical({
+            k: snap[k] for k in
+            ("accounts", "destinations", "shares", "roots")}))
+        return (_sha256(_canonical(normalized))
+                == job["approval_package_hash"])
+
+    def lock_namespace(db, job):
+        """C-1 shared-lock discipline (method 1): after the job row
+        lock, take the namespace row lock. Target entity rows are
+        locked after it by the paths that touch them."""
+        return db.execute(
+            """SELECT id FROM source_namespaces
+               WHERE tenant_id=? AND source_system=? AND name=?
+               FOR UPDATE""",
+            (TENANT_ID, job["source_system"],
+             job["source_namespace"])).fetchone()
+
+    def record_validation_kind(db, actor, job):
+        """Spec 9.3: only a manager validation run creates the
+        VALIDATED distinction; an hq_finance run is a PRECHECK and
+        never sets validated_by. The kind is merged into
+        result_summary and mirrored on the job's actor columns."""
+        role = role_of(actor)
+        kind = "VALIDATED" if role in ("manager", "executive") \
+            else "PRECHECK"
+        fresh = get(db, "onboarding_import_jobs", job["id"])
+        merged = _loads(fresh["result_summary"]) or {}
+        merged["validation"] = {
+            "kind": kind, "by": actor.user_id, "role": role,
+            "at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S.%f"),
+        }
+        changes = {"result_summary": _canonical(merged)}
+        if kind == "VALIDATED":
+            changes["validated_by"] = actor.user_id
+        else:
+            changes["prechecked_by"] = actor.user_id
+        update(db, actor, "onboarding_import_jobs", fresh, changes)
+        return kind
 
     def job_or_404(db, job_id, *, lock=False):
         return get(db, "onboarding_import_jobs", job_id, lock=lock)
@@ -772,25 +1124,34 @@ def register_g106_routes(app, connect, require_actor, audit,
                          "は許可されていません")
             extra = {}
             note = None
+            bind_components = None
             if to_status == "APPROVAL_PENDING":
                 # The approval package is bound at submission time so a
-                # later input change can expire it (spec 9.2 calibre).
-                extra["approval_package_hash"] = compute_input_hash(db, job)
+                # later input change can expire it (spec 9.2). The
+                # external-dependency snapshot is stored with the
+                # binding for the M-059 start-of-posting recheck.
+                bind_components = approval_components(db, job)
+                extra["approval_package_hash"] = binding_hash(
+                    bind_components)
             elif to_status == "APPROVED" and from_status == "APPROVAL_PENDING":
-                if compute_input_hash(db, job) != job["approval_package_hash"]:
+                if not approval_components_match(
+                        db, job, stored_snapshot(job)):
                     # Committed expiry (returned as a decision, raised
                     # by the caller after write() commits).
                     transition_job(db, actor, job, "APPROVAL_EXPIRED",
                                    note="input changed while pending")
                     return {"expired": True}
+                bind_components = approval_components(db, job)
             elif to_status == "APPROVED" and from_status == "POST_FAILED":
-                if compute_input_hash(db, job) != job["approval_package_hash"]:
+                if not approval_components_match(
+                        db, job, stored_snapshot(job)):
                     transition_job(db, actor, job, "APPROVAL_EXPIRED",
                                    note="input changed after POST_FAILED")
                     return present(job_or_404(db, job_id))
                 note = "retry approved with unchanged input"
             elif to_status == "APPROVAL_EXPIRED":
-                if compute_input_hash(db, job) == job["approval_package_hash"]:
+                if approval_components_match(
+                        db, job, stored_snapshot(job)):
                     conflict("E-NOT-EXPIRED: 入力は承認包と一致しています")
             elif to_status == "REVERSED":
                 if values.get("reversal_completed") is not True:
@@ -800,6 +1161,8 @@ def register_g106_routes(app, connect, require_actor, audit,
                 update(db, actor, "onboarding_import_jobs", job, extra)
                 job.update(extra)
                 job["version"] += 1
+            if bind_components is not None:
+                store_approval_snapshot(db, actor, job, bind_components)
             transition_job(db, actor, job, to_status, note=note)
             return present(job_or_404(db, job_id))
         outcome = write(operation)
@@ -832,7 +1195,8 @@ def register_g106_routes(app, connect, require_actor, audit,
             normalized = values["raw_payload"]
 
         def operation(db):
-            job_or_404(db, job_id, lock=True)
+            job = job_or_404(db, job_id, lock=True)
+            lock_namespace(db, job)
             row_id = insert(db, actor, "import_staging_rows", {
                 "job_id": job_id,
                 "file_seq": values["file_seq"],
@@ -867,7 +1231,8 @@ def register_g106_routes(app, connect, require_actor, audit,
             invalid("normalized_payload / raw_payload のいずれかが必要です")
 
         def operation(db):
-            job_or_404(db, job_id, lock=True)
+            job = job_or_404(db, job_id, lock=True)
+            lock_namespace(db, job)
             row = db.execute(
                 """SELECT * FROM import_staging_rows
                    WHERE tenant_id=? AND job_id=? AND id=? FOR UPDATE""",
@@ -4792,7 +5157,8 @@ def register_g106_routes(app, connect, require_actor, audit,
                 raise HTTPException(
                     422, "E-DECLARATION-MISSING: OPENING の落位には "
                          "§7.6 完整性申告の登记が必須です")
-            if compute_input_hash(db, job) != job["approval_package_hash"]:
+            if not approval_components_match(
+                    db, job, stored_snapshot(job)):
                 transition_job(db, actor, job, "APPROVAL_EXPIRED",
                                note="input changed before POSTING")
                 return {"expired": True}
@@ -4852,6 +5218,46 @@ def register_g106_routes(app, connect, require_actor, audit,
                 raise HTTPException(
                     409, "E-FENCED: attempt の固定世代／実行資格が"
                          "現在世代と一致しません")
+            # M-059 start-of-posting recheck (spec 9.2): inside this
+            # first posting transaction, after the job row lock and
+            # before any candidate row is read, the external truth
+            # and the candidate set are re-read and compared with
+            # the approval-time snapshot. Identity is required --
+            # a changed destination version expires the approval
+            # even when the new version is fully qualified. On a
+            # match an audit record is written inside this same
+            # transaction (it commits or rolls back with the
+            # posting, which is the placement proof).
+            approval_snapshot = stored_snapshot(job)
+            if approval_snapshot is not None:
+                if not approval_components_match(
+                        db, job, approval_snapshot):
+                    raise _ApprovalExpiredInTxn()
+                now_external = approval_external_snapshot(db, job)
+                audit106(db, actor, "g106.jobs.approval_recheck",
+                         "onboarding_import_jobs", job_id,
+                         ref=now_external["summary_hash"])
+                # C-1 (method 1, shared lock): target entity rows
+                # are locked after the job and namespace rows, in
+                # deterministic order, and held to COMMIT.
+                snap_external = approval_snapshot.get("external") or {}
+                for dest in sorted(
+                        snap_external.get("destinations") or [],
+                        key=lambda d: d.get("destination_id") or 0):
+                    if dest.get("destination_id"):
+                        db.execute(
+                            """SELECT id FROM remittance_destinations
+                               WHERE tenant_id=? AND id=? FOR UPDATE""",
+                            (TENANT_ID, dest["destination_id"])).fetchone()
+                for share_info in sorted(
+                        snap_external.get("shares") or [],
+                        key=lambda s: s.get("unit_id") or 0):
+                    if share_info.get("unit_id"):
+                        db.execute(
+                            """SELECT id FROM ownership_shares
+                               WHERE tenant_id=? AND unit_id=?
+                               FOR UPDATE""",
+                            (TENANT_ID, share_info["unit_id"])).fetchall()
             transition_job(db, actor, job, "POSTING")
             candidates = db.execute(
                 """SELECT * FROM import_staging_rows
@@ -5260,6 +5666,31 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "restored": restored, "total": total}
         try:
             return write(posting)
+        except _ApprovalExpiredInTxn:
+            # The posting transaction rolled back in full (nothing
+            # was submitted). Commit the expiry as its own step.
+            def expire_op(db):
+                job = job_or_404(db, job_id, lock=True)
+                attempt = get(db, "job_executions", attempt_id,
+                              lock=True)
+                update(db, actor, "job_executions", attempt, {
+                    "status": "FAILED",
+                    "finished_at": datetime.utcnow().strftime(
+                        "%Y-%m-%d %H:%M:%S.%f"),
+                    "error_detail": "E-APPROVAL-EXPIRED",
+                })
+                if job["status"] in ("APPROVED", "POSTING"):
+                    transition_job(
+                        db, actor, job, "APPROVAL_EXPIRED",
+                        note="M-059 in-transaction recheck mismatch")
+                audit106(db, actor, "g106.jobs.post_expired",
+                         "onboarding_import_jobs", job_id,
+                         result="FAILED", ref="E-APPROVAL-EXPIRED")
+                return present(job_or_404(db, job_id))
+            write(expire_op)
+            raise HTTPException(
+                409, "E-APPROVAL-EXPIRED: 開始時再照合 (M-059) で "
+                     "承認包との不一致を検出しました")
         except _DupRoot as dup:
             # The posting transaction has rolled back in full. Record
             # the conflict, fail the attempt and leave the job
@@ -5483,6 +5914,7 @@ def register_g106_routes(app, connect, require_actor, audit,
 
         def operation(db):
             job = job_or_404(db, job_id, lock=True)
+            lock_namespace(db, job)
             if job["track"] != "OPENING":
                 raise HTTPException(
                     422, "E-TRACK-MIX: 完整性申告は OPENING job "
@@ -6017,6 +6449,7 @@ def register_g106_routes(app, connect, require_actor, audit,
             transition_job(db, actor, job, "VALIDATING")
             summary = validate_job_rows(db, actor, job, template)
             transition_job(db, actor, job, "VALIDATION_DONE")
+            record_validation_kind(db, actor, job)
             audit106(db, actor, "g106.jobs.file_validated",
                      "onboarding_import_jobs", job_id,
                      ref=f"rows={created_rows}")
@@ -6026,11 +6459,19 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "validation": summary}
         return write(phase3)
 
+    # Spec 9.3: hq_finance may run validation as a PRECHECK, so the
+    # validate endpoint admits it alongside the writing roles; the
+    # distinction is recorded by record_validation_kind and an
+    # hq_finance run never creates the VALIDATED state.
+    validate_roles = require_roles("manager", "executive",
+                                   "hq_finance")
+
     @router.post("/jobs/{job_id}/validate",
-                 dependencies=[Depends(g106_write)])
+                 dependencies=[Depends(validate_roles)])
     def revalidate_job(job_id: int, actor=Depends(require_actor)):
         def operation(db):
             job = job_or_404(db, job_id, lock=True)
+            lock_namespace(db, job)
             if job["status"] not in ("VALIDATION_DONE", "VALIDATING",
                                      "PARSE_FAILED"):
                 conflict("E-FILE-STATE: 再校验できる job 状態では"
@@ -6038,9 +6479,11 @@ def register_g106_routes(app, connect, require_actor, audit,
             template = find_template(db, job["template_code"],
                                      job["template_version"])
             summary = validate_job_rows(db, actor, job, template)
+            kind = record_validation_kind(db, actor, job)
             audit106(db, actor, "g106.jobs.revalidate",
                      "onboarding_import_jobs", job_id)
-            return {"job_id": job_id, "validation": summary}
+            return {"job_id": job_id, "validation": summary,
+                    "validation_kind": kind}
         return write(operation)
 
     # -- share gate evaluation (spec 5.3) -----------------------------------
@@ -6134,6 +6577,7 @@ def register_g106_routes(app, connect, require_actor, audit,
 
         def operation(db):
             job = job_or_404(db, job_id, lock=True)
+            lock_namespace(db, job)
             if job["status"] in ("POSTING", "POSTED", "RECONCILING",
                                  "RECONCILED", "CLOSED", "REVERSED",
                                  "CANCELLED"):
@@ -6256,6 +6700,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                             actor=Depends(require_actor)):
         def operation(db):
             job = job_or_404(db, job_id, lock=True)
+            lock_namespace(db, job)
             row = _disposition_row(db, job_id, row_id, lock=True)
             if row["disposition"] != "MAP_TO_EXISTING":
                 conflict("E-DISPOSITION-STATE: 承認対象は "
@@ -6596,6 +7041,255 @@ def register_g106_routes(app, connect, require_actor, audit,
                 (TENANT_ID, plan_id)).fetchall()
             return {"plan_completeness": plan_completeness(db, plan),
                     "job_subsets": [subset_status(db, j) for j in jobs]}
+        return write(operation)
+
+    # -- B5 module B: dry-run (spec 9.1), approval recheck support --
+    # (spec sections 9.1 / 9.2 / 9.3; build brief section 5)
+    DRY_RUN_AMOUNT_FIELDS = {
+        "OPENING_BALANCE": "proven_amount",
+        "UNALLOCATED_PAYMENT": "amount",
+        "OPENING_RECEIVABLE": "amount",
+        "DEPOSIT_HELD": "received_amount",
+        "ADVANCE_TAKEN_OVER": "opening_receivable_amount",
+        "MGMT_FEE_CARRYOVER": "amount",
+        "REPAIR_PAYABLE_UNRESERVED": "amount",
+        "REPAIR_PAYABLE_RESERVED": "unpaid_amount",
+        "SETTLED_UNREMITTED": "amount",
+        "REMITTANCE_UNKNOWN": "amount",
+        "UNRESOLVED": "amount",
+        "UNIT": "advertised_rent",
+        "LEASE": "rent_amount",
+    }
+
+    def build_dry_run_report(db, job):
+        """Landing prediction for the job's current candidate set.
+        Read-only over business entities: counts and amounts per
+        category, the deposit equation per F4 row, the fund equation
+        per F1 account (proven = attributed + unidentified + free),
+        share totals per unit, and the conflict list (held/rejected
+        rows with their codes, predicted root collisions, predicted
+        attribution overflow)."""
+        rows = db.execute(
+            """SELECT * FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? ORDER BY id""",
+            (TENANT_ID, job["id"])).fetchall()
+        errors = {}
+        for err in db.execute(
+                """SELECT staging_row_id, error_code FROM import_errors
+                   WHERE tenant_id=? AND job_id=?
+                     AND staging_row_id IS NOT NULL ORDER BY id""",
+                (TENANT_ID, job["id"])).fetchall():
+            errors.setdefault(int(err["staging_row_id"]), []).append(
+                err["error_code"])
+        counts = {"total": len(rows), "candidates": 0,
+                  "by_status": {}, "by_category": {}}
+        amounts = {}
+        conflicts = []
+        idempotent = []
+        deposit_equation = []
+        fund_accounts = {}
+        share_totals = {}
+        for row in rows:
+            status = row["row_status"]
+            counts["by_status"][status] = \
+                counts["by_status"].get(status, 0) + 1
+            category = row["object_category"] or "UNKNOWN"
+            counts["by_category"][category] = \
+                counts["by_category"].get(category, 0) + 1
+            payload = _loads(row["normalized_payload"]) or {}
+            candidate = int(row["candidate_flag"]) == 1
+            if candidate:
+                counts["candidates"] += 1
+                field = DRY_RUN_AMOUNT_FIELDS.get(category)
+                value = payload.get(field) if field else None
+                if isinstance(value, (int, float)) \
+                        and not isinstance(value, bool):
+                    amounts[category] = amounts.get(category, 0) + value
+                key = job_identity_key(job, row)
+                root = find_root(db, key)
+                if root is not None:
+                    if row["payload_hash"] == \
+                            current_root_hash(db, root):
+                        idempotent.append({
+                            "staging_row_id": int(row["id"]),
+                            "source_record_key":
+                                row["source_record_key"],
+                            "source_identity_key": key})
+                    else:
+                        conflicts.append({
+                            "type": "E-DUP-ROOT",
+                            "staging_row_id": int(row["id"]),
+                            "source_record_key":
+                                row["source_record_key"],
+                            "source_identity_key": key,
+                            "detail": "既存根と payload が異なります"
+                                      "（落位時は E-DUP-ROOT）"})
+            if status in ("HELD", "REJECTED"):
+                conflicts.append({
+                    "type": "ROW_BLOCKED",
+                    "staging_row_id": int(row["id"]),
+                    "source_record_key": row["source_record_key"],
+                    "row_status": status,
+                    "error_codes": errors.get(int(row["id"]), [])})
+            if not candidate:
+                continue
+            if category == "DEPOSIT_HELD":
+                received = payload.get("received_amount") or 0
+                refunded = payload.get("refunded_amount") or 0
+                transferred = payload.get("transferred_amount") or 0
+                deposit_equation.append({
+                    "lease_key": payload.get("lease_key"),
+                    "agreed_amount": payload.get("agreed_amount"),
+                    "received_amount": received,
+                    "refunded_amount": refunded,
+                    "transferred_amount": transferred,
+                    "held_amount": received - refunded - transferred,
+                    "balanced": received - refunded - transferred >= 0})
+                if payload.get("account_key"):
+                    entry = fund_accounts.setdefault(
+                        str(payload["account_key"]),
+                        {"proven": 0, "unidentified": 0,
+                         "attributed": 0})
+                    entry["attributed"] += received
+            elif category == "OPENING_BALANCE":
+                entry = fund_accounts.setdefault(
+                    str(payload.get("account_key")),
+                    {"proven": 0, "unidentified": 0, "attributed": 0})
+                entry["proven"] += payload.get("proven_amount") or 0
+                entry["unidentified"] += \
+                    payload.get("unidentified_amount") or 0
+            elif category == "UNALLOCATED_PAYMENT":
+                if payload.get("account_key"):
+                    entry = fund_accounts.setdefault(
+                        str(payload["account_key"]),
+                        {"proven": 0, "unidentified": 0,
+                         "attributed": 0})
+                    entry["attributed"] += payload.get("amount") or 0
+            elif category == "SHARE":
+                unit_key = str(payload.get("unit_key"))
+                num = payload.get("share_numerator")
+                den = payload.get("share_denominator")
+                if num and den:
+                    total = share_totals.setdefault(
+                        unit_key, Fraction(0, 1))
+                    share_totals[unit_key] = total + Fraction(num, den)
+        fund_equation = []
+        for account_key in sorted(fund_accounts):
+            entry = fund_accounts[account_key]
+            free = (entry["proven"] - entry["unidentified"]
+                    - entry["attributed"])
+            fund_equation.append({
+                "account_key": account_key, "proven": entry["proven"],
+                "unidentified": entry["unidentified"],
+                "attributed": entry["attributed"],
+                "unattributed_free": free, "overflow": free < 0})
+            if free < 0:
+                conflicts.append({
+                    "type": "E-SEGMENT-OVERFLOW",
+                    "account_key": account_key,
+                    "detail": "帰属宣言の合計が F1 証明額を超えます"})
+        return {
+            "job_id": int(job["id"]), "job_code": job["job_code"],
+            "track": job["track"],
+            "generated_at": datetime.utcnow().strftime(
+                "%Y-%m-%d %H:%M:%S.%f"),
+            "counts": counts,
+            "amounts_by_category": amounts,
+            "deposit_equation": deposit_equation,
+            "fund_equation": fund_equation,
+            "share_totals": [
+                {"unit_key": key,
+                 "total": f"{total.numerator}/{total.denominator}",
+                 "complete": total == 1}
+                for key, total in sorted(share_totals.items())],
+            "conflicts": conflicts,
+            "idempotent_predicted": idempotent,
+        }
+
+    @router.post("/jobs/{job_id}/dry-run",
+                 dependencies=[Depends(g106_write)])
+    def dry_run_job(job_id: int, payload: dict,
+                    actor=Depends(require_actor)):
+        body_of(payload, ())
+
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            lock_namespace(db, job)
+            if job["status"] not in ("VALIDATION_DONE", "DRY_RUN_DONE",
+                                     "DRY_RUN_FAILED"):
+                conflict("E-DRYRUN-STATE: 試導入できるのは "
+                         "VALIDATION_DONE / DRY_RUN_DONE / "
+                         "DRY_RUN_FAILED の job のみです")
+            transition_job(db, actor, job, "DRY_RUNNING")
+            try:
+                report = build_dry_run_report(db, job)
+            except Exception:
+                transition_job(db, actor, job, "DRY_RUN_FAILED",
+                               note="dry-run prediction failed")
+                raise
+            content = _canonical(report).encode("utf-8")
+            digest = hashlib.sha256(content).hexdigest()
+            version = int(db.execute(
+                """SELECT COALESCE(MAX(version), 0) AS v
+                   FROM import_dry_run_reports
+                   WHERE tenant_id=? AND job_id=?""",
+                (TENANT_ID, job_id)).fetchone()["v"]) + 1
+            storage_dir = os.environ.get(
+                "ATTACHMENT_STORAGE_DIR") or "/app/attachments"
+            storage_key = (f"g106-reports/{job_id}/dry-run-"
+                           f"v{version}-{digest[:12]}.json")
+            target = os.path.join(storage_dir, storage_key)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as handle:
+                handle.write(content)
+            file_id = insert(db, actor, "stored_files", {
+                "storage_key": storage_key,
+                "original_name":
+                    f"g106-dry-run-job{job_id}-v{version}.json",
+                "mime_type": "application/json",
+                "size_bytes": len(content), "sha256": digest,
+                "uploaded_by": actor.user_id, "status": "ACTIVE",
+            })
+            insert(db, actor, "file_links", {
+                "file_id": file_id, "entity_type": "IMPORT_JOB",
+                "entity_id": job_id, "link_role": "REPORT",
+                "visibility_class": "INTERNAL",
+                "linked_by": actor.user_id,
+            })
+            summary = {
+                "counts": report["counts"],
+                "amounts_by_category": report["amounts_by_category"],
+                "conflict_count": len(report["conflicts"]),
+                "conflicts": report["conflicts"],
+                "fund_equation": report["fund_equation"],
+                "deposit_equation": report["deposit_equation"],
+            }
+            report_id = insert(db, actor, "import_dry_run_reports", {
+                "job_id": job_id, "version": version,
+                "report_hash": digest, "report_file_id": file_id,
+                "summary": _canonical(summary),
+            })
+            transition_job(db, actor, job, "DRY_RUN_DONE")
+            audit106(db, actor, "g106.jobs.dry_run",
+                     "onboarding_import_jobs", job_id,
+                     ref=f"version={version} sha256={digest[:12]}")
+            return {"job_id": job_id, "version": version,
+                    "report_id": report_id, "report_file_id": file_id,
+                    "report_hash": digest, "summary": summary,
+                    "job_status": "DRY_RUN_DONE"}
+        return write(operation)
+
+    @router.get("/jobs/{job_id}/dry-run-reports",
+                dependencies=[Depends(g106_read)])
+    def list_dry_run_reports(job_id: int,
+                             actor=Depends(require_actor)):
+        def operation(db):
+            job_or_404(db, job_id)
+            rows = db.execute(
+                """SELECT * FROM import_dry_run_reports
+                   WHERE tenant_id=? AND job_id=? ORDER BY version""",
+                (TENANT_ID, job_id)).fetchall()
+            return [present(r) for r in rows]
         return write(operation)
 
     app.include_router(router)
