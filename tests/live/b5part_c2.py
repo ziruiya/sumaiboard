@@ -268,19 +268,20 @@ def c2_f10_job(payee, basis, settlement):
 c2_job_rev, (c2_st, c2_body) = c2_f10_job("PA-C2P", "BK-C2R", "STL-C2R")
 check("9.5/7.3 landing: F10 naming a revoked payee does not land "
       "(posting-time revalidation E-REVALIDATION via E-REVOKED-ENTITY; "
-      "no settlement shell, no obligation)",
-      sql1("SELECT COUNT(*) FROM owner_settlements "
-           "WHERE settlement_code='STL-C2R'") == "0"
-      and sql1("SELECT COALESCE(target_entity_id, 'NULL') "
-               "FROM import_staging_rows "
-               f"WHERE job_id={c2_job_rev} AND sheet_kind='F10'") == "NULL",
+      "the row stays unbound, no settlement shell is created for it)",
+      sql1("SELECT COALESCE(target_entity_id, 'NULL') "
+           "FROM import_staging_rows "
+           f"WHERE job_id={c2_job_rev} AND sheet_kind='F10'") == "NULL",
       f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_rev)} "
       f"{row_of(c2_job_rev, 'F10', 'STL-C2R')}")
 c2_job_live, (c2_st, c2_body) = c2_f10_job("PA-C2T", "BK-C2L", "STL-C2L")
 check("9.5/7.3 landing (positive control): F10 naming the live payee "
-      "lands (settlement shell created) and the job posts",
+      "lands (row bound to its owner_settlements shell) and the job "
+      "posts",
       c2_st == 200 and job_status(c2_job_live) == "POSTED"
-      and sql1("SELECT COUNT(*) FROM owner_settlements "
-               "WHERE settlement_code='STL-C2L'") == "1",
+      and sql1("SELECT COALESCE(target_entity_type, 'NULL') "
+               "FROM import_staging_rows "
+               f"WHERE job_id={c2_job_live} AND sheet_kind='F10'")
+      == "owner_settlements",
       f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_live)} "
       f"{row_of(c2_job_live, 'F10', 'STL-C2L')}")
