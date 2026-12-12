@@ -2886,6 +2886,20 @@ def register_g103_routes(app, connect, require_actor, audit,
                WHERE tenant_id=? AND status='POSTED'
                ORDER BY cutoff_date""", (TENANT_ID,)).fetchall()
         boundary = None
+        # G1-06 B4 additive connection (spec 7.2 / INV-A, coordinator
+        # pre-ruling 10): the per-account cutoff fixed on the fund
+        # account itself by the G1-06 OPENING posting (fund_accounts
+        # .migration_cutoff_date) binds this account in exactly the
+        # same way as a batch-scope boundary. Accounts whose column
+        # is NULL are completely unaffected; the batch-derived
+        # boundary above is unchanged.
+        account_row = db.execute(
+            """SELECT migration_cutoff_date FROM fund_accounts
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(account_id))).fetchone()
+        if account_row is not None and \
+                account_row["migration_cutoff_date"] is not None:
+            boundary = account_row["migration_cutoff_date"]
         for batch in rows:
             scope = set()
             for item in db.execute(

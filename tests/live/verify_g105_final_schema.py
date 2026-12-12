@@ -5,8 +5,8 @@ nullability, the pre-existing-row reading of the identity-correction
 stage columns (existing rows read CONFIRMED), the business-key
 UNIQUEs of the touched tables and the named status CHECK against
 information_schema -- the T-2 lesson: existence-only checks are not
-accepted. Also pins the product shape after v29: 236 tables and the
-migration registry exactly {1..29}.
+accepted. Also pins the product shape after v30: 238 tables and the
+migration registry exactly {1..30}.
 """
 import os
 import sys
@@ -87,14 +87,14 @@ for table, cols in (
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..29}",
-       versions == ",".join(str(i) for i in range(1, 30)), versions)
+expect("migrations registry is exactly {1..30}",
+       versions == ",".join(str(i) for i in range(1, 31)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 236 (223 at v26 + 10 G1-06 B1 tables)", tables == "236",
+expect("table count is 238 (223 at v26 + 10 G1-06 B1 tables)", tables == "238",
        tables)
 
 TOTAL = 11

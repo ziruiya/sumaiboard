@@ -3,8 +3,8 @@
 Verifies the ten B1 tables against information_schema with exact
 column types / nullability, the business-key UNIQUEs and the named
 CHECKs -- the T-2 lesson: existence-only checks are not accepted.
-Also pins the product shape after v29: 236 tables and the migration
-registry exactly {1..29}. The expectations below are stated
+Also pins the product shape after v30: 238 tables and the migration
+registry exactly {1..30}. The expectations below are stated
 independently of the migration code (spec sections 1.2 / 1.3 / 2.1 /
 2.2 / 2.5 as the source).
 """
@@ -209,14 +209,14 @@ expect("legacy import_jobs has no B1 columns", n == "0", n)
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..29}",
-       versions == ",".join(str(i) for i in range(1, 30)), versions)
+expect("migrations registry is exactly {1..30}",
+       versions == ",".join(str(i) for i in range(1, 31)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 236 (235 at v28 + 1 B3 table)", tables == "236",
+expect("table count is 238 (235 at v28 + 1 B3 table)", tables == "238",
        tables)
 
 TOTAL = (len(COLUMN_SPECS) + len(UNIQUES) + len(CHECKS) + 5)

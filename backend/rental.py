@@ -1968,6 +1968,46 @@ TABLE_DEFINITIONS = {
             (domain_record_type IS NULL OR domain_record_type IN
              ('DOCUMENT_INSTANCE','RENEWAL_CASE','TERMINATION_CASE'))
     """,
+    # G1-06 B4 (spec 7.4): the two-layer opening attribution model.
+    # Layer 1 segments carry the attribution basis identity
+    # (basis_type / basis_key, spec 21.3); layer 2 allocations bind a
+    # segment to exactly one occupying object while ACTIVE (partial
+    # uniqueness via generated keys, the management_fee_deductions
+    # effective_key precedent).
+    "opening_fund_segments": """
+        fund_entry_id BIGINT NOT NULL, segment_key VARCHAR(255) NOT NULL,
+        purpose VARCHAR(24) NOT NULL, contract_id BIGINT,
+        amount BIGINT NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        basis_type VARCHAR(32), basis_key VARCHAR(255),
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, fund_entry_id, segment_key),
+        CONSTRAINT ck_ofs_purpose CHECK
+            (purpose IN ('DEPOSIT','RESERVATION','REMITTANCE',
+                         'UNALLOCATED_POOL','CONTRACT_FREE',
+                         'UNIDENTIFIED','UNATTRIBUTED_FREE')),
+        CONSTRAINT ck_ofs_status CHECK
+            (status IN ('ACTIVE','RELEASED','CONVERTED')),
+        CONSTRAINT ck_ofs_amount CHECK (amount > 0)
+    """,
+    "opening_allocations": """
+        segment_id BIGINT NOT NULL,
+        ref_object_type VARCHAR(24) NOT NULL, ref_object_id BIGINT NOT NULL,
+        amount BIGINT NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        active_segment_key BIGINT GENERATED ALWAYS AS
+            (CASE WHEN status = 'ACTIVE' THEN segment_id END) STORED,
+        active_ref_key VARCHAR(120) GENERATED ALWAYS AS
+            (CASE WHEN status = 'ACTIVE'
+             THEN CONCAT(ref_object_type, ':', ref_object_id) END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, active_segment_key),
+        UNIQUE (tenant_id, active_ref_key),
+        CONSTRAINT ck_oa_ref_type CHECK
+            (ref_object_type IN ('deposit','reservation','obligation',
+                                 'payment')),
+        CONSTRAINT ck_oa_status CHECK
+            (status IN ('ACTIVE','RELEASED')),
+        CONSTRAINT ck_oa_amount CHECK (amount > 0)
+    """,
     "import_templates": """
         template_code VARCHAR(32) NOT NULL, template_version VARCHAR(32) NOT NULL,
         eligibility VARCHAR(16) NOT NULL DEFAULT 'ELIGIBLE',
@@ -6058,6 +6098,110 @@ def verify_g106_b3_schema(db):
     return True
 
 
+
+G106_B4_NEW_TABLES = (
+    "opening_fund_segments", "opening_allocations",
+)
+
+G106_B4_COLUMN_SPECS = (
+    ("opening_fund_segments", "fund_entry_id", "bigint", "NO"),
+    ("opening_fund_segments", "segment_key", "varchar(255)", "NO"),
+    ("opening_fund_segments", "purpose", "varchar(24)", "NO"),
+    ("opening_fund_segments", "contract_id", "bigint", "YES"),
+    ("opening_fund_segments", "amount", "bigint", "NO"),
+    ("opening_fund_segments", "status", "varchar(16)", "NO"),
+    ("opening_fund_segments", "basis_type", "varchar(32)", "YES"),
+    ("opening_fund_segments", "basis_key", "varchar(255)", "YES"),
+    ("opening_allocations", "segment_id", "bigint", "NO"),
+    ("opening_allocations", "ref_object_type", "varchar(24)", "NO"),
+    ("opening_allocations", "ref_object_id", "bigint", "NO"),
+    ("opening_allocations", "amount", "bigint", "NO"),
+    ("opening_allocations", "status", "varchar(16)", "NO"),
+    ("opening_allocations", "active_segment_key", "bigint", "YES"),
+    ("opening_allocations", "active_ref_key", "varchar(120)", "YES"),
+    ("fund_accounts", "migration_cutoff_date", "date", "YES"),
+    ("fund_accounts", "migration_cutoff_batch_id", "bigint", "YES"),
+    ("migration_batch_items", "evidence_file_id", "bigint", "YES"),
+    ("onboarding_import_jobs", "completeness_declaration", "json", "YES"),
+    ("expense_items", "opening_source_key", "varchar(160)", "YES"),
+)
+
+G106_B4_UNIQUES = (
+    ("opening_fund_segments", ("tenant_id", "fund_entry_id", "segment_key")),
+    ("opening_allocations", ("tenant_id", "active_segment_key")),
+    ("opening_allocations", ("tenant_id", "active_ref_key")),
+    ("expense_items", ("tenant_id", "opening_source_key")),
+)
+
+G106_B4_NAMED_CHECKS = (
+    ("opening_fund_segments", "ck_ofs_purpose"),
+    ("opening_fund_segments", "ck_ofs_status"),
+    ("opening_fund_segments", "ck_ofs_amount"),
+    ("opening_allocations", "ck_oa_ref_type"),
+    ("opening_allocations", "ck_oa_status"),
+    ("opening_allocations", "ck_oa_amount"),
+)
+
+
+def add_g106_b4_schema(db):
+    """G1-06 B4 migration v30: the section 7.4 two-layer opening
+    attribution tables (opening_fund_segments / opening_allocations),
+    the per-account migration cutoff columns on fund_accounts
+    (section 7.2 / INV-A), the item-level evidence reference on
+    migration_batch_items (section 21.3), the completeness
+    declaration column on onboarding_import_jobs (section 7.6) and
+    the cross-batch opening expense identity on expense_items
+    (coordinator pre-ruling 8: F5 uniqueness and the F7/F8 mutual
+    exclusion enforced by the database). Additive only."""
+    for table in G106_B4_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g102_add_column(db, "fund_accounts", "migration_cutoff_date",
+                     "migration_cutoff_date DATE NULL")
+    _g102_add_column(db, "fund_accounts", "migration_cutoff_batch_id",
+                     "migration_cutoff_batch_id BIGINT NULL")
+    _g102_add_column(db, "migration_batch_items", "evidence_file_id",
+                     "evidence_file_id BIGINT NULL")
+    _g102_add_column(db, "onboarding_import_jobs",
+                     "completeness_declaration",
+                     "completeness_declaration JSON NULL")
+    _g102_add_column(
+        db, "expense_items", "opening_source_key",
+        "opening_source_key VARCHAR(160) GENERATED ALWAYS AS "
+        "(CASE WHEN source_type IN ('OPENING_ADVANCE','OPENING_REPAIR') "
+        "THEN CONCAT(source_type, ':', source_reference) END) STORED")
+    if not _g102_index_exists(db, "expense_items", "uq_ei_opening_source"):
+        db.execute(
+            "ALTER TABLE expense_items ADD UNIQUE KEY "
+            "uq_ei_opening_source (tenant_id, opening_source_key)")
+
+
+def verify_g106_b4_schema(db):
+    """Startup gate for the G1-06 B4 v30 objects (same discipline as
+    the B1 / B2 / B3 gates)."""
+    prefix = "G1-06 B4 migration v30 blocked: "
+    missing = []
+    for table in G106_B4_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B4_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B4_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B4_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -6092,7 +6236,8 @@ def ensure_rental_schema(db):
                              (26, add_g105_final_schema),
                              (27, add_g106_b1_schema),
                              (28, add_g106_b2_schema),
-                             (29, add_g106_b3_schema)):
+                             (29, add_g106_b3_schema),
+                             (30, add_g106_b4_schema)):
         if version in applied:
             continue
         if migrate:
@@ -6133,6 +6278,7 @@ def ensure_rental_schema(db):
     verify_g106_b1_schema(db)
     verify_g106_b2_schema(db)
     verify_g106_b3_schema(db)
+    verify_g106_b4_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
