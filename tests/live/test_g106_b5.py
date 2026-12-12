@@ -2137,17 +2137,14 @@ def d_opening_on(plan_id, sheets, cutoff, first_open):
     return job_id, st, body
 
 
-# -- integration (coordinator): fragment D runs in its own source
-# namespace. Fragments A-C register party roots under the shared
-# header namespace with identical source keys but payloads that
-# differ from D's condensed fixtures, which the shared namespace
-# rejects with a duplicate-root error at D's base job. Rebinding
-# the namespace here keeps D's roots distinct; A-C behaviour is
-# untouched (D is the last fragment).
-NS = f"NS-{TAG}-D"
-exec_c.call("POST", f"{G106}/source-namespaces", {
-    "source_system": SYSTEM, "name": NS,
-    "description": "b5 fragment D namespace"})
+# -- integration (coordinator): fragment D runs in the shared header
+# namespace and does NOT re-register the shared parties PA-OWN /
+# PA-PRI / PA-PAY / PA-TEN / PA-GUA: fragments A and C registered
+# them earlier in this suite, and fragment C's section 9.4 appends a
+# correction to the PA-PAY root, after which re-registering any of
+# them with the original payload raises E-DUP-ROOT at posting.
+# References from D's rows resolve by source key against those
+# shared roots; only the D-unique party PA-VEN is registered here.
 
 # -- base master/contract fixtures (condensed B4 setup) ---------------------
 sql1("DELETE FROM month_closes WHERE period IN ('2026-11','2026-12')")
@@ -2159,8 +2156,7 @@ d_base_job, _s, _b = run_job({
     "M3": [M3_H] + [
         row(M3_H, **{"当事者キー": k, "当事者コード": k, "区分": "個人",
                      "氏名／法人名": f"Party {k}"})
-        for k in ("PA-OWN", "PA-PRI", "PA-PAY", "PA-TEN", "PA-GUA",
-                  "PA-VEN")],
+        for k in ("PA-VEN",)],
     "M2": [M2_H, row(M2_H, **{
         "部屋キー": "U-101", "物件キー": "B-1", "部屋番号": "U-101",
         "所有者キー": "PA-OWN", "募集賃料": 80000})],
