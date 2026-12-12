@@ -254,10 +254,7 @@ def c2_f10_job(payee, basis, settlement):
     # unresolved (W-OPENING-REF) and the row is held before the
     # payee revalidation is ever reached.
     return opening_job(
-        {"F1": [F1_H, row(F1_H, **{
-            "精算キー": settlement, "口座キー": f"C2-{TAG}",
-            "残高区分": "CUSTODY_SEGREGATED", "確定残高": 30000,
-            "証明済金額": 30000, "未識別金額": 0, "根拠参照": "EV-C2"})],
+        {"F1": [F1_H, f1(f"C2-{TAG}", 30000, 0)],
          "F10": [F10_H, row(F10_H, **{
             "精算キー": settlement, "義務連番": 1, "帰属根拠キー": basis,
             "未清償残額": 30000, "保管口座キー": f"C2-{TAG}",
