@@ -5,3 +5,4 @@ cryptography==44.0.0
 tzdata==2025.2
 python-multipart==0.0.20
 WeasyPrint==66.0
+openpyxl==3.1.5
