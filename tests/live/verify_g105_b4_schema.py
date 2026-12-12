@@ -126,8 +126,8 @@ for code in ("USAGE_DAMAGES", "GUARANTEE_FEE"):
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..27}",
-       versions == ",".join(str(i) for i in range(1, 28)), versions)
+expect("migrations registry is exactly {1..28}",
+       versions == ",".join(str(i) for i in range(1, 29)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
@@ -136,7 +136,7 @@ tables = h.sql(
     # during shared-stack regression runs (the B1 suite excludes it
     # the same way); it is not a product table.
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 233 (223 + 10 G1-06 B1 tables)", tables == "233",
+expect("table count is 235 (223 + 10 G1-06 B1 tables)", tables == "235",
        tables)
 
 TOTAL = 36

@@ -1946,8 +1946,16 @@ TABLE_DEFINITIONS = {
         target_entity_type VARCHAR(32) NULL, target_entity_id BIGINT NULL,
         disposition_record JSON NULL, archived_at DATETIME(6) NOT NULL,
         UNIQUE (tenant_id, job_id, file_seq, sheet_kind, row_no)
-    """
-
+    """,
+    "import_templates": """
+        template_code VARCHAR(32) NOT NULL, template_version VARCHAR(32) NOT NULL,
+        eligibility VARCHAR(16) NOT NULL DEFAULT 'ELIGIBLE',
+        sheet_kinds JSON NULL, dictionary JSON NULL,
+        description VARCHAR(255) NULL,
+        UNIQUE (tenant_id, template_code, template_version),
+        CONSTRAINT ck_import_templates_eligibility
+            CHECK (eligibility IN ('ELIGIBLE','WITHDRAWN'))
+    """,
 }
 
 RELATIONSHIPS = {
@@ -5827,6 +5835,125 @@ def verify_g106_b1_schema(db):
     return True
 
 
+G106_B2_NEW_TABLES = (
+    "import_templates", "mapping_profiles",
+)
+
+G106_B2_COLUMN_SPECS = (
+    ("import_templates", "template_code", "varchar(32)", "NO"),
+    ("import_templates", "template_version", "varchar(32)", "NO"),
+    ("import_templates", "eligibility", "varchar(16)", "NO"),
+    ("import_templates", "sheet_kinds", "json", "YES"),
+    ("import_templates", "dictionary", "json", "YES"),
+    ("import_templates", "description", "varchar(255)", "YES"),
+    ("mapping_profiles", "profile_code", "varchar(32)", "NO"),
+    ("mapping_profiles", "template_code", "varchar(32)", "NO"),
+    ("mapping_profiles", "template_version", "varchar(32)", "NO"),
+    ("mapping_profiles", "mapping", "json", "NO"),
+    ("mapping_profiles", "version", "int", "NO"),
+    ("mapping_profiles", "status", "varchar(16)", "NO"),
+    ("parties", "representative_name", "varchar(120)", "YES"),
+    ("parties", "invoice_registrant_number", "varchar(20)", "YES"),
+    ("parties", "remittance_account_holder", "varchar(200)", "YES"),
+    ("buildings", "branch_id", "bigint", "YES"),
+)
+
+G106_B2_UNIQUES = (
+    ("import_templates", ("tenant_id", "template_code", "template_version")),
+    ("mapping_profiles", ("tenant_id", "profile_code", "version")),
+)
+
+G106_B2_NAMED_CHECKS = (
+    ("import_templates", "ck_import_templates_eligibility"),
+    ("mapping_profiles", "ck_mapping_profiles_status"),
+)
+
+
+MAPPING_PROFILES_DDL = """
+CREATE TABLE IF NOT EXISTS mapping_profiles (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    profile_code VARCHAR(32) NOT NULL,
+    template_code VARCHAR(32) NOT NULL,
+    template_version VARCHAR(32) NOT NULL,
+    mapping JSON NOT NULL, version INT NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    UNIQUE (tenant_id, profile_code, version),
+    CONSTRAINT ck_mapping_profiles_status
+        CHECK (status IN ('ACTIVE','SUPERSEDED'))
+) ENGINE=InnoDB;
+"""
+
+
+def add_g106_b2_schema(db):
+    """G1-06 B2 migration v28: import_templates + mapping_profiles
+    (spec 3.1 / 3.2), the frozen section 2.2 party supplement columns
+    and buildings.branch_id (frozen section 13 supplement). The party
+    columns and buildings.branch_id were in fact already added by the
+    G1-02 v3 additive pass, so those steps are guarded no-ops on any
+    database that ran v3; the buildings.branch_id backfill (the MAIN
+    branch row's id, where a MAIN branch exists) is new in v28.
+    Additive only."""
+    for table in G106_B2_NEW_TABLES:
+        if table == "mapping_profiles":
+            # The business column "version" (the profile version)
+            # collides with the standard optimistic-locking column
+            # that _create_table always adds, so this table is
+            # created with an explicit definition that carries the
+            # standard columns minus the locking column.
+            db.execute(MAPPING_PROFILES_DDL)
+        else:
+            db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    for column, definition in (
+        ("representative_name", "representative_name VARCHAR(120) NULL"),
+        ("invoice_registrant_number",
+         "invoice_registrant_number VARCHAR(20) NULL"),
+        ("remittance_account_holder",
+         "remittance_account_holder VARCHAR(200) NULL"),
+    ):
+        _g102_add_column(db, "parties", column, definition)
+    _g102_add_column(db, "buildings", "branch_id", "branch_id BIGINT NULL")
+    db.execute(
+        """UPDATE buildings b
+           SET b.branch_id = (
+               SELECT br.id FROM branches br
+               WHERE br.tenant_id = b.tenant_id
+                 AND br.branch_code = 'MAIN')
+           WHERE b.branch_id IS NULL""")
+
+
+def verify_g106_b2_schema(db):
+    """Startup gate for the G1-06 B2 v28 objects (same discipline as
+    the B1 gate: exact column types, business-key UNIQUEs, named
+    CHECKs)."""
+    prefix = "G1-06 B2 migration v28 blocked: "
+    missing = []
+    for table in G106_B2_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B2_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B2_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B2_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -5859,7 +5986,8 @@ def ensure_rental_schema(db):
                              (24, add_g105_b5_schema),
                              (25, add_g105_b6_schema),
                              (26, add_g105_final_schema),
-                             (27, add_g106_b1_schema)):
+                             (27, add_g106_b1_schema),
+                             (28, add_g106_b2_schema)):
         if version in applied:
             continue
         if migrate:
@@ -5898,6 +6026,7 @@ def ensure_rental_schema(db):
     verify_g105_b4_schema(db)
     verify_g105_final_schema(db)
     verify_g106_b1_schema(db)
+    verify_g106_b2_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)

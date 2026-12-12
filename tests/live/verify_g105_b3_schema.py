@@ -84,7 +84,7 @@ for table, name in CHECKS:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations reach 27", versions.endswith(",27"), versions)
+expect("migrations reach 28", versions.endswith(",28"), versions)
 
 print(f"SUMMARY verify_g105_b3_schema: "
       f"{10 + 4 + len(UNIQUES) + len(CHECKS) + 1 - len(FAILURES)} PASS / "
