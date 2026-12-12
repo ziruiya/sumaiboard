@@ -2137,6 +2137,18 @@ def d_opening_on(plan_id, sheets, cutoff, first_open):
     return job_id, st, body
 
 
+# -- integration (coordinator): fragment D runs in its own source
+# namespace. Fragments A-C register party roots under the shared
+# header namespace with identical source keys but payloads that
+# differ from D's condensed fixtures, which the shared namespace
+# rejects with a duplicate-root error at D's base job. Rebinding
+# the namespace here keeps D's roots distinct; A-C behaviour is
+# untouched (D is the last fragment).
+NS = f"NS-{TAG}-D"
+exec_c.call("POST", f"{G106}/source-namespaces", {
+    "source_system": SYSTEM, "name": NS,
+    "description": "b5 fragment D namespace"})
+
 # -- base master/contract fixtures (condensed B4 setup) ---------------------
 sql1("DELETE FROM month_closes WHERE period IN ('2026-11','2026-12')")
 register_template()

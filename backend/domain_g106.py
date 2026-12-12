@@ -325,6 +325,13 @@ ERROR_CATALOG = frozenset({
     "E-DISPOSITION-SCOPE", "E-DISPOSITION-AUTHORITY", "E-CATALOG",
     "E-REF", "E-REF-REJECTED", "E-DRYRUN-STATE",
     "W-KANA-MISSING", "W-REPRESENTATIVE-MISSING",
+    # B5 sections 9.4-9.6 / 10 additions (modules C and D emitted
+    # these from their own sections; registered here at integration
+    # so the closed catalogue covers every literal in this module)
+    "E-CORRECTION-ALLOCATION", "E-CORRECTION-APPROVER",
+    "E-CORRECTION-STATE", "E-MASTER-SUBSET",
+    "E-RECONCILE-CONFIRMED", "E-RECONCILE-STALE",
+    "E-GATE-AMBIGUOUS", "E-GATE-CLOSED",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
