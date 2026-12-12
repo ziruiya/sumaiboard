@@ -2843,6 +2843,11 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                     effective_to=(effective_date
                                   if old["effective_from"] >= effective_date
                                   else old["effective_to"])))
+            elif (int(old["id"]) == int(base["id"]) and
+                    old["effective_from"] >= effective_date):
+                update(db, actor, "contract_terms_versions", old, dict(
+                    version_status="SUPERSEDED",
+                    effective_to=effective_date))
         max_version = db.execute(
             """SELECT COALESCE(MAX(terms_version),0) AS n
                FROM contract_terms_versions WHERE tenant_id=?
