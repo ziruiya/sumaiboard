@@ -123,6 +123,31 @@ additively (INV-A). Self-assigned B4 codes: W-EVIDENCE-MISSING,
 W-OPENING-REF, W-CUSTODIAN-MISMATCH, W-SEGMENT-OCCUPIED,
 W-SEGMENT-OVERFLOW, W-DECLARATION-UNKNOWN, E-DECLARATION-MISSING,
 E-REVALIDATION, E-SEGMENT-OVERFLOW.
+
+B5 module A (spec section 8, build brief section 4): the error-code
+catalogue is closed and structural -- ERROR_CATALOG below is the
+single registry (frozen section 8.2 codes, the B1-B4 self-assigned
+codes inventoried from the emission sites, and the B5 additions), and
+record_import_error refuses any code outside it (E-CATALOG). The
+disposition endpoint (section 8.1 / T-9) records ACCEPT /
+MAP_TO_EXISTING / REJECT against recorded error codes and
+revalidates the row in the same transaction; validate_job_rows is
+disposition-aware and re-evaluates aggregate groups and section 8.4
+reference propagation (E-REF / E-REF-REJECTED) on every run. The
+section 4.2 missing-field warnings W-KANA-MISSING and
+W-REPRESENTATIVE-MISSING (F-B2-2) are ordinary WARNINGs
+(candidate_flag stays 1, never HELD); the representative warning
+fires only for a corporation that is a contract party. The error
+report surface (section 8.3) offers code filtering, source /
+contract key search, root-cause links, one-shot revalidation with a
+diff, paging at 500 rows and stored_files-backed report versions;
+section 8.5 subset reconciliation and plan completeness are exposed
+as separate judgements (subset_status / plan_completeness). New B5
+codes: E-DISPOSITION-INPUT, E-DISPOSITION-STATE, E-DISPOSITION-SCOPE,
+E-DISPOSITION-AUTHORITY, E-CATALOG, E-REF, E-REF-REJECTED,
+W-KANA-MISSING, W-REPRESENTATIVE-MISSING. Frozen section 8.2 codes
+registered ahead of their emitting batches: E-GATE-PLAN, E-CUTOFF,
+E-ALLOC-DOUBLE, E-FUND-EQ, E-CTRL-TOTAL.
 """
 
 import csv
@@ -207,6 +232,54 @@ JOB_EDGES = {
 }
 
 EXECUTION_FINAL_STATES = {"SUCCEEDED", "FAILED", "UNKNOWN"}
+
+# Spec 8.2 closed catalogue (B5 module A): the frozen section 8.2
+# registry plus every self-assigned code B1-B4 emitted (inventoried
+# from the emission sites in this module; the docstring listings and
+# the live emissions agree) plus the B5 additions. record_import_error
+# enforces membership; adding a code anywhere without registering it
+# here fails structurally.
+ERROR_CATALOG = frozenset({
+    # frozen section 8.2
+    "E-VALUE", "E-FORMULA-KEY", "E-RESOURCE", "E-GATE-PLAN",
+    "E-CUTOFF", "E-ALLOC-DOUBLE", "E-FUND-EQ", "E-CTRL-TOTAL",
+    "W-FORMULA", "W-DUP-HEURISTIC", "W-MIRROR", "W-STATUS-REF",
+    # B1 self-assigned (ratified)
+    "E-PLAN-EMPTY", "E-PLAN-CRITERIA", "E-PLAN-NA-REASON",
+    "E-PLAN-ALL-NA", "E-NS-UNREGISTERED", "E-NS-RETIRED",
+    "E-JOB-PLAN-MISSING", "E-JOB-OPENING-DATES", "E-TRANSITION",
+    "E-POST-DIRECT", "E-POST-VIA-EXECUTE", "E-POST-VIA-PROTOCOL",
+    "E-POST-STATE", "E-POST-SCOPE", "E-POST-TARGET",
+    "E-APPROVAL-EXPIRED", "E-NOT-EXPIRED", "E-DUP-ROOT", "E-FENCED",
+    "E-EXEC-RUNNING", "E-REVERSAL-GUARD", "E-FILE-STATE",
+    "E-TEMPLATE", "E-DOMAIN", "E-TYPE",
+    # B2 self-assigned (ratified)
+    "W-SHARE-INCOMPLETE", "W-BRANCH-DEFAULT", "E-DUP-BIZKEY",
+    # B3 self-assigned (ratified)
+    "E-SHARE-GATE", "E-LEASE-PARTY", "E-COVERAGE-DUP",
+    "E-PARTY-NOT-ACTIVE", "W-MIGRATION-STATE-UNKNOWN",
+    "W-MIGRATION-EVIDENCE", "W-REF-UNRESOLVED",
+    "W-ASSIGNEE-UNRESOLVED", "W-FEE-PLAN-UNRESOLVED",
+    "W-DESTINATION-UNREGISTERED", "W-DESTINATION-UNCONFIRMED",
+    "W-SHARE-GATE-CHANGED", "W-AGGREGATE-CHILD",
+    "W-AGGREGATE-PARENT", "W-MIRROR-MISMATCH",
+    # B4 self-assigned (ratified)
+    "W-EVIDENCE-MISSING", "W-OPENING-REF", "W-CUSTODIAN-MISMATCH",
+    "W-SEGMENT-OCCUPIED", "W-SEGMENT-OVERFLOW",
+    "W-DECLARATION-UNKNOWN", "E-DECLARATION-MISSING",
+    "E-REVALIDATION", "E-SEGMENT-OVERFLOW", "E-TRACK-MIX",
+    # B5 additions
+    "E-DISPOSITION-INPUT", "E-DISPOSITION-STATE",
+    "E-DISPOSITION-SCOPE", "E-DISPOSITION-AUTHORITY", "E-CATALOG",
+    "E-REF", "E-REF-REJECTED",
+    "W-KANA-MISSING", "W-REPRESENTATIVE-MISSING",
+})
+
+# Codes whose presence makes a row HELD (non-candidate) until a
+# disposition resolves them (spec 8.1 closed set of approval
+# warnings, extended by the B3 / B4 held sets defined in the route
+# factory below; this module-level set is the section 8.1 core).
+HELD_WARNING_CODES = {"W-DUP-HEURISTIC", "W-MIRROR", "W-STATUS-REF"}
 
 
 def invalid(message):
@@ -1012,6 +1085,12 @@ def register_g106_routes(app, connect, require_actor, audit,
 
     def record_import_error(db, actor, job_id, row_id, code, severity,
                             message, detail=None):
+        if code not in ERROR_CATALOG:
+            # Section 8.2 structural enforcement: emitting a code
+            # outside the closed catalogue is a programming error,
+            # never a data outcome.
+            raise HTTPException(
+                500, f"E-CATALOG: 目录外の错误コードです ({code})")
         return insert_append(db, actor, "import_errors", {
             "job_id": job_id,
             "staging_row_id": row_id,
@@ -2801,6 +2880,43 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "warnings": warnings, "held": False,
             }
 
+        # F-B2-2 (spec 4.2, B5 catalogue completion): the two missing
+        # field warnings. Both are ordinary WARNINGs (candidate_flag
+        # stays 1); neither code belongs to any held set. The
+        # representative warning fires only when the party is a
+        # corporation AND a contract party (referenced as a party of
+        # a management contract / lease / lease-party row in this
+        # job).
+        contract_party_keys = set()
+        for _o in outcomes.values():
+            _n = _o["normalized"]
+            if _o["category"] == "MGMT_CONTRACT":
+                contract_party_keys.update(
+                    _n.get(k) for k in
+                    ("owner_key", "principal_key", "payee_key"))
+            elif _o["category"] == "LEASE":
+                contract_party_keys.update(
+                    _n.get(k) for k in ("tenant_key", "guarantor_key"))
+            elif _o["category"] == "LEASE_PARTY":
+                contract_party_keys.add(_n.get("party_key"))
+        contract_party_keys.discard(None)
+        for _o in outcomes.values():
+            if _o["category"] != "PARTY" or _o["errors"]:
+                continue
+            _n = _o["normalized"]
+            if not _n.get("name_kana"):
+                _o["warnings"].append(
+                    ("W-KANA-MISSING", "name_kana",
+                     "フリガナが未記載です（缺失 WARNING）"))
+            if _n.get("party_type") == "CORPORATION" \
+                    and not _n.get("representative_name") \
+                    and _o["row"]["source_record_key"] \
+                    in contract_party_keys:
+                _o["warnings"].append(
+                    ("W-REPRESENTATIVE-MISSING", "representative_name",
+                     "法人かつ契约当事者の代表者名が未記載です"
+                     "（缺失 WARNING）"))
+
         def resolved_target(outcome):
             row = outcome["row"]
             root = find_root(db, job_identity_key(job, row))
@@ -3717,8 +3833,105 @@ def register_g106_routes(app, connect, require_actor, audit,
                         _sim_bind(outcome, account_code, n["basis_key"],
                                   int(n["amount"]), int(n["amount"]))
 
+        # ---- B5 disposition awareness + section 8.4 propagation --
+        # A recorded disposition (section 8.1) resolves exactly the
+        # recorded codes it targets: ACCEPT releases held warnings,
+        # an executive-approved MAP_TO_EXISTING releases the duplicate
+        # errors it targets, REJECT fixes the row as non-candidate.
+        # Approval of a MAP disposition is read back from the audit
+        # log (the disposition_approve record), never from caller
+        # supplied state.
+        held_all = {"W-DUP-HEURISTIC", "W-MIRROR", "W-STATUS-REF"} \
+            | B3_HELD_CODES | B4_HELD_CODES
+        approved_map_ids = {
+            int(r["target_id"]) for r in db.execute(
+                """SELECT target_id FROM audit_logs
+                   WHERE action='g106.rows.disposition_approve'
+                     AND target_type='import_staging_rows'
+                     AND target_id IS NOT NULL""").fetchall()
+            if r["target_id"] is not None}
+        for outcome in outcomes.values():
+            row = outcome["row"]
+            disposition = row["disposition"]
+            target_codes = set(
+                _loads(row["disposition_target_codes"]) or [])
+            held_triggers = {code for code, _f, _m
+                             in outcome["warnings"]
+                             if code in held_all}
+            dup_errors = {code for code, _f, _m in outcome["errors"]
+                          if code in ("E-DUP-BIZKEY", "E-DUP-ROOT")}
+            outcome["disposition_resolved"] = False
+            outcome["map_resolved"] = False
+            outcome["disposition_rejected"] = False
+            if disposition == "REJECT":
+                outcome["disposition_rejected"] = True
+            elif disposition == "ACCEPT" and held_triggers \
+                    and held_triggers <= target_codes:
+                outcome["disposition_resolved"] = True
+            elif disposition == "MAP_TO_EXISTING" and dup_errors \
+                    and dup_errors <= target_codes \
+                    and int(row["id"]) in approved_map_ids:
+                outcome["disposition_resolved"] = True
+                outcome["map_resolved"] = True
+            effective_errors = [
+                e for e in outcome["errors"]
+                if not (outcome["map_resolved"]
+                        and e[0] in ("E-DUP-BIZKEY", "E-DUP-ROOT"))]
+            outcome["effective_errors"] = effective_errors
+            outcome["base_blocked"] = bool(
+                effective_errors
+                or outcome["disposition_rejected"]
+                or ((outcome["held"] or held_triggers)
+                    and not outcome["disposition_resolved"]))
+
+        # Section 8.4 reference propagation: a row that references a
+        # HELD / REJECTED staging row of the same job (by a *_key
+        # field naming the referenced row's source key) stays HELD
+        # with E-REF / E-REF-REJECTED until the root cause clears.
+        # Aggregate parent/child pairs are covered by the aggregate
+        # propagation below and are not double-coded here.
+        by_source_key = {o["row"]["source_record_key"]: o
+                         for o in outcomes.values()}
+        aggregate_child_categories = ("CONTRACT_UNIT", "LEASE_PARTY")
+        changed = True
+        rounds = 0
+        while changed and rounds <= len(outcomes):
+            changed = False
+            rounds += 1
+            for outcome in outcomes.values():
+                if outcome["base_blocked"] \
+                        or outcome["category"] \
+                        in aggregate_child_categories:
+                    continue
+                for field, value in outcome["normalized"].items():
+                    if not field.endswith("_key") \
+                            or not isinstance(value, str):
+                        continue
+                    target = by_source_key.get(value)
+                    if target is None or target is outcome \
+                            or not target["base_blocked"]:
+                        continue
+                    code = ("E-REF-REJECTED"
+                            if target["disposition_rejected"]
+                            or target["effective_errors"]
+                            else "E-REF")
+                    if any(c == code for c, _f, _m
+                           in outcome["warnings"]):
+                        continue
+                    outcome["warnings"].append(
+                        (code, field,
+                         "参照先行が HELD／REJECTED の間は引用行も "
+                         "HELD です（根因解除後に自動再校验）"))
+                    outcome["held"] = True
+                    outcome["ref_held"] = True
+                    outcome["base_blocked"] = True
+                    changed = True
+                    break
+
         # Aggregate propagation (spec 2.6 / M-037), both directions.
         def _blocked(outcome):
+            if "base_blocked" in outcome:
+                return outcome["base_blocked"]
             if outcome["errors"] or outcome["held"]:
                 return True
             return any(code in B3_HELD_CODES for code, _f, _m
@@ -3752,10 +3965,19 @@ def register_g106_routes(app, connect, require_actor, audit,
             warnings = outcome["warnings"]
             held_codes = {"W-DUP-HEURISTIC", "W-MIRROR",
                           "W-STATUS-REF"} | B3_HELD_CODES | B4_HELD_CODES
-            if errors:
+            effective_errors = outcome.get("effective_errors", errors)
+            if outcome.get("disposition_rejected"):
                 status, candidate = "REJECTED", 0
-            elif outcome["held"] or any(
-                    code in held_codes for code, _f, _m in warnings):
+            elif effective_errors:
+                status, candidate = "REJECTED", 0
+            elif (outcome["held"] or any(
+                    code in held_codes for code, _f, _m in warnings)) \
+                    and not (outcome.get("disposition_resolved")
+                             and not outcome.get("ref_held")
+                             and not any(
+                                 code in ("W-AGGREGATE-CHILD",
+                                          "W-AGGREGATE-PARENT")
+                                 for code, _f, _m in warnings)):
                 status, candidate = "HELD", 0
             elif warnings:
                 status, candidate = "WARNING", 1
@@ -5847,5 +6069,533 @@ def register_g106_routes(app, connect, require_actor, audit,
             return {"allowed": not violations, "violations": violations}
         return write(operation)
 
+
+    # -- B5 module A: disposition, error report, completeness -------
+    # (spec sections 8.1 / 8.3 / 8.4 / 8.5; build brief section 4)
+    manager_only = require_roles("manager")
+
+    def _recorded_codes(db, job_id, row_id):
+        return db.execute(
+            """SELECT error_code, severity FROM import_errors
+               WHERE tenant_id=? AND job_id=? AND staging_row_id=?
+               ORDER BY id""",
+            (TENANT_ID, job_id, row_id)).fetchall()
+
+    def _revalidate_in_txn(db, actor, job):
+        template = find_template(db, job["template_code"],
+                                 job["template_version"])
+        if template is not None:
+            validate_job_rows(db, actor, job, template)
+
+    def _disposition_row(db, job_id, row_id, *, lock=False):
+        row = db.execute(
+            """SELECT * FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? AND id=?"""
+            + (" FOR UPDATE" if lock else ""),
+            (TENANT_ID, job_id, row_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "対象データが見つかりません")
+        return row
+
+    def _apply_disposition(db, actor, job, row):
+        """Shared tail of the disposition endpoints: an approval
+        earned before this disposition is expired by the change of
+        the disposition aggregate (spec 9.2 connection), and the row
+        is revalidated inside the same transaction."""
+        if job["status"] in ("APPROVAL_PENDING", "APPROVED"):
+            transition_job(db, actor, job, "APPROVAL_EXPIRED",
+                           note="disposition recorded")
+        _revalidate_in_txn(db, actor, job)
+
+    @router.post("/jobs/{job_id}/staging-rows/{row_id}/disposition",
+                 dependencies=[Depends(manager_only)])
+    @router.post("/jobs/{job_id}/rows/{row_id}/disposition",
+                 dependencies=[Depends(manager_only)])
+    def record_disposition(job_id: int, row_id: int, payload: dict,
+                           actor=Depends(require_actor)):
+        values = body_of(
+            payload,
+            ("disposition", "target_error_codes", "note",
+             "existing_entity_ref"),
+            required=("disposition", "target_error_codes"))
+        disposition = values["disposition"]
+        if disposition not in ("ACCEPT", "MAP_TO_EXISTING", "REJECT"):
+            invalid("E-DISPOSITION-INPUT: disposition は ACCEPT / "
+                    "MAP_TO_EXISTING / REJECT のいずれかです")
+        target_codes = values["target_error_codes"]
+        if not isinstance(target_codes, list) or not target_codes \
+                or not all(isinstance(c, str) for c in target_codes):
+            invalid("E-DISPOSITION-INPUT: target_error_codes は "
+                    "1 件以上の错误コード配列です")
+        if disposition == "REJECT" and not (
+                isinstance(values.get("note"), str)
+                and values["note"].strip()):
+            invalid("E-DISPOSITION-INPUT: REJECT には note が必須です")
+
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            if job["status"] in ("POSTING", "POSTED", "RECONCILING",
+                                 "RECONCILED", "CLOSED", "REVERSED",
+                                 "CANCELLED"):
+                conflict("E-DISPOSITION-STATE: 落位済 job の行には "
+                         "裁定できません")
+            if int(job["requested_by"]) == int(actor.user_id):
+                conflict("E-DISPOSITION-AUTHORITY: 裁定者は登记人と "
+                         "同一人物にはなれません (INV-K)")
+            row = _disposition_row(db, job_id, row_id, lock=True)
+            if row["target_entity_id"] is not None:
+                conflict("E-DISPOSITION-STATE: 落位済行には "
+                         "裁定できません")
+            recorded = _recorded_codes(db, job_id, row_id)
+            recorded_codes = {r["error_code"] for r in recorded}
+            error_codes = {r["error_code"] for r in recorded
+                           if r["severity"] == "ERROR"}
+            unknown = set(target_codes) - recorded_codes
+            if unknown:
+                invalid("E-DISPOSITION-INPUT: 当該行に記録のない "
+                        "错误コードが含まれます: "
+                        + ", ".join(sorted(unknown)))
+            changes = {
+                "disposition": disposition,
+                "disposition_by": actor.user_id,
+                "disposition_at": datetime.utcnow().strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"),
+                "disposition_note": values.get("note"),
+                "disposition_target_codes": _canonical(
+                    sorted(set(target_codes))),
+            }
+            if disposition in ("ACCEPT", "REJECT"):
+                if row["row_status"] not in ("HELD", "WARNING"):
+                    conflict("E-DISPOSITION-STATE: 裁定対象は HELD / "
+                             "WARNING 行のみです")
+                if disposition == "ACCEPT" and error_codes:
+                    conflict(
+                        "E-DISPOSITION-SCOPE: エラー行の裁定は "
+                        "できません。来源修正後の再導入、又は正式更正 "
+                        "経路へ回してください")
+            else:  # MAP_TO_EXISTING
+                if job["track"] != "MASTER":
+                    conflict("E-DISPOSITION-SCOPE: MAP_TO_EXISTING は "
+                             "MASTER 轨のみです。OPENING の冲突は "
+                             "冻结 CORRECTION 経路へ回してください")
+                if not set(target_codes) <= {
+                        "E-DUP-BIZKEY", "E-DUP-ROOT"} or not (
+                        set(target_codes) & error_codes):
+                    conflict("E-DISPOSITION-SCOPE: MAP_TO_EXISTING の "
+                             "対象は E-DUP-BIZKEY / E-DUP-ROOT のみ"
+                             "です。金額・身份の相違は正式更正経路へ "
+                             "回してください")
+                ref = values.get("existing_entity_ref")
+                if not isinstance(ref, dict) \
+                        or not ref.get("entity_type") \
+                        or not _is_int(ref.get("entity_id")):
+                    invalid("E-DISPOSITION-INPUT: MAP_TO_EXISTING には "
+                            "existing_entity_ref (種別＋ID) が必須です")
+                tables = {"BUILDING": "buildings", "PARTY": "parties",
+                          "UNIT": "units",
+                          "MGMT_CONTRACT": "management_contracts",
+                          "LEASE": "leases"}
+                table = tables.get(ref["entity_type"])
+                if table is None:
+                    invalid("E-DISPOSITION-INPUT: entity_type が "
+                            "正しくありません")
+                entity = db.execute(
+                    f"SELECT * FROM {table} WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, ref["entity_id"])).fetchone()
+                if entity is None:
+                    invalid("E-DISPOSITION-INPUT: 対象实体が "
+                            "存在しません")
+                normalized = _loads(row["normalized_payload"]) or {}
+                identity_ok = True
+                if ref["entity_type"] == "BUILDING":
+                    identity_ok = (
+                        entity["building_code"]
+                        == normalized.get("building_code")
+                        and entity["building_name"]
+                        == normalized.get("building_name")
+                        and entity["address"]
+                        == normalized.get("address"))
+                elif ref["entity_type"] == "PARTY":
+                    identity_ok = (
+                        entity["party_code"]
+                        == normalized.get("party_code")
+                        and entity["display_name"]
+                        == normalized.get("display_name"))
+                elif ref["entity_type"] == "MGMT_CONTRACT":
+                    identity_ok = (
+                        entity["contract_code"]
+                        == normalized.get("contract_code"))
+                elif ref["entity_type"] == "LEASE":
+                    identity_ok = (
+                        entity["lease_code"]
+                        == normalized.get("lease_code"))
+                elif ref["entity_type"] == "UNIT":
+                    identity_ok = (
+                        str(entity["unit_number"])
+                        == str(normalized.get("unit_number")))
+                if not identity_ok:
+                    conflict("E-DISPOSITION-SCOPE: 既存实体と身份が "
+                             "一致しません。映射裁定の対象外であり、"
+                             "正式更正経路へ回してください")
+                changes["target_entity_type"] = ref["entity_type"]
+                changes["target_entity_id"] = ref["entity_id"]
+            update(db, actor, "import_staging_rows", row, changes)
+            audit106(db, actor, "g106.rows.disposition",
+                     "import_staging_rows", row_id, ref=disposition,
+                     note=values.get("note"))
+            _apply_disposition(db, actor, job, row)
+            return present(_disposition_row(db, job_id, row_id))
+        return write(operation)
+
+    @router.post(
+        "/jobs/{job_id}/staging-rows/{row_id}/disposition/approve",
+        dependencies=[Depends(executive)])
+    @router.post("/jobs/{job_id}/rows/{row_id}/disposition/approve",
+                 dependencies=[Depends(executive)])
+    def approve_disposition(job_id: int, row_id: int,
+                            actor=Depends(require_actor)):
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            row = _disposition_row(db, job_id, row_id, lock=True)
+            if row["disposition"] != "MAP_TO_EXISTING":
+                conflict("E-DISPOSITION-STATE: 承認対象は "
+                         "MAP_TO_EXISTING 裁定のみです")
+            if int(row["disposition_by"]) == int(actor.user_id):
+                conflict("E-DISPOSITION-AUTHORITY: 承認者は裁定者と "
+                         "同一人物にはなれません (INV-K)")
+            audit106(db, actor, "g106.rows.disposition_approve",
+                     "import_staging_rows", row_id,
+                     ref="MAP_TO_EXISTING")
+            _apply_disposition(db, actor, job, row)
+            return present(_disposition_row(db, job_id, row_id))
+        return write(operation)
+
+    # ---- section 8.3 error report surface --------------------------
+    def _report_items(db, job_id):
+        rows = db.execute(
+            """SELECT * FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? ORDER BY id""",
+            (TENANT_ID, job_id)).fetchall()
+        errors = db.execute(
+            """SELECT * FROM import_errors
+               WHERE tenant_id=? AND job_id=?
+                 AND staging_row_id IS NOT NULL ORDER BY id""",
+            (TENANT_ID, job_id)).fetchall()
+        by_row = {}
+        for error in errors:
+            by_row.setdefault(int(error["staging_row_id"]),
+                              []).append(error)
+        by_key = {r["source_record_key"]: r for r in rows}
+
+        def _direct_root(row, row_errors):
+            codes = {e["error_code"] for e in row_errors}
+            normalized = _loads(row["normalized_payload"]) or {}
+            if codes & {"E-REF", "E-REF-REJECTED"}:
+                for field, value in normalized.items():
+                    if field.endswith("_key") \
+                            and isinstance(value, str) \
+                            and value in by_key \
+                            and by_key[value]["row_status"] in (
+                                "HELD", "REJECTED"):
+                        return int(by_key[value]["id"])
+            if "W-AGGREGATE-PARENT" in codes:
+                for field in ("contract_key", "lease_key"):
+                    value = normalized.get(field)
+                    if value in by_key:
+                        return int(by_key[value]["id"])
+            return None
+
+        direct_root = {}
+        for row in rows:
+            direct_root[int(row["id"])] = _direct_root(
+                row, by_row.get(int(row["id"]), []))
+        items = []
+        for row in rows:
+            row_errors = by_row.get(int(row["id"]), [])
+            root_id = direct_root[int(row["id"])]
+            chain = None
+            if root_id is not None:
+                chain = [int(row["id"])]
+                seen = {int(row["id"])}
+                cursor = root_id
+                while cursor is not None and cursor not in seen:
+                    chain.insert(0, cursor)
+                    seen.add(cursor)
+                    cursor = direct_root.get(cursor)
+                root_id = chain[0]
+            items.append({
+                "staging_row_id": int(row["id"]),
+                "source_record_key": row["source_record_key"],
+                "object_category": row["object_category"],
+                "row_status": row["row_status"],
+                "candidate_flag": int(row["candidate_flag"]),
+                "disposition": row["disposition"],
+                "errors": [{
+                    "code": e["error_code"],
+                    "severity": e["severity"],
+                    "message": e["message"],
+                } for e in row_errors],
+                "root_cause_row_id": root_id,
+                "dependency_chain": chain,
+                "_normalized": _loads(row["normalized_payload"]) or {},
+            })
+        return items
+
+    @router.get("/jobs/{job_id}/error-report",
+                dependencies=[Depends(g106_read)])
+    def get_error_report(job_id: int, error_code: str = None,
+                         source_key: str = None,
+                         contract_key: str = None, page: int = 1,
+                         actor=Depends(require_actor)):
+        if page < 1:
+            invalid("page は 1 以上です")
+
+        def operation(db):
+            job_or_404(db, job_id)
+            items = _report_items(db, job_id)
+            if error_code:
+                items = [i for i in items if any(
+                    e["code"] == error_code for e in i["errors"])]
+            if source_key:
+                items = [i for i in items
+                         if source_key in i["source_record_key"]]
+            if contract_key:
+                def _matches(item):
+                    if item["source_record_key"] == contract_key:
+                        return True
+                    return any(
+                        isinstance(v, str) and v == contract_key
+                        for k, v in item["_normalized"].items()
+                        if k.endswith("_key") or k == "contract_code")
+                items = [i for i in items if _matches(i)]
+            total = len(items)
+            start = (page - 1) * 500
+            page_items = items[start:start + 500]
+            for item in page_items:
+                item.pop("_normalized", None)
+            return {"job_id": job_id, "total": total, "page": page,
+                    "page_size": 500,
+                    "pages": (total + 499) // 500 if total else 0,
+                    "items": page_items}
+        return write(operation)
+
+    @router.post("/jobs/{job_id}/error-report",
+                 dependencies=[Depends(g106_write)])
+    def generate_error_report(job_id: int,
+                              actor=Depends(require_actor)):
+        def operation(db):
+            job_or_404(db, job_id, lock=True)
+            items = _report_items(db, job_id)
+            for item in items:
+                item.pop("_normalized", None)
+            version = db.execute(
+                """SELECT COUNT(*) AS n FROM file_links
+                   WHERE tenant_id=? AND entity_type='IMPORT_JOB'
+                     AND entity_id=? AND link_role='REPORT'""",
+                (TENANT_ID, job_id)).fetchone()["n"] + 1
+            report = {"job_id": job_id, "version": version,
+                      "generated_at": datetime.utcnow().strftime(
+                          "%Y-%m-%d %H:%M:%S.%f"),
+                      "total_rows": len(items),
+                      "total_errors": sum(
+                          len(i["errors"]) for i in items),
+                      "items": items}
+            content = _canonical(report).encode("utf-8")
+            digest = hashlib.sha256(content).hexdigest()
+            storage_dir = os.environ.get(
+                "ATTACHMENT_STORAGE_DIR") or "/app/attachments"
+            storage_key = (f"g106-reports/{job_id}/error-report-"
+                           f"v{version}-{digest[:12]}.json")
+            target = os.path.join(storage_dir, storage_key)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as handle:
+                handle.write(content)
+            file_id = insert(db, actor, "stored_files", {
+                "storage_key": storage_key,
+                "original_name":
+                    f"g106-error-report-job{job_id}-v{version}.json",
+                "mime_type": "application/json",
+                "size_bytes": len(content), "sha256": digest,
+                "uploaded_by": actor.user_id, "status": "ACTIVE",
+            })
+            insert(db, actor, "file_links", {
+                "file_id": file_id, "entity_type": "IMPORT_JOB",
+                "entity_id": job_id, "link_role": "REPORT",
+                "visibility_class": "INTERNAL",
+                "linked_by": actor.user_id,
+            })
+            audit106(db, actor, "g106.jobs.error_report",
+                     "onboarding_import_jobs", job_id,
+                     ref=f"version={version} sha256={digest[:12]}")
+            return {"job_id": job_id, "report_version": version,
+                    "report_file_id": file_id, "report_hash": digest,
+                    "total_rows": report["total_rows"],
+                    "total_errors": report["total_errors"]}
+        return write(operation)
+
+    @router.get("/jobs/{job_id}/error-report.csv",
+                dependencies=[Depends(g106_read)])
+    def get_error_report_csv(job_id: int,
+                             actor=Depends(require_actor)):
+        from fastapi.responses import PlainTextResponse
+
+        def operation(db):
+            job_or_404(db, job_id)
+            items = _report_items(db, job_id)
+            buffer = io.StringIO()
+            writer = csv.writer(buffer)
+
+            def guard(cell):
+                # Section 3.7 spreadsheet formula-injection guard.
+                text = "" if cell is None else str(cell)
+                if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                    return "'" + text
+                return text
+            writer.writerow(["staging_row_id", "source_record_key",
+                             "error_code", "severity", "message"])
+            for item in items:
+                for error in item["errors"]:
+                    writer.writerow([
+                        item["staging_row_id"],
+                        guard(item["source_record_key"]),
+                        guard(error["code"]), guard(error["severity"]),
+                        guard(error["message"])])
+            return buffer.getvalue()
+        return PlainTextResponse(
+            write(operation), media_type="text/csv; charset=utf-8")
+
+    @router.post("/jobs/{job_id}/error-report/revalidate",
+                 dependencies=[Depends(g106_write)])
+    def revalidate_with_diff(job_id: int,
+                             actor=Depends(require_actor)):
+        def snapshot(db):
+            return {(int(r["staging_row_id"]), r["error_code"])
+                    for r in db.execute(
+                        """SELECT staging_row_id, error_code
+                           FROM import_errors
+                           WHERE tenant_id=? AND job_id=?
+                             AND staging_row_id IS NOT NULL""",
+                        (TENANT_ID, job_id)).fetchall()}
+
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            if job["status"] not in ("VALIDATION_DONE", "VALIDATING",
+                                     "PARSE_FAILED"):
+                conflict("E-FILE-STATE: 再校验できる job 状態では"
+                         "ありません")
+            before = snapshot(db)
+            template = find_template(db, job["template_code"],
+                                     job["template_version"])
+            summary = validate_job_rows(db, actor, job, template)
+            after = snapshot(db)
+            audit106(db, actor, "g106.jobs.revalidate_diff",
+                     "onboarding_import_jobs", job_id)
+            return {
+                "job_id": job_id, "validation": summary,
+                "added": [{"staging_row_id": r, "code": c}
+                          for r, c in sorted(after - before)],
+                "removed": [{"staging_row_id": r, "code": c}
+                            for r, c in sorted(before - after)],
+            }
+        return write(operation)
+
+    # ---- section 8.5 subset / completeness judgements --------------
+    def subset_status(db, job):
+        rows = db.execute(
+            """SELECT * FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? ORDER BY id""",
+            (TENANT_ID, job["id"])).fetchall()
+        children = {}
+        for row in rows:
+            normalized = _loads(row["normalized_payload"]) or {}
+            parent_key = normalized.get("contract_key") \
+                or normalized.get("lease_key")
+            if row["object_category"] in ("CONTRACT_UNIT",
+                                          "LEASE_PARTY") and parent_key:
+                children.setdefault(parent_key, []).append(row)
+        split_groups = 0
+        groups = 0
+        for row in rows:
+            if row["object_category"] not in ("MGMT_CONTRACT",
+                                              "LEASE"):
+                continue
+            members = children.get(row["source_record_key"], [])
+            if not members:
+                continue
+            groups += 1
+            posted = [row] + members
+            flags = [r["target_entity_id"] is not None
+                     for r in posted]
+            if any(flags) and not all(flags):
+                split_groups += 1
+        return {
+            "job_id": int(job["id"]), "track": job["track"],
+            "job_status": job["status"],
+            "total_rows": len(rows),
+            "candidate_rows": sum(
+                1 for r in rows if int(r["candidate_flag"]) == 1),
+            "posted_rows": sum(
+                1 for r in rows if r["target_entity_id"] is not None),
+            "aggregate_groups": groups,
+            "split_groups": split_groups,
+            "subset_posted": job["status"] == "POSTED",
+            "subset_satisfied": split_groups == 0,
+        }
+
+    def plan_completeness(db, plan):
+        scopes = _loads(plan["required_scopes"]) or {}
+        categories = {}
+        overall = True
+        for category, entry in scopes.items():
+            if not isinstance(entry, dict) \
+                    or entry.get("status") != "REQUIRED":
+                continue
+            keys = entry.get("identity_keys") or []
+            landed = {r["source_record_key"] for r in db.execute(
+                """SELECT sr.source_record_key
+                   FROM import_staging_rows sr
+                   JOIN onboarding_import_jobs j
+                     ON j.tenant_id=sr.tenant_id AND j.id=sr.job_id
+                   WHERE sr.tenant_id=? AND j.plan_id=?
+                     AND sr.object_category=?
+                     AND sr.target_entity_id IS NOT NULL""",
+                (TENANT_ID, plan["id"], category)).fetchall()}
+            missing = [k for k in keys if k not in landed]
+            categories[category] = {
+                "required_keys": keys,
+                "landed_keys": sorted(landed & set(keys)),
+                "missing_keys": missing,
+                "complete": not missing,
+            }
+            overall = overall and not missing
+        return {"plan_id": int(plan["id"]),
+                "plan_status": plan["status"],
+                "categories": categories, "complete": overall}
+
+    @router.get("/jobs/{job_id}/completeness",
+                dependencies=[Depends(g106_read)])
+    def get_job_completeness(job_id: int,
+                             actor=Depends(require_actor)):
+        def operation(db):
+            job = job_or_404(db, job_id)
+            plan = get(db, "onboarding_plans", job["plan_id"])
+            return {"job_id": job_id,
+                    "subset": subset_status(db, job),
+                    "plan_completeness": plan_completeness(db, plan)}
+        return write(operation)
+
+    @router.get("/plans/{plan_id}/completeness",
+                dependencies=[Depends(g106_read)])
+    def get_plan_completeness(plan_id: int,
+                              actor=Depends(require_actor)):
+        def operation(db):
+            plan = get(db, "onboarding_plans", plan_id)
+            jobs = db.execute(
+                """SELECT * FROM onboarding_import_jobs
+                   WHERE tenant_id=? AND plan_id=? ORDER BY id""",
+                (TENANT_ID, plan_id)).fetchall()
+            return {"plan_completeness": plan_completeness(db, plan),
+                    "job_subsets": [subset_status(db, j) for j in jobs]}
+        return write(operation)
 
     app.include_router(router)

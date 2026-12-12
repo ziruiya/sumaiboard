@@ -525,8 +525,10 @@ add_row(o1, row_no=1, key="ACC-001", payload={"balance": 100},
 walk_to_approved(o1)
 status, body = execute(o1)
 check("posting scope: OPENING job with candidate rows is refused "
-      "E-POST-SCOPE and stays APPROVED (B4 boundary)", status == 422
-      and "E-POST-SCOPE" in detail_of(body)
+      "E-DECLARATION-MISSING and stays APPROVED (B4 boundary check, "
+      "expectation updated in B5 per the B4 verdict: the section 7.6 "
+      "declaration gate now precedes the scope outcome)", status == 422
+      and "E-DECLARATION-MISSING" in detail_of(body)
       and job_status(o1) == "APPROVED", f"{status} {body}")
 
 o2 = good_job(plan_ok, NS, track="OPENING", cutoff="2026-03-31",
@@ -720,14 +722,14 @@ check("state machine: POSTED->VALIDATION_DONE is refused",
       status == 409 and job_status(p2) == "POSTED", f"{status} {body}")
 
 # ------------------------------------------------------------- schema pins
-check("schema: table count is 238 after v30",
+check("schema: table count is 242 after v31",
       sql1("SELECT COUNT(*) FROM information_schema.TABLES WHERE "
            "TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'sc_m05_probe'")
-      == "238")
-check("schema: migration registry is exactly {1..30}",
+      == "242")
+check("schema: migration registry is exactly {1..31}",
       sql1("SELECT GROUP_CONCAT(version ORDER BY version) FROM "
            "rental_schema_migrations")
-      == ",".join(str(i) for i in range(1, 31)))
+      == ",".join(str(i) for i in range(1, 32)))
 
 print(f"SUMMARY pass={h.PASS_COUNT} fail={len(h.FAILURES)}")
 if h.FAILURES:

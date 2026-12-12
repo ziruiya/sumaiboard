@@ -2008,6 +2008,21 @@ TABLE_DEFINITIONS = {
             (status IN ('ACTIVE','RELEASED')),
         CONSTRAINT ck_oa_amount CHECK (amount > 0)
     """,
+    # G1-06 B5 (spec 9.5 / 9.6, pre-ruling C-2): procedure completion
+    # records. The generic REVERSED transition binds to a row here
+    # instead of a caller-asserted flag; written in the same
+    # transaction as the revocation / reversal procedure itself.
+    "procedure_completion_records": """
+        procedure_kind VARCHAR(32) NOT NULL,
+        target_ref VARCHAR(191) NOT NULL,
+        job_id BIGINT NULL, batch_id BIGINT NULL,
+        performed_by INT NULL, completed_at DATETIME(6) NOT NULL,
+        prerequisite_result JSON NULL,
+        INDEX idx_pcr_lookup (tenant_id, procedure_kind, target_ref),
+        CONSTRAINT ck_pcr_kind CHECK
+            (procedure_kind IN ('REGISTRATION_REVOCATION',
+                                'BATCH_REVERSAL'))
+    """,
     "import_templates": """
         template_code VARCHAR(32) NOT NULL, template_version VARCHAR(32) NOT NULL,
         eligibility VARCHAR(16) NOT NULL DEFAULT 'ELIGIBLE',
@@ -6202,6 +6217,207 @@ def verify_g106_b4_schema(db):
     return True
 
 
+G106_B5_NEW_TABLES = (
+    "import_dry_run_reports", "import_control_snapshots",
+    "procedure_completion_records", "import_reconciliation_reports",
+)
+
+# The three B5 report / snapshot tables carry a business "version"
+# column (per-job sequence), which collides with the standard
+# optimistic-locking column _create_table always adds; they are
+# therefore created from explicit definitions carrying the standard
+# columns minus the locking column (the mapping_profiles precedent).
+IMPORT_DRY_RUN_REPORTS_DDL = """
+CREATE TABLE IF NOT EXISTS import_dry_run_reports (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    job_id BIGINT NOT NULL, version INT NOT NULL,
+    report_hash CHAR(64) NOT NULL, report_file_id BIGINT NULL,
+    summary JSON NULL,
+    UNIQUE (tenant_id, job_id, version)
+) ENGINE=InnoDB;
+"""
+
+IMPORT_CONTROL_SNAPSHOTS_DDL = """
+CREATE TABLE IF NOT EXISTS import_control_snapshots (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    job_id BIGINT NOT NULL, batch_id BIGINT NULL,
+    snapshot_kind VARCHAR(24) NOT NULL, version INT NOT NULL,
+    computed_at DATETIME(6) NOT NULL,
+    basis JSON NULL, amounts JSON NULL,
+    snapshot_hash CHAR(64) NOT NULL,
+    UNIQUE (tenant_id, job_id, snapshot_kind, version),
+    CONSTRAINT ck_ics_kind
+        CHECK (snapshot_kind IN ('DECLARED','VALIDATED','POSTED'))
+) ENGINE=InnoDB;
+"""
+
+IMPORT_RECONCILIATION_REPORTS_DDL = """
+CREATE TABLE IF NOT EXISTS import_reconciliation_reports (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    job_id BIGINT NOT NULL, batch_id BIGINT NULL,
+    version INT NOT NULL,
+    fact_version JSON NULL, fact_version_hash CHAR(64) NOT NULL,
+    report_hash CHAR(64) NOT NULL, report_file_id BIGINT NULL,
+    result JSON NULL, confirmed_by INT NULL,
+    confirmed_at DATETIME(6) NULL,
+    UNIQUE (tenant_id, job_id, version)
+) ENGINE=InnoDB;
+"""
+
+G106_B5_CUSTOM_DDLS = (
+    IMPORT_DRY_RUN_REPORTS_DDL, IMPORT_CONTROL_SNAPSHOTS_DDL,
+    IMPORT_RECONCILIATION_REPORTS_DDL,
+)
+
+G106_B5_REVOCATION_TABLES = (
+    "buildings", "units", "parties", "management_contracts", "leases",
+)
+
+G106_B5_COLUMN_SPECS = (
+    ("import_staging_rows", "disposition_by", "int", "YES"),
+    ("import_staging_rows", "disposition_at", "datetime(6)", "YES"),
+    ("import_staging_rows", "disposition_note", "text", "YES"),
+    ("import_staging_rows", "disposition_target_codes", "json", "YES"),
+    ("import_dry_run_reports", "job_id", "bigint", "NO"),
+    ("import_dry_run_reports", "version", "int", "NO"),
+    ("import_dry_run_reports", "report_hash", "char(64)", "NO"),
+    ("import_dry_run_reports", "report_file_id", "bigint", "YES"),
+    ("import_dry_run_reports", "summary", "json", "YES"),
+    ("import_control_snapshots", "job_id", "bigint", "NO"),
+    ("import_control_snapshots", "batch_id", "bigint", "YES"),
+    ("import_control_snapshots", "snapshot_kind", "varchar(24)", "NO"),
+    ("import_control_snapshots", "version", "int", "NO"),
+    ("import_control_snapshots", "computed_at", "datetime(6)", "NO"),
+    ("import_control_snapshots", "basis", "json", "YES"),
+    ("import_control_snapshots", "amounts", "json", "YES"),
+    ("import_control_snapshots", "snapshot_hash", "char(64)", "NO"),
+    ("procedure_completion_records", "procedure_kind",
+     "varchar(32)", "NO"),
+    ("procedure_completion_records", "target_ref", "varchar(191)",
+     "NO"),
+    ("procedure_completion_records", "job_id", "bigint", "YES"),
+    ("procedure_completion_records", "batch_id", "bigint", "YES"),
+    ("procedure_completion_records", "performed_by", "int", "YES"),
+    ("procedure_completion_records", "completed_at",
+     "datetime(6)", "NO"),
+    ("procedure_completion_records", "prerequisite_result",
+     "json", "YES"),
+    ("import_reconciliation_reports", "job_id", "bigint", "NO"),
+    ("import_reconciliation_reports", "batch_id", "bigint", "YES"),
+    ("import_reconciliation_reports", "version", "int", "NO"),
+    ("import_reconciliation_reports", "fact_version", "json", "YES"),
+    ("import_reconciliation_reports", "fact_version_hash",
+     "char(64)", "NO"),
+    ("import_reconciliation_reports", "report_hash", "char(64)",
+     "NO"),
+    ("import_reconciliation_reports", "report_file_id", "bigint",
+     "YES"),
+    ("import_reconciliation_reports", "result", "json", "YES"),
+    ("import_reconciliation_reports", "confirmed_by", "int", "YES"),
+    ("import_reconciliation_reports", "confirmed_at",
+     "datetime(6)", "YES"),
+) + tuple(
+    (table, column, col_type, "YES")
+    for table in G106_B5_REVOCATION_TABLES
+    for column, col_type in (
+        ("registration_revoked_at", "datetime(6)"),
+        ("registration_revoked_by", "int"),
+        ("registration_revoked_reason", "varchar(255)")))
+
+G106_B5_UNIQUES = (
+    ("import_dry_run_reports", ("tenant_id", "job_id", "version")),
+    ("import_control_snapshots",
+     ("tenant_id", "job_id", "snapshot_kind", "version")),
+    ("import_reconciliation_reports",
+     ("tenant_id", "job_id", "version")),
+)
+
+G106_B5_NAMED_CHECKS = (
+    ("import_control_snapshots", "ck_ics_kind"),
+    ("procedure_completion_records", "ck_pcr_kind"),
+)
+
+
+def add_g106_b5_schema(db):
+    """G1-06 B5 migration v31 (module A ownership, build brief
+    section 3): the disposition record columns on import_staging_rows
+    (pre-ruling C-5), the dry-run report metadata table (C-6), the
+    control-snapshot table (C-7), the procedure completion records
+    (C-2), the reconciliation report table (spec 10.3) and the
+    registration-revocation fields on the five master entity tables
+    (spec 9.5 / INV-L; the physical table names buildings / units /
+    parties / management_contracts / leases were confirmed against
+    TABLE_DEFINITIONS by module A's own survey -- road 3's survey
+    had not arrived when v31 was fixed, see the module A report).
+    Additive only, guarded, no backfill: existing rows start NULL."""
+    for ddl in G106_B5_CUSTOM_DDLS:
+        db.execute(ddl)
+    db.execute(_create_table(
+        "procedure_completion_records",
+        TABLE_DEFINITIONS["procedure_completion_records"]))
+    for column, definition in (
+        ("disposition_by", "disposition_by INT NULL"),
+        ("disposition_at", "disposition_at DATETIME(6) NULL"),
+        ("disposition_note", "disposition_note TEXT NULL"),
+        ("disposition_target_codes",
+         "disposition_target_codes JSON NULL"),
+    ):
+        _g102_add_column(db, "import_staging_rows", column, definition)
+    for table in G106_B5_REVOCATION_TABLES:
+        _g102_add_column(db, table, "registration_revoked_at",
+                         "registration_revoked_at DATETIME(6) NULL")
+        _g102_add_column(db, table, "registration_revoked_by",
+                         "registration_revoked_by INT NULL")
+        _g102_add_column(db, table, "registration_revoked_reason",
+                         "registration_revoked_reason VARCHAR(255) NULL")
+
+
+def verify_g106_b5_schema(db):
+    """Startup gate for the G1-06 B5 v31 objects (same discipline as
+    the B1-B4 gates)."""
+    prefix = "G1-06 B5 migration v31 blocked: "
+    missing = []
+    for table in G106_B5_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B5_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B5_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B5_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    if not _g102_index_exists(db, "procedure_completion_records",
+                              "idx_pcr_lookup"):
+        raise RuntimeError(prefix + "missing INDEX idx_pcr_lookup "
+                           "on procedure_completion_records")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -6237,7 +6453,8 @@ def ensure_rental_schema(db):
                              (27, add_g106_b1_schema),
                              (28, add_g106_b2_schema),
                              (29, add_g106_b3_schema),
-                             (30, add_g106_b4_schema)):
+                             (30, add_g106_b4_schema),
+                             (31, add_g106_b5_schema)):
         if version in applied:
             continue
         if migrate:
@@ -6279,6 +6496,7 @@ def ensure_rental_schema(db):
     verify_g106_b2_schema(db)
     verify_g106_b3_schema(db)
     verify_g106_b4_schema(db)
+    verify_g106_b5_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
