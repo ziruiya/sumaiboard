@@ -1826,9 +1826,142 @@ TABLE_DEFINITIONS = {
         UNIQUE (tenant_id, record_id, change_seq),
         CONSTRAINT ck_woc_kind CHECK (change_kind IN ('AMEND','CANCEL'))
     """,
+    # G1-06 B1 (spec 1.2 / 1.3 / 2.1 / 2.2 / 2.5): import foundation.
+    "onboarding_plans": """
+        plan_code VARCHAR(32) NOT NULL, customer_name VARCHAR(200) NOT NULL,
+        cutoff_date DATE NOT NULL, first_open_month DATE NOT NULL,
+        required_scopes JSON NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'DRAFT',
+        approved_by INT NULL, approved_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, plan_code),
+        CONSTRAINT ck_onboarding_plans_status CHECK
+            (status IN ('DRAFT','IN_PROGRESS','READY_FOR_FIRST_MONTH',
+                        'COMPLETED','SUSPENDED'))
+    """,
+    "job_executions": """
+        execution_id VARCHAR(36) NOT NULL,
+        job_kind VARCHAR(32) NOT NULL, job_ref VARCHAR(64) NOT NULL,
+        idempotency_key VARCHAR(191) NOT NULL, attempt_no INT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'QUEUED',
+        progress_done BIGINT NOT NULL DEFAULT 0,
+        progress_total BIGINT NOT NULL DEFAULT 0,
+        started_at DATETIME(6) NULL, finished_at DATETIME(6) NULL,
+        result_summary JSON NULL, error_detail TEXT NULL,
+        posting_generation INT NULL, worker_connection_id BIGINT NULL,
+        UNIQUE (tenant_id, execution_id),
+        UNIQUE (tenant_id, idempotency_key, attempt_no),
+        CONSTRAINT ck_job_executions_status CHECK
+            (status IN ('QUEUED','RUNNING','SUCCEEDED','FAILED','UNKNOWN'))
+    """,
+    "source_namespaces": """
+        source_system VARCHAR(64) NOT NULL, name VARCHAR(64) NOT NULL,
+        description TEXT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        registered_by INT NULL,
+        UNIQUE (tenant_id, source_system, name),
+        CONSTRAINT ck_source_namespaces_status CHECK
+            (status IN ('ACTIVE','RETIRED'))
+    """,
+    "onboarding_import_jobs": """
+        job_code VARCHAR(32) NOT NULL, plan_id BIGINT NOT NULL,
+        track VARCHAR(16) NOT NULL,
+        source_system VARCHAR(64) NOT NULL,
+        source_namespace VARCHAR(64) NOT NULL,
+        source_description TEXT NOT NULL,
+        cutoff_date DATE NULL, first_open_month DATE NULL,
+        template_code VARCHAR(32) NOT NULL, template_version INT NOT NULL,
+        mapping_profile_id BIGINT NULL, mapping_version INT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'RECEIVED',
+        file_set JSON NOT NULL, declared_totals JSON NULL,
+        approval_package_hash CHAR(64) NULL,
+        posting_generation INT NOT NULL DEFAULT 1,
+        origin_job_id BIGINT NULL,
+        requested_by INT NULL, prechecked_by INT NULL,
+        validated_by INT NULL, posted_by INT NULL,
+        result_summary JSON NULL,
+        UNIQUE (tenant_id, job_code),
+        CONSTRAINT ck_oij_track CHECK (track IN ('MASTER','OPENING')),
+        CONSTRAINT ck_oij_status CHECK
+            (status IN ('RECEIVED','PARSING','PARSE_FAILED','VALIDATING',
+                        'VALIDATION_DONE','DRY_RUNNING','DRY_RUN_DONE',
+                        'DRY_RUN_FAILED','APPROVAL_PENDING','APPROVED',
+                        'APPROVAL_EXPIRED','APPROVAL_REJECTED','POSTING',
+                        'POSTED','POST_FAILED','POST_UNKNOWN','RECONCILING',
+                        'RECONCILED','CLOSED','CANCELLED','REVERSED'))
+    """,
+    "import_staging_rows": """
+        job_id BIGINT NOT NULL, file_seq INT NOT NULL,
+        sheet_kind VARCHAR(32) NOT NULL, row_no INT NOT NULL,
+        source_record_key VARCHAR(191) NOT NULL,
+        object_category VARCHAR(32) NULL,
+        raw_payload JSON NOT NULL, normalized_payload JSON NULL,
+        payload_hash CHAR(64) NOT NULL,
+        row_status VARCHAR(24) NOT NULL DEFAULT 'RECEIVED',
+        disposition VARCHAR(24) NULL,
+        candidate_flag BOOLEAN NOT NULL DEFAULT FALSE,
+        superseded_by_row_id BIGINT NULL,
+        target_entity_type VARCHAR(32) NULL, target_entity_id BIGINT NULL,
+        error_refs JSON NULL,
+        UNIQUE (tenant_id, job_id, file_seq, sheet_kind, row_no)
+    """,
+    "import_errors": """
+        job_id BIGINT NOT NULL, staging_row_id BIGINT NULL,
+        error_code VARCHAR(48) NOT NULL,
+        severity VARCHAR(16) NOT NULL DEFAULT 'ERROR',
+        message VARCHAR(500) NOT NULL, detail JSON NULL
+    """,
+    "master_source_registry": """
+        source_identity_key VARCHAR(320) NOT NULL,
+        target_entity_type VARCHAR(32) NOT NULL,
+        target_entity_id BIGINT NOT NULL,
+        initial_payload_hash CHAR(64) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        job_id BIGINT NOT NULL, registered_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, source_identity_key),
+        CONSTRAINT ck_msr_status CHECK (status IN ('ACTIVE','REVOKED'))
+    """,
+    "master_source_corrections": """
+        root_registry_id BIGINT NOT NULL, correction_seq INT NOT NULL,
+        kind VARCHAR(16) NOT NULL,
+        before_payload_hash CHAR(64) NULL,
+        after_payload_hash CHAR(64) NOT NULL,
+        job_id BIGINT NOT NULL,
+        UNIQUE (tenant_id, root_registry_id, correction_seq),
+        CONSTRAINT ck_msc_kind CHECK (kind IN ('CORRECTION','RESTORE'))
+    """,
+    "posting_receipts": """
+        job_id BIGINT NOT NULL, execution_id VARCHAR(36) NOT NULL,
+        registered_count INT NOT NULL DEFAULT 0,
+        idempotent_count INT NOT NULL DEFAULT 0,
+        restored_count INT NOT NULL DEFAULT 0,
+        total_count INT NOT NULL DEFAULT 0,
+        control_totals JSON NULL, committed_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, execution_id)
+    """,
+    "import_evidence_archive": """
+        job_id BIGINT NOT NULL, file_seq INT NOT NULL,
+        sheet_kind VARCHAR(32) NOT NULL, row_no INT NOT NULL,
+        staging_row_id BIGINT NULL,
+        raw_payload JSON NOT NULL, payload_hash CHAR(64) NOT NULL,
+        target_entity_type VARCHAR(32) NULL, target_entity_id BIGINT NULL,
+        disposition_record JSON NULL, archived_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, job_id, file_seq, sheet_kind, row_no)
+    """
+
 }
 
 RELATIONSHIPS = {
+    "onboarding_import_jobs": {"plan_id": "onboarding_plans"},
+    "import_staging_rows": {"job_id": "onboarding_import_jobs"},
+    "import_errors": {"job_id": "onboarding_import_jobs"},
+    "master_source_registry": {"job_id": "onboarding_import_jobs"},
+    "master_source_corrections": {
+        "root_registry_id": "master_source_registry",
+        "job_id": "onboarding_import_jobs",
+    },
+    "posting_receipts": {"job_id": "onboarding_import_jobs"},
+    "import_evidence_archive": {"job_id": "onboarding_import_jobs"},
+
     "lifecycle_events": {"evidence_file_id": "stored_files"},
     "dunning_cases": {
         "lease_id": "leases", "debtor_party_id": "parties",
@@ -5513,6 +5646,187 @@ def verify_g105_final_schema(db):
     return True
 
 
+
+G106_B1_NEW_TABLES = (
+    "onboarding_plans", "job_executions", "source_namespaces",
+    "onboarding_import_jobs", "import_staging_rows", "import_errors",
+    "master_source_registry", "master_source_corrections",
+    "posting_receipts", "import_evidence_archive",
+)
+
+G106_B1_COLUMN_SPECS = (
+    ("onboarding_plans", "plan_code", "varchar(32)", "NO"),
+    ("onboarding_plans", "customer_name", "varchar(200)", "NO"),
+    ("onboarding_plans", "cutoff_date", "date", "NO"),
+    ("onboarding_plans", "first_open_month", "date", "NO"),
+    ("onboarding_plans", "required_scopes", "json", "NO"),
+    ("onboarding_plans", "status", "varchar(24)", "NO"),
+    ("onboarding_plans", "approved_by", "int", "YES"),
+    ("onboarding_plans", "approved_at", "datetime(6)", "YES"),
+    ("job_executions", "execution_id", "varchar(36)", "NO"),
+    ("job_executions", "job_kind", "varchar(32)", "NO"),
+    ("job_executions", "job_ref", "varchar(64)", "NO"),
+    ("job_executions", "idempotency_key", "varchar(191)", "NO"),
+    ("job_executions", "attempt_no", "int", "NO"),
+    ("job_executions", "status", "varchar(16)", "NO"),
+    ("job_executions", "progress_done", "bigint", "NO"),
+    ("job_executions", "progress_total", "bigint", "NO"),
+    ("job_executions", "started_at", "datetime(6)", "YES"),
+    ("job_executions", "finished_at", "datetime(6)", "YES"),
+    ("job_executions", "result_summary", "json", "YES"),
+    ("job_executions", "error_detail", "text", "YES"),
+    ("job_executions", "posting_generation", "int", "YES"),
+    ("job_executions", "worker_connection_id", "bigint", "YES"),
+    ("source_namespaces", "source_system", "varchar(64)", "NO"),
+    ("source_namespaces", "name", "varchar(64)", "NO"),
+    ("source_namespaces", "description", "text", "YES"),
+    ("source_namespaces", "status", "varchar(16)", "NO"),
+    ("source_namespaces", "registered_by", "int", "YES"),
+    ("onboarding_import_jobs", "job_code", "varchar(32)", "NO"),
+    ("onboarding_import_jobs", "plan_id", "bigint", "NO"),
+    ("onboarding_import_jobs", "track", "varchar(16)", "NO"),
+    ("onboarding_import_jobs", "source_system", "varchar(64)", "NO"),
+    ("onboarding_import_jobs", "source_namespace", "varchar(64)", "NO"),
+    ("onboarding_import_jobs", "source_description", "text", "NO"),
+    ("onboarding_import_jobs", "cutoff_date", "date", "YES"),
+    ("onboarding_import_jobs", "first_open_month", "date", "YES"),
+    ("onboarding_import_jobs", "template_code", "varchar(32)", "NO"),
+    ("onboarding_import_jobs", "template_version", "int", "NO"),
+    ("onboarding_import_jobs", "mapping_profile_id", "bigint", "YES"),
+    ("onboarding_import_jobs", "mapping_version", "int", "YES"),
+    ("onboarding_import_jobs", "status", "varchar(24)", "NO"),
+    ("onboarding_import_jobs", "file_set", "json", "NO"),
+    ("onboarding_import_jobs", "declared_totals", "json", "YES"),
+    ("onboarding_import_jobs", "approval_package_hash", "char(64)", "YES"),
+    ("onboarding_import_jobs", "posting_generation", "int", "NO"),
+    ("onboarding_import_jobs", "origin_job_id", "bigint", "YES"),
+    ("onboarding_import_jobs", "requested_by", "int", "YES"),
+    ("onboarding_import_jobs", "prechecked_by", "int", "YES"),
+    ("onboarding_import_jobs", "validated_by", "int", "YES"),
+    ("onboarding_import_jobs", "posted_by", "int", "YES"),
+    ("onboarding_import_jobs", "result_summary", "json", "YES"),
+    ("import_staging_rows", "job_id", "bigint", "NO"),
+    ("import_staging_rows", "file_seq", "int", "NO"),
+    ("import_staging_rows", "sheet_kind", "varchar(32)", "NO"),
+    ("import_staging_rows", "row_no", "int", "NO"),
+    ("import_staging_rows", "source_record_key", "varchar(191)", "NO"),
+    ("import_staging_rows", "object_category", "varchar(32)", "YES"),
+    ("import_staging_rows", "raw_payload", "json", "NO"),
+    ("import_staging_rows", "normalized_payload", "json", "YES"),
+    ("import_staging_rows", "payload_hash", "char(64)", "NO"),
+    ("import_staging_rows", "row_status", "varchar(24)", "NO"),
+    ("import_staging_rows", "disposition", "varchar(24)", "YES"),
+    ("import_staging_rows", "candidate_flag", "tinyint(1)", "NO"),
+    ("import_staging_rows", "superseded_by_row_id", "bigint", "YES"),
+    ("import_staging_rows", "target_entity_type", "varchar(32)", "YES"),
+    ("import_staging_rows", "target_entity_id", "bigint", "YES"),
+    ("import_staging_rows", "error_refs", "json", "YES"),
+    ("import_errors", "job_id", "bigint", "NO"),
+    ("import_errors", "staging_row_id", "bigint", "YES"),
+    ("import_errors", "error_code", "varchar(48)", "NO"),
+    ("import_errors", "severity", "varchar(16)", "NO"),
+    ("import_errors", "message", "varchar(500)", "NO"),
+    ("import_errors", "detail", "json", "YES"),
+    ("master_source_registry", "source_identity_key", "varchar(320)", "NO"),
+    ("master_source_registry", "target_entity_type", "varchar(32)", "NO"),
+    ("master_source_registry", "target_entity_id", "bigint", "NO"),
+    ("master_source_registry", "initial_payload_hash", "char(64)", "NO"),
+    ("master_source_registry", "status", "varchar(16)", "NO"),
+    ("master_source_registry", "job_id", "bigint", "NO"),
+    ("master_source_registry", "registered_at", "datetime(6)", "NO"),
+    ("master_source_corrections", "root_registry_id", "bigint", "NO"),
+    ("master_source_corrections", "correction_seq", "int", "NO"),
+    ("master_source_corrections", "kind", "varchar(16)", "NO"),
+    ("master_source_corrections", "before_payload_hash", "char(64)", "YES"),
+    ("master_source_corrections", "after_payload_hash", "char(64)", "NO"),
+    ("master_source_corrections", "job_id", "bigint", "NO"),
+    ("posting_receipts", "job_id", "bigint", "NO"),
+    ("posting_receipts", "execution_id", "varchar(36)", "NO"),
+    ("posting_receipts", "registered_count", "int", "NO"),
+    ("posting_receipts", "idempotent_count", "int", "NO"),
+    ("posting_receipts", "restored_count", "int", "NO"),
+    ("posting_receipts", "total_count", "int", "NO"),
+    ("posting_receipts", "control_totals", "json", "YES"),
+    ("posting_receipts", "committed_at", "datetime(6)", "NO"),
+    ("import_evidence_archive", "job_id", "bigint", "NO"),
+    ("import_evidence_archive", "file_seq", "int", "NO"),
+    ("import_evidence_archive", "sheet_kind", "varchar(32)", "NO"),
+    ("import_evidence_archive", "row_no", "int", "NO"),
+    ("import_evidence_archive", "staging_row_id", "bigint", "YES"),
+    ("import_evidence_archive", "raw_payload", "json", "NO"),
+    ("import_evidence_archive", "payload_hash", "char(64)", "NO"),
+    ("import_evidence_archive", "target_entity_type", "varchar(32)", "YES"),
+    ("import_evidence_archive", "target_entity_id", "bigint", "YES"),
+    ("import_evidence_archive", "disposition_record", "json", "YES"),
+    ("import_evidence_archive", "archived_at", "datetime(6)", "NO"),
+)
+
+G106_B1_UNIQUES = (
+    ("onboarding_plans", ("tenant_id", "plan_code")),
+    ("job_executions", ("tenant_id", "execution_id")),
+    ("job_executions", ("tenant_id", "idempotency_key", "attempt_no")),
+    ("source_namespaces", ("tenant_id", "source_system", "name")),
+    ("onboarding_import_jobs", ("tenant_id", "job_code")),
+    ("import_staging_rows",
+     ("tenant_id", "job_id", "file_seq", "sheet_kind", "row_no")),
+    ("master_source_registry", ("tenant_id", "source_identity_key")),
+    ("master_source_corrections",
+     ("tenant_id", "root_registry_id", "correction_seq")),
+    ("posting_receipts", ("tenant_id", "execution_id")),
+    ("import_evidence_archive",
+     ("tenant_id", "job_id", "file_seq", "sheet_kind", "row_no")),
+)
+
+G106_B1_NAMED_CHECKS = (
+    ("onboarding_plans", "ck_onboarding_plans_status"),
+    ("job_executions", "ck_job_executions_status"),
+    ("source_namespaces", "ck_source_namespaces_status"),
+    ("onboarding_import_jobs", "ck_oij_track"),
+    ("onboarding_import_jobs", "ck_oij_status"),
+    ("master_source_registry", "ck_msr_status"),
+    ("master_source_corrections", "ck_msc_kind"),
+)
+
+
+def add_g106_b1_schema(db):
+    """G1-06 B1 migration v27: the ten import-foundation tables
+    (onboarding plans, the job_executions attempt model, onboarding
+    import jobs + staging rows + errors, source namespaces, the
+    permanent master source registry + corrections, posting receipts
+    and the evidence archive). Additive only; the legacy import_jobs
+    table and the migration_batches/items OPENING root registry are
+    untouched."""
+    for table in G106_B1_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+
+
+def verify_g106_b1_schema(db):
+    """Startup gate for the G1-06 B1 v27 objects: exact column types,
+    business-key UNIQUEs and named CHECKs are all verified (T-2)."""
+    prefix = "G1-06 B1 migration v27 blocked: "
+    missing = []
+    for table in G106_B1_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B1_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B1_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B1_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -5544,7 +5858,8 @@ def ensure_rental_schema(db):
                              (23, add_g105_b4_schema),
                              (24, add_g105_b5_schema),
                              (25, add_g105_b6_schema),
-                             (26, add_g105_final_schema)):
+                             (26, add_g105_final_schema),
+                             (27, add_g106_b1_schema)):
         if version in applied:
             continue
         if migrate:
@@ -5582,6 +5897,7 @@ def ensure_rental_schema(db):
     verify_g105_b3_schema(db)
     verify_g105_b4_schema(db)
     verify_g105_final_schema(db)
+    verify_g106_b1_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
