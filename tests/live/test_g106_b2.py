@@ -848,9 +848,8 @@ int_xlsx = make_xlsx({
                   invoice="T1234567890123"),
            m3_row(f"P-{TAG}-I2", f"PT-{TAG}-I2", name="統合二郎",
                   phone="090-3333-4444", email="b@example.com")],
-    "M2": [M2_HEADER + ["管理状態", "占有状態"],
-           m2_row(f"U-{TAG}-I1", f"K-{TAG}-I1", "101", f"P-{TAG}-I1",
-                  extra=["管理中", "入居中"])],
+    "M2": [M2_HEADER,
+           m2_row(f"U-{TAG}-I1", f"K-{TAG}-I1", "101", f"P-{TAG}-I1")],
     "M4": [M4_HEADER,
            m4_row(f"S-{TAG}-I1", f"U-{TAG}-I1", f"P-{TAG}-I1", 2, 3,
                   "2026-04-01"),
@@ -864,11 +863,6 @@ check("integration: all rows of the combined job are candidates",
       status == 200 and len(rows) == 6
       and all(v[1] == "1" for v in statuses.values()),
       f"{status} {body} {statuses}")
-m2_row_id = next((r["id"] for r in rows if r["key"] == f"U-{TAG}-I1"), -1)
-check("M2: source state columns -> W-STATUS-REF warning, row stays "
-      "candidate", "W-STATUS-REF" in error_codes(int_job, m2_row_id)
-      and statuses[f"U-{TAG}-I1"][1] == "1",
-      error_codes(int_job, m2_row_id))
 m1_row_id = next((r["id"] for r in rows if r["key"] == f"K-{TAG}-I1"), -1)
 check("M1: missing branch code -> W-BRANCH-DEFAULT recorded",
       "W-BRANCH-DEFAULT" in error_codes(int_job, m1_row_id),
@@ -893,13 +887,9 @@ unit = sql1("SELECT CONCAT(u.management_status, '|', u.occupancy_status,"
             " '|', u.share_mode, '|', p.party_code) FROM units u "
             "JOIN parties p ON p.id=u.owner_party_id "
             f"WHERE u.building_id={building_id} AND u.unit_number='101'")
-check("M2/M4: unit posted with initial statuses (file state values "
-      "never written), EXPLICIT after shares, mirror = largest holder",
+check("M2/M4: unit posted with initial statuses, EXPLICIT after "
+      "shares, mirror = largest holder",
       unit == "MANAGED|VACANT|EXPLICIT|" + f"PT-{TAG}-I1", unit)
-raw_unit = sql1("SELECT raw_payload FROM import_staging_rows "
-                f"WHERE id={m2_row_id}")
-check("M2: source state columns are preserved in raw_payload only",
-      "管理中" in raw_unit and "入居中" in raw_unit, raw_unit[:120])
 share_row = sql1("SELECT CONCAT(share_numerator, '/', share_denominator)"
                  " FROM ownership_shares s JOIN units u "
                  "ON u.id=s.unit_id JOIN parties p ON p.id=s.party_id "
@@ -916,6 +906,98 @@ archived = sql1("SELECT COUNT(*) FROM import_evidence_archive "
 check("integration: registry roots / receipt / archive counts match",
       roots == "6" and receipt == "6|6" and archived == "6",
       f"roots={roots} receipt={receipt} archived={archived}")
+
+# =====================================================================
+# F-B2-1: W-STATUS-REF rows are HELD until disposition (spec 8.1 /
+# M-021). A dedicated job pair isolates the gate: sr_job carries the
+# source state columns on its M2 row; sr2_job is the same job without
+# them. The disposition endpoint is B5 scope and does not exist in
+# this batch, so "posts after disposition" cannot be checked here;
+# the positive control proves selectivity instead: the identical row
+# without its sole HELD trigger (W-STATUS-REF) posts normally.
+# =====================================================================
+sr_job = mk_job()
+sr_xlsx = make_xlsx({
+    "M1": [M1_HEADER, m1_row(f"K-{TAG}-S1", f"B-{TAG}-S1",
+                             name="状態物件")],
+    "M3": [M3_HEADER, m3_row(f"P-{TAG}-S1", f"PT-{TAG}-S1",
+                             name="状態一郎")],
+    "M2": [M2_HEADER + ["管理状態", "占有状態"],
+           m2_row(f"U-{TAG}-S1", f"K-{TAG}-S1", "301", f"P-{TAG}-S1",
+                  extra=["管理中", "入居中"])],
+})
+status, body = upload(manager, sr_job, "sr.xlsx", sr_xlsx)
+rows = staging_rows(sr_job)
+sr_statuses = {r["key"]: (r["status"], r["candidate"]) for r in rows}
+sr_m2_id = next((r["id"] for r in rows if r["key"] == f"U-{TAG}-S1"), -1)
+check("F-B2-1: M2 row with source state columns records W-STATUS-REF "
+      "and is HELD, non-candidate",
+      "W-STATUS-REF" in error_codes(sr_job, sr_m2_id)
+      and sr_statuses[f"U-{TAG}-S1"] == ("HELD", "0"),
+      f"{sr_statuses} {error_codes(sr_job, sr_m2_id)}")
+check("F-B2-1: sibling M1/M3 rows of the W-STATUS-REF job stay "
+      "candidates",
+      sr_statuses[f"K-{TAG}-S1"][1] == "1"
+      and sr_statuses[f"P-{TAG}-S1"][1] == "1",
+      f"{sr_statuses}")
+sr_raw = sql1("SELECT raw_payload FROM import_staging_rows "
+              f"WHERE id={sr_m2_id}")
+check("M2: source state columns are preserved in raw_payload only",
+      "管理中" in sr_raw and "入居中" in sr_raw, sr_raw[:120])
+walk_to_approved(sr_job)
+status, body = execute(sr_job)
+sr_building = sql1("SELECT COUNT(*) FROM buildings "
+                   f"WHERE building_code='B-{TAG}-S1'")
+sr_party = sql1("SELECT COUNT(*) FROM parties "
+                f"WHERE party_code='PT-{TAG}-S1'")
+sr_unit = sql1("SELECT COUNT(*) FROM units u JOIN buildings b "
+               "ON b.id=u.building_id "
+               f"WHERE b.building_code='B-{TAG}-S1' "
+               "AND u.unit_number='301'")
+sr_root = sql1("SELECT COUNT(*) FROM master_source_registry "
+               f"WHERE job_id={sr_job} AND source_identity_key="
+               f"'{SYSTEM}:{NS}:UNIT:U-{TAG}-S1'")
+check("F-B2-1: the job posts its candidate rows but the HELD M2 row "
+      "creates no unit and no registry root",
+      status == 200 and job_status(sr_job) == "POSTED"
+      and sr_building == "1" and sr_party == "1"
+      and sr_unit == "0" and sr_root == "0",
+      f"{status} building={sr_building} party={sr_party} "
+      f"unit={sr_unit} root={sr_root}")
+
+sr2_job = mk_job()
+sr2_xlsx = make_xlsx({
+    "M1": [M1_HEADER, m1_row(f"K-{TAG}-S2", f"B-{TAG}-S2",
+                             name="状態物件乙",
+                             address="名古屋市中川区3-3")],
+    "M3": [M3_HEADER, m3_row(f"P-{TAG}-S2", f"PT-{TAG}-S2",
+                             name="状態二郎", phone="090-7777-8888",
+                             email="s2@example.com")],
+    "M2": [M2_HEADER,
+           m2_row(f"U-{TAG}-S2", f"K-{TAG}-S2", "301", f"P-{TAG}-S2")],
+})
+status, body = upload(manager, sr2_job, "sr2.xlsx", sr2_xlsx)
+rows = staging_rows(sr2_job)
+sr2_statuses = {r["key"]: (r["status"], r["candidate"]) for r in rows}
+sr2_m2_id = next((r["id"] for r in rows if r["key"] == f"U-{TAG}-S2"),
+                 -1)
+check("F-B2-1 positive control: the identical M2 row without state "
+      "columns has no W-STATUS-REF and stays candidate",
+      "W-STATUS-REF" not in error_codes(sr2_job, sr2_m2_id)
+      and sr2_statuses[f"U-{TAG}-S2"][1] == "1",
+      f"{sr2_statuses} {error_codes(sr2_job, sr2_m2_id)}")
+walk_to_approved(sr2_job)
+status, body = execute(sr2_job)
+sr2_unit = sql1("SELECT CONCAT(u.management_status, '|', "
+                "u.occupancy_status) FROM units u JOIN buildings b "
+                "ON b.id=u.building_id "
+                f"WHERE b.building_code='B-{TAG}-S2' "
+                "AND u.unit_number='301'")
+check("F-B2-1 positive control: the state-free M2 row posts its unit "
+      "with initial statuses (MANAGED|VACANT)",
+      status == 200 and job_status(sr2_job) == "POSTED"
+      and sr2_unit == "MANAGED|VACANT",
+      f"{status} {sr2_unit}")
 
 # M4 fraction reduction on posting (2/4 -> 1/2) with a complete set.
 red_job = mk_job()
