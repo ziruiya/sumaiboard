@@ -203,6 +203,32 @@ NORMALIZED_ROLES = {
     "owner": "owner",
 }
 
+# 正本 entry list, machine-extracted from the G102–G106 and rental.py
+# route tables on 2026-12-13 and collated against their parent modules.
+D_GATE_MATRIX = {
+    "invoice_generate": ("DENY", "POST /api/rental/charges/generate", "rental.py"),
+    "payment_allocation": ("DENY", "POST /api/rental/g103/payments/{row_id}/allocations", "domain_g103.py"),
+    "fund_occupation": ("DENY", "POST /api/rental/g103/settlements/{row_id}/finalize", "domain_g103.py"),
+    "expense_payment": ("DENY", "POST /api/rental/g103/expenses/direct-payments", "domain_g103.py"),
+    "remittance_instruction": ("DENY", "POST /api/rental/g103/payment-instructions", "domain_g103.py"),
+    "remittance_file_generate": ("DENY", "POST /api/rental/g103/payment-instructions/{row_id}/lines/{line_id}/submit-to-bank", "domain_g103.py"),
+    "refund_execute": ("DENY", "POST /api/rental/g103/tenant-refunds/{row_id}/execute", "domain_g103.py"),
+    "month_close_prepare": ("DENY", "POST /api/rental/g103/month-closes/{month}/prepare", "domain_g103.py"),
+    "month_close_execute": ("DENY", "POST /api/rental/g103/month-closes/{month}/close", "domain_g103.py"),
+    "first_settlement_generate": ("DENY", "POST /api/rental/g103/settlements/generate", "domain_g103.py"),
+    "external_delivery": ("DENY", "POST /api/rental/g104/deliveries/execute", "domain_g104.py"),
+    "master_data_reference_edit": ("ALLOW", "POST /api/rental/g106/plans", "domain_g106.py"),
+    "trial_calculation": ("ALLOW", "GET /api/rental/g102/recalc/management-fee", "domain_g102.py"),
+    "bank_statement_evidence_import": ("ALLOW", "POST /api/rental/g103/bank-imports", "domain_g103.py"),
+    "bank_statement_classify": ("ALLOW", "POST /api/rental/g103/bank-transactions/{row_id}/classify", "domain_g103.py"),
+    "bank_result_registration": ("ALLOW", "POST /api/rental/g103/payment-instructions/{row_id}/lines/{line_id}/bank-result", "domain_g103.py"),
+    "existing_fact_confirmation": ("ALLOW", "POST /api/rental/g103/transfers/{row_id}/confirm", "domain_g103.py"),
+}
+
+D_SNAPSHOT_KINDS = ("DECLARED", "VALIDATED", "POSTED")
+D_UNRESOLVED_EVIDENCE_FIELDS = ("evidence_file_id", "evidence_ref", "bank_evidence_ref")
+
+
 # Spec 1.3: a RUNNING execution older than this threshold (seconds) is
 # considered stale and is swept to UNKNOWN. Stated as a constant, per
 # the build brief.
@@ -864,12 +890,14 @@ def register_g106_routes(app, connect, require_actor, audit,
 
     def transition_job(db, actor, job, to_status, *, note=None):
         from_status = job["status"]
-        update(db, actor, "onboarding_import_jobs", job,
-               {"status": to_status})
+        values = {"status": to_status}
+        if to_status == "POSTED":
+            values["posted_by"] = actor.user_id
+        update(db, actor, "onboarding_import_jobs", job, values)
         audit106(db, actor, "g106.jobs.transition",
                  "onboarding_import_jobs", job["id"],
                  ref=f"{from_status}->{to_status}", note=note)
-        job["status"] = to_status
+        job.update(values)
         job["version"] = job["version"] + 1
         return job
 
@@ -976,6 +1004,8 @@ def register_g106_routes(app, connect, require_actor, audit,
                 conflict(f"E-TRANSITION: {plan['status']} -> {to_status} "
                          "は許可されていません")
             from_status = plan["status"]
+            if from_status == "SUSPENDED":
+                conflict("E-RECOVERY-STATE: suspended plans must use recover")
             update(db, actor, "onboarding_plans", plan,
                    {"status": to_status})
             audit106(db, actor, "g106.plans.transition",
@@ -1134,6 +1164,8 @@ def register_g106_routes(app, connect, require_actor, audit,
         def operation(db):
             job = job_or_404(db, job_id, lock=True)
             from_status = job["status"]
+            if to_status == "RECONCILED":
+                conflict("E-RECONCILE-STATE: use reconcile/confirm")
             if to_status == "POSTED":
                 conflict("E-POST-DIRECT: POSTED は落位事務／結果確認協議"
                          "でのみ成立します")
@@ -2109,6 +2141,10 @@ def register_g106_routes(app, connect, require_actor, audit,
             "assignee_key": ("str_id", True, True),
             "amount": ("money", False, False),
             "related_ref": ("str", False, False),
+            "evidence_file_id": ("int", False, False),
+            "evidence_ref": ("str", False, False),
+            "bank_evidence_ref": ("str", False, False),
+            "suspected_unregistered_debt": ("bool", False, False),
             "notes": ("str", False, False),
         },
     }
@@ -2249,7 +2285,10 @@ def register_g106_routes(app, connect, require_actor, audit,
         "F11": {"事項キー": "__key__", "事項種別": "matter_type",
                 "内容": "description", "処置期限": "follow_up_due",
                 "処置状態": "follow_up_status", "責任者キー": "assignee_key",
-                "金額": "amount", "関聯参照": "related_ref", "備考": "notes"},
+                "金額": "amount", "関聯参照": "related_ref",
+                "証拠ファイルID": "evidence_file_id", "証拠参照": "evidence_ref",
+                "銀行証拠参照": "bank_evidence_ref",
+                "未登録債務疑い": "suspected_unregistered_debt", "備考": "notes"},
     }
     KEY_COLUMNS = {"M1": "物件キー", "M3": "当事者キー",
                    "M2": "部屋キー", "M4": "持分キー",
@@ -2326,6 +2365,11 @@ def register_g106_routes(app, connect, require_actor, audit,
                 errors.append((error, field,
                                f"{field} の形式が正しくありません"))
                 result = None
+            # Keep the B4 payload hash for F11 rows with no new evidence fields.
+            if (category == "UNRESOLVED" and result is None
+                    and (field in D_UNRESOLVED_EVIDENCE_FIELDS
+                         or field == "suspected_unregistered_debt")):
+                continue
             normalized[field] = result
         return normalized, errors, warnings
 
@@ -6298,6 +6342,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                 if counts_match:
                     update(db, actor, "onboarding_import_jobs", job, {
                         "status": "POSTED",
+                        "posted_by": receipt["created_by"],
                         "posting_generation":
                             job["posting_generation"] + 1,
                     })
@@ -7000,6 +7045,852 @@ def register_g106_routes(app, connect, require_actor, audit,
             return {"allowed": not violations, "violations": violations}
         return write(operation)
 
+    # -- reconciliation and first-month gate (spec section 10) -------------
+    def d_row_amount(row):
+        payload = _loads(row["normalized_payload"]) or {}
+        category = row["object_category"]
+        if category == "OPENING_BALANCE":
+            return int(payload.get("proven_amount") or 0)
+        if category == "DEPOSIT_HELD":
+            return (int(payload.get("received_amount") or 0)
+                    - int(payload.get("refunded_amount") or 0)
+                    - int(payload.get("transferred_amount") or 0))
+        if category == "ADVANCE_TAKEN_OVER":
+            return (int(payload.get("historical_paid_amount") or 0)
+                    + int(payload.get("opening_receivable_amount") or 0))
+        if category == "REPAIR_PAYABLE_RESERVED":
+            return int(payload.get("deduction_amount") or 0)
+        if category == "UNRESOLVED":
+            return 0
+        return int(payload.get("amount") or 0)
+
+    def d_batch_of(db, job, *, lock=False):
+        return db.execute(
+            """SELECT * FROM migration_batches WHERE tenant_id=?
+               AND batch_code=?""" + (" FOR UPDATE" if lock else ""),
+            (TENANT_ID, f"OPN-{job['job_code']}"[:60])).fetchone()
+
+    def d_scope_category(scope):
+        return "OPENING_BALANCE" if scope == "OPENING_ACCOUNTS" else scope
+
+    def d_opening_scope(scope):
+        return scope.startswith("OPENING") or scope in OPENING_CATEGORIES
+
+    def d_rows(db, job):
+        return db.execute(
+            """SELECT * FROM import_staging_rows WHERE tenant_id=?
+               AND job_id=? ORDER BY id""", (TENANT_ID, job["id"])).fetchall()
+
+    def d_opening_key(job, row):
+        # B4 roots for F1, F9 and F10 carry a canonical record key.
+        payload = _loads(row["normalized_payload"]) or {}
+        category = row["object_category"]
+        if category == "OPENING_BALANCE":
+            record = f"F1:{payload.get('account_key')}:{str(job['cutoff_date'])[:10]}"
+        elif category in ("SETTLED_UNREMITTED", "REMITTANCE_UNKNOWN"):
+            record = f"{row['source_record_key']}:{payload.get('obligation_seq')}"
+        else:
+            return job_identity_key(job, row)
+        return job_identity_key(job, dict(row, source_record_key=record))
+
+    def d_row_landings(db, job, batch, rows):
+        keys = set()
+        existing = set()
+        for row in rows:
+            key = job_identity_key(job, row)
+            if job["track"] == "OPENING":
+                root = db.execute(
+                    """SELECT batch_id FROM migration_batch_items
+                       WHERE tenant_id=? AND root_identity_key IN (?, ?)
+                       ORDER BY root_identity_key=? DESC LIMIT 1""",
+                    (TENANT_ID, key, d_opening_key(job, row), key)).fetchone()
+                if root is not None:
+                    if batch is not None and root["batch_id"] == batch["id"]:
+                        keys.add(row["id"])
+                    else:
+                        existing.add(row["id"])
+            else:
+                root = find_root(db, key)
+                if root is not None:
+                    if root["job_id"] == job["id"]:
+                        keys.add(row["id"])
+                    elif root["job_id"] < job["id"]:
+                        existing.add(row["id"])
+        return keys, existing
+
+    def d_declared_amount(job, rows):
+        amount = (_loads(job["declared_totals"]) or {}).get("amount")
+        return int(amount) if amount is not None else sum(map(d_row_amount, rows))
+
+    def d_control_amounts(db, job, kind, *, batch=None, rows=None, landings=None):
+        if batch is None and job["track"] == "OPENING":
+            batch = d_batch_of(db, job)
+        if rows is None:
+            rows = d_rows(db, job)
+        if landings is None:
+            landings = d_row_landings(db, job, batch, rows)
+        landed, existing = landings
+        scopes = {}
+        if job["plan_id"] is not None:
+            plan = get(db, "onboarding_plans", job["plan_id"])
+            scopes = _loads(plan["required_scopes"]) or {}
+        excluded = {d_scope_category(scope): entry.get("reason")
+                    for scope, entry in scopes.items()
+                    if entry["status"] == "NOT_APPLICABLE"}
+        amounts = {"new_posted": 0, "existing_returned": 0, "unposted": 0,
+                   "out_of_scope": 0, "out_of_scope_reasons": [],
+                   "reason_missing": False}
+        candidate_amount = 0
+        candidate_count = 0
+        for row in rows:
+            amount = d_row_amount(row)
+            category = row["object_category"]
+            out_of_scope = (category in excluded or
+                            (job["track"] == "MASTER" and "MASTER" in excluded))
+            if row["candidate_flag"]:
+                candidate_count += 1
+                if not out_of_scope and (row["id"] in landed or row["id"] in existing
+                                         or row["row_status"] not in ("HELD", "REJECTED")):
+                    candidate_amount += amount
+            if out_of_scope:
+                reason = excluded.get(category, excluded.get("MASTER"))
+                if not isinstance(reason, str) or not reason.strip():
+                    amounts["reason_missing"] = True
+                elif reason not in amounts["out_of_scope_reasons"]:
+                    amounts["out_of_scope_reasons"].append(reason)
+                amounts["out_of_scope"] += amount
+            elif row["id"] in landed:
+                amounts["new_posted"] += amount
+            elif row["id"] in existing:
+                amounts["existing_returned"] += amount
+            elif not row["candidate_flag"] or row["row_status"] in ("HELD", "REJECTED"):
+                amounts["unposted"] += amount
+        effective = amounts["new_posted"] + amounts["existing_returned"]
+        amounts["cumulative_effective"] = effective
+        partition = amounts["unposted"] + amounts["out_of_scope"]
+        amounts["count"], amounts["total"] = {
+            "DECLARED": (len(rows), d_declared_amount(job, rows)),
+            "VALIDATED": (candidate_count, candidate_amount + partition),
+            "POSTED": (len(landed), effective + partition),
+        }[kind]
+        return amounts
+
+    def d_next_version(db, table, job_id, *, kind=None):
+        sql = f"SELECT COALESCE(MAX(version),0)+1 AS next_version FROM {table} WHERE tenant_id=? AND job_id=?"
+        params = (TENANT_ID, job_id)
+        if kind is not None:
+            sql += " AND snapshot_kind=?"
+            params += (kind,)
+        return db.execute(sql, params).fetchone()["next_version"]
+
+    def d_make_snapshot(db, actor, job, kind):
+        batch = d_batch_of(db, job, lock=(kind == "POSTED")) if job["track"] == "OPENING" else None
+        amounts = d_control_amounts(db, job, kind, batch=batch)
+        version = d_next_version(db, "import_control_snapshots", job["id"], kind=kind)
+        basis = {"basis_kind": kind, "row_count": amounts["count"],
+                 "batch_id": batch["id"] if batch else None,
+                 "batch_version": batch["version"] if batch else 0}
+        digest = _payload_hash({"job_id": job["id"], "kind": kind,
+                                "version": version, "amounts": amounts})
+        snapshot_id = insert(db, actor, "import_control_snapshots", {
+            "job_id": job["id"], "batch_id": basis["batch_id"],
+            "snapshot_kind": kind, "version": version,
+            "computed_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S.%f"),
+            "basis": _canonical(basis), "amounts": _canonical(amounts),
+            "snapshot_hash": digest,
+        })
+        if kind == "POSTED" and batch is not None:
+            update(db, actor, "migration_batches", batch,
+                   {"control_totals": _canonical(amounts)})
+        return get(db, "import_control_snapshots", snapshot_id)
+
+    def d_fact_version(db, job, batch):
+        batch_id = batch["id"] if batch else None
+        params = (TENANT_ID, batch_id)
+        ledger = db.execute(
+            """SELECT COALESCE(MAX(id),0) AS seq FROM fund_ledger_entries
+               WHERE tenant_id=? AND migration_batch_id=?""", params).fetchone()
+        segments = db.execute(
+            """SELECT COALESCE(MAX(s.id),0) AS max_id, MAX(s.updated_at) AS max_updated
+               FROM opening_fund_segments s JOIN fund_ledger_entries e
+                 ON e.tenant_id=s.tenant_id AND e.id=s.fund_entry_id
+               WHERE e.tenant_id=? AND e.migration_batch_id=?""", params).fetchone()
+        allocations = db.execute(
+            """SELECT COALESCE(MAX(a.id),0) AS max_id, MAX(a.updated_at) AS max_updated
+               FROM opening_allocations a JOIN opening_fund_segments s
+                 ON s.tenant_id=a.tenant_id AND s.id=a.segment_id
+               JOIN fund_ledger_entries e
+                 ON e.tenant_id=s.tenant_id AND e.id=s.fund_entry_id
+               WHERE e.tenant_id=? AND e.migration_batch_id=?""", params).fetchone()
+        opening_corrections = db.execute(
+            """SELECT COALESCE(MAX(correction_seq),0) AS seq
+               FROM migration_batch_items WHERE tenant_id=? AND batch_id=?
+               AND item_role='CORRECTION'""", params).fetchone()
+        master_corrections = db.execute(
+            """SELECT COALESCE(MAX(c.correction_seq),0) AS seq
+               FROM master_source_corrections c JOIN master_source_registry r
+                 ON r.tenant_id=c.tenant_id AND r.id=c.root_registry_id
+               WHERE r.tenant_id=? AND r.job_id=?""",
+            (TENANT_ID, job["id"])).fetchone()
+        facts = {
+            "ledger_max_seq": ledger["seq"], "batch_id": batch_id,
+            "batch_version": batch["version"] if batch else 0,
+            "segments_max_id": segments["max_id"],
+            "segments_max_updated": (str(segments["max_updated"])
+                                     if segments["max_updated"] is not None else None),
+            "allocations_max_id": allocations["max_id"],
+            "allocations_max_updated": (str(allocations["max_updated"])
+                                        if allocations["max_updated"] is not None else None),
+            "corrections_max_seq": max(opening_corrections["seq"], master_corrections["seq"]),
+            "job_version": job["version"],
+        }
+        return facts, _payload_hash(facts)
+
+    def d_fund_equation(db, batch_id):
+        rows = db.execute(
+            """SELECT e.id AS entry_id, e.fund_account_id AS account_id,
+                      e.amount AS entry_amount, COALESCE(SUM(s.amount),0) AS segments_active_sum
+               FROM fund_ledger_entries e LEFT JOIN opening_fund_segments s
+                 ON s.tenant_id=e.tenant_id AND s.fund_entry_id=e.id AND s.status='ACTIVE'
+               WHERE e.tenant_id=? AND e.migration_batch_id=?
+               GROUP BY e.id, e.fund_account_id, e.amount ORDER BY e.id""",
+            (TENANT_ID, batch_id)).fetchall()
+        return [dict(row, segments_active_sum=int(row["segments_active_sum"]),
+                     ok=row["entry_amount"] == row["segments_active_sum"])
+                for row in rows]
+
+    def d_occupation(db, batch_id):
+        active = """FROM opening_allocations a JOIN opening_fund_segments s
+                     ON s.tenant_id=a.tenant_id AND s.id=a.segment_id
+                   JOIN fund_ledger_entries e
+                     ON e.tenant_id=s.tenant_id AND e.id=s.fund_entry_id
+                   WHERE a.tenant_id=? AND e.migration_batch_id=? AND a.status='ACTIVE'"""
+        params = (TENANT_ID, batch_id)
+        counts = {}
+        for field, columns in (
+            ("segments_with_multiple_active_allocations", "a.segment_id"),
+            ("refs_with_multiple_active_allocations", "a.ref_object_type, a.ref_object_id"),
+        ):
+            counts[field] = db.execute(
+                f"""SELECT COUNT(*) AS n FROM
+                    (SELECT 1 {active} GROUP BY {columns} HAVING COUNT(*)>1) duplicates""",
+                params).fetchone()["n"]
+        counts["over_allocated_segments"] = db.execute(
+            f"SELECT COUNT(DISTINCT s.id) AS n {active} AND a.amount>s.amount",
+            params).fetchone()["n"]
+        return dict(counts, ok=not any(counts.values()))
+
+    def d_root_uniqueness(db, job_id, batch_id):
+        duplicates = {}
+        for name, table, parent_column, parent_id, key in (
+            ("duplicate_root_keys", "migration_batch_items", "batch_id", batch_id, "root_identity_key"),
+            ("duplicate_registry_keys", "master_source_registry", "job_id", job_id, "source_identity_key"),
+        ):
+            rows = db.execute(
+                f"""SELECT {key} AS identity_key FROM {table}
+                    WHERE tenant_id=? AND {parent_column}=? AND {key} IS NOT NULL
+                    GROUP BY {key} HAVING COUNT(*)>1 ORDER BY {key}""",
+                (TENANT_ID, parent_id)).fetchall()
+            duplicates[name] = [row["identity_key"] for row in rows]
+        return dict(duplicates, ok=not any(duplicates.values()))
+
+    def d_master_structure(db, job):
+        tables = {"BUILDING": "buildings", "PARTY": "parties", "UNIT": "units",
+                  "SHARE": "ownership_shares", "MGMT_CONTRACT": "management_contracts",
+                  "LEASE": "leases"}
+        missing = []
+        completeness = {}
+        if job["track"] == "MASTER":
+            roots = db.execute(
+                """SELECT * FROM master_source_registry WHERE tenant_id=? AND job_id=?
+                   ORDER BY id""", (TENANT_ID, job["id"])).fetchall()
+            for root in roots:
+                table = tables.get(root["target_entity_type"])
+                if table and db.execute(
+                        f"SELECT id FROM {table} WHERE tenant_id=? AND id=?",
+                        (TENANT_ID, root["target_entity_id"])).fetchone() is None:
+                    missing.append(root["source_identity_key"])
+            if job["plan_id"] is not None:
+                plan = get(db, "onboarding_plans", job["plan_id"])
+                completeness = d_plan_completeness(db, plan, track="MASTER")["detail"]
+        return {"subset_ok": not missing, "subset_detail": missing,
+                "plan_completeness_ok": all(scope["ok"] for scope in completeness.values()),
+                "plan_completeness_detail": completeness}
+
+    def d_unresolved(db, batch_id):
+        rows = db.execute(
+            """SELECT i.*, EXISTS(
+                   SELECT 1 FROM fund_ledger_entries e WHERE e.tenant_id=i.tenant_id
+                     AND e.migration_batch_id=i.batch_id AND e.source_id=i.id
+               ) AS cash_fact FROM migration_batch_items i
+               WHERE i.tenant_id=? AND i.batch_id=? AND i.object_category='UNRESOLVED'
+               ORDER BY i.id""", (TENANT_ID, batch_id)).fetchall()
+        items = []
+        for row in rows:
+            payload = _loads(row["source_payload"]) or {}
+            evidence = row["evidence_file_id"] is not None or any(
+                payload.get(key) for key in D_UNRESOLVED_EVIDENCE_FIELDS)
+            follow_up = _loads(row["follow_up_status"])
+            owner = (follow_up.get("owner") if isinstance(follow_up, dict)
+                     else re.search(r"\bowner\s*[:=]\s*\S+", str(follow_up), re.IGNORECASE))
+            reasons = []
+            if not evidence:
+                reasons.append("evidence missing")
+            if payload.get("suspected_unregistered_debt") or not evidence:
+                reasons.append("unregistered-debt suspicion")
+            if int(payload.get("amount") or 0) > 0 and not evidence:
+                reasons.append("zero-diff unprovable")
+            if row["cash_fact"] or row["follow_up_status"] is None:
+                reasons.append("isolation missing")
+            if row["follow_up_due"] is None:
+                reasons.append("follow-up due missing")
+            if not (payload.get("assignee_key") or payload.get("responsible") or owner):
+                reasons.append("responsible party missing")
+            items.append({"item_id": row["id"], "ok": not reasons, "reasons": reasons})
+        return {"items": items, "blocking": any(not item["ok"] for item in items)}
+
+    def d_run_reconciliation(db, job):
+        batch = d_batch_of(db, job) if job["track"] == "OPENING" else None
+        batch_id = batch["id"] if batch else None
+        rows = d_rows(db, job)
+        landed, existing = d_row_landings(db, job, batch, rows)
+        amounts = d_control_amounts(db, job, "POSTED", batch=batch, rows=rows,
+                                    landings=(landed, existing))
+        declared = d_declared_amount(job, rows)
+        identity_ok = declared == amounts["total"]
+        counts = {
+            "staging_rows": len(rows),
+            "candidate_rows": sum(bool(row["candidate_flag"]) for row in rows),
+            "landed": len(landed),
+            "held": sum(row["row_status"] == "HELD" for row in rows),
+            "rejected": sum(row["row_status"] == "REJECTED" for row in rows),
+        }
+        differences = []
+        if not identity_ok:
+            differences.append(
+                f"E-CTRL-TOTAL: declared {declared} != new {amounts['new_posted']}"
+                f" + existing {amounts['existing_returned']} + unposted {amounts['unposted']}"
+                f" + out_of_scope {amounts['out_of_scope']}")
+        if amounts["out_of_scope"] > 0 and amounts["reason_missing"]:
+            differences.append("E-CTRL-TOTAL: out-of-scope reason missing")
+        missing = [row["id"] for row in rows if row["candidate_flag"]
+                   and row["id"] not in landed and row["id"] not in existing]
+        if missing:
+            differences.append(f"E-CTRL-TOTAL: candidates missing landed facts: {missing}")
+        extra = [row["id"] for row in rows if not row["candidate_flag"] and row["id"] in landed]
+        if extra:
+            differences.append(f"E-CTRL-TOTAL: landed facts outside the candidate set: {extra}")
+
+        fund_equation = d_fund_equation(db, batch_id)
+        for entry in fund_equation:
+            if not entry["ok"]:
+                differences.append(
+                    f"E-FUND-EQ: entry {entry['entry_id']} segments "
+                    f"{entry['segments_active_sum']} != amount {entry['entry_amount']}")
+        occupation = d_occupation(db, batch_id)
+        if not occupation["ok"]:
+            differences.append(f"E-ALLOC-DOUBLE: {_canonical(occupation)}")
+        root_uniqueness = d_root_uniqueness(db, job["id"], batch_id)
+        if not root_uniqueness["ok"]:
+            differences.append(f"E-DUP-ROOT: {_canonical(root_uniqueness)}")
+        master_structure = d_master_structure(db, job)
+        if not master_structure["subset_ok"]:
+            differences.append(f"E-MASTER-SUBSET: {master_structure['subset_detail']}")
+        unresolved = d_unresolved(db, batch_id)
+        for item in unresolved["items"]:
+            if not item["ok"]:
+                differences.append(
+                    f"E-UNRESOLVED: item {item['item_id']} " + ", ".join(item["reasons"]))
+        return {
+            "job_id": job["id"], "batch_id": batch_id, "counts": counts,
+            "amounts": amounts, "identity_ok": identity_ok,
+            "fund_equation": fund_equation, "occupation": occupation,
+            "root_uniqueness": root_uniqueness, "master_structure": master_structure,
+            "unresolved": unresolved, "differences": differences,
+            "zero_diff": not differences,
+        }
+
+    def d_latest_report(db, job_id):
+        return db.execute(
+            """SELECT * FROM import_reconciliation_reports WHERE tenant_id=?
+               AND job_id=? ORDER BY version DESC LIMIT 1""",
+            (TENANT_ID, job_id)).fetchone()
+
+    def d_confirmed_zero_diff(report):
+        return (report is not None and report["confirmed_by"] is not None
+                and report["confirmed_at"] is not None
+                and (_loads(report["result"]) or {}).get("zero_diff") is True)
+
+    def d_plan_jobs(db, plan_id):
+        return db.execute(
+            """SELECT * FROM onboarding_import_jobs WHERE tenant_id=? AND plan_id=?
+               ORDER BY id""", (TENANT_ID, plan_id)).fetchall()
+
+    def d_plan_completeness(db, plan, *, track=None):
+        scopes = _loads(plan["required_scopes"]) or {}
+        jobs = d_plan_jobs(db, plan["id"])
+        staged = []
+        registry = []
+        batch_items = []
+        reconciled = {}
+        for job in jobs:
+            if track is not None and job["track"] != track:
+                continue
+            rows = d_rows(db, job)
+            staged.extend((job, row) for row in rows)
+            if job["track"] == "MASTER":
+                registry.extend((job, row) for row in db.execute(
+                    """SELECT * FROM master_source_registry WHERE tenant_id=?
+                       AND job_id=?""", (TENANT_ID, job["id"])).fetchall())
+                continue
+            reconciled[job["id"]] = (job["status"] == "RECONCILED"
+                                     and d_confirmed_zero_diff(d_latest_report(db, job["id"])))
+            batch = d_batch_of(db, job)
+            if batch is not None:
+                batch_items.extend((job, item) for item in db.execute(
+                    """SELECT * FROM migration_batch_items WHERE tenant_id=?
+                       AND batch_id=? AND item_role='ROOT' AND result='POSTED'""",
+                    (TENANT_ID, batch["id"])).fetchall())
+
+        detail = {}
+        for scope, criteria in scopes.items():
+            kind = "OPENING" if d_opening_scope(scope) else "MASTER"
+            if track is not None and kind != track:
+                continue
+            if criteria["status"] == "NOT_APPLICABLE":
+                detail[scope] = {"ok": True, "identity_ok": True, "kind": kind,
+                                 "status": criteria["status"]}
+                continue
+            category = d_scope_category(scope)
+            matches = (lambda job, value: job["track"] == kind
+                       and (scope in ("MASTER", "OPENING") or value == category))
+            staged_rows = [(job, row) for job, row in staged
+                           if matches(job, row["object_category"])]
+            staged_keys = {row["source_record_key"] for _, row in staged_rows}
+            landed_keys = set()
+            covering_jobs = {job["id"] for job, _ in staged_rows}
+            opening_aliases = {
+                (job["id"], d_opening_key(job, row)): row["source_record_key"]
+                for job, row in staged_rows if kind == "OPENING"
+            }
+            for job, root in registry:
+                prefix = f"{job['source_system']}:{job['source_namespace']}:"
+                actual_category, _, key = root["source_identity_key"].removeprefix(prefix).partition(":")
+                if matches(job, actual_category) and root["target_entity_id"] is not None:
+                    landed_keys.add(key)
+            for job, item in batch_items:
+                if matches(job, item["object_category"]):
+                    landed_keys.add(opening_aliases.get(
+                        (job["id"], item["source_identity_key"]), item["source_record_key"]))
+                    covering_jobs.add(job["id"])
+
+            identity_keys = criteria.get("identity_keys")
+            present_keys = staged_keys | landed_keys
+            if isinstance(identity_keys, list) and identity_keys:
+                expected = set(identity_keys)
+                # A batch root can also be declared by its canonical key.
+                batch_keys = {item["source_record_key"] for job, item in batch_items
+                              if matches(job, item["object_category"])}
+                missing = expected - (present_keys | batch_keys)
+                extra = staged_keys - expected
+                identity_ok = not missing and not extra
+            else:
+                expected = present_keys
+                missing = extra = set()
+                digest = criteria.get("identity_digest")
+                identity_ok = bool(digest) and _payload_hash(sorted(present_keys)) == digest
+            if kind == "MASTER":
+                lands_ok = expected <= landed_keys
+            else:
+                lands_ok = bool(covering_jobs) and all(reconciled.get(job_id, False)
+                                                      for job_id in covering_jobs)
+            detail[scope] = {"ok": identity_ok and lands_ok, "identity_ok": identity_ok,
+                             "kind": kind, "status": criteria["status"],
+                             "missing_keys": sorted(missing), "extra_keys": sorted(extra),
+                             "landed_or_reconciled": lands_ok}
+        master_ok = all(value["ok"] for value in detail.values() if value["kind"] == "MASTER")
+        opening_ok = all(value["ok"] for value in detail.values() if value["kind"] == "OPENING")
+        return {"ok": master_ok and opening_ok, "master_ok": master_ok,
+                "opening_ok": opening_ok, "identity_ok": all(value["identity_ok"]
+                                                            for value in detail.values()),
+                "detail": detail}
+
+    def d_table_columns(db, table):
+        rows = db.execute(
+            """SELECT COLUMN_NAME AS name, DATA_TYPE AS data_type FROM information_schema.COLUMNS
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchall()
+        return {row["name"]: row["data_type"] for row in rows}
+
+    def d_blocking_count(db):
+        guard = db.execute(
+            """SELECT COUNT(*) AS n FROM execution_blocks WHERE tenant_id=?
+               AND status='ACTIVE' AND reason='REMITTANCE_UNKNOWN_UNVERIFIED'""",
+            (TENANT_ID,)).fetchone()["n"]
+        cases = None
+        if db.execute(
+                """SELECT 1 FROM information_schema.TABLES
+                   WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='operation_cases'"""
+        ).fetchone() is not None:
+            status = (" AND status NOT IN ('CLOSED','RESOLVED')"
+                      if "status" in d_table_columns(db, "operation_cases") else "")
+            cases = db.execute(
+                """SELECT COUNT(*) AS n FROM operation_cases
+                   WHERE tenant_id=? AND go_live_impact='BLOCKING'""" + status,
+                (TENANT_ID,)).fetchone()["n"]
+        return {"guard_unresolved": guard, "operation_cases_blocking": cases,
+                "operation_cases_status": "NOT_LANDED" if cases is None else "LANDED",
+                "total": guard + (cases or 0)}
+
+    def d_mentions_plan(value, code):
+        if isinstance(value, dict):
+            return code in value or any(d_mentions_plan(item, code) for item in value.values())
+        if isinstance(value, list):
+            return any(d_mentions_plan(item, code) for item in value)
+        return value == code
+
+    def d_parallel_cutover(db, plan):
+        try:
+            columns = d_table_columns(db, "parallel_runs")
+            if not columns:
+                return True, "NOT_APPLICABLE: no parallel-run facility"
+            where = []
+            params = []
+            if "tenant_id" in columns:
+                where.append("tenant_id=?")
+                params.append(TENANT_ID)
+            if "plan_id" in columns:
+                where.append("plan_id=?")
+                params.append(plan["id"])
+            sql = "SELECT * FROM parallel_runs"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            runs = db.execute(sql, tuple(params)).fetchall()
+            if "plan_id" not in columns:
+                snapshot_columns = [name for name, data_type in columns.items()
+                                    if data_type == "json" or "snapshot" in name.lower()]
+                runs = [run for run in runs if any(
+                    d_mentions_plan(_loads(run[name]), plan["plan_code"])
+                    for name in snapshot_columns)]
+            if not runs:
+                return True, "NOT_APPLICABLE: no parallel run references this plan"
+
+            decisions = d_table_columns(db, "parallel_run_decisions")
+            run_key = "parallel_run_id" if "parallel_run_id" in decisions else "run_id"
+            sql = f"SELECT 1 FROM parallel_run_decisions WHERE {run_key}=? AND decision='CUTOVER'"
+            missing = []
+            for run in runs:
+                params = (run["id"],)
+                query = sql
+                if "tenant_id" in decisions:
+                    query += " AND tenant_id=?"
+                    params += (TENANT_ID,)
+                if db.execute(query + " LIMIT 1", params).fetchone() is None:
+                    missing.append(run["id"])
+            return not missing, (f"parallel runs without CUTOVER: {missing}"
+                                 if missing else "all applicable runs have CUTOVER")
+        except Exception:
+            return False, "parallel-run cutover could not be verified"
+
+    def d_evaluate_gate(db, plan, *, completeness=None):
+        other_plans = db.execute(
+            """SELECT COUNT(*) AS n FROM onboarding_plans
+               WHERE tenant_id=? AND id<>? AND cutoff_date=? AND first_open_month=?
+               AND status IN ('IN_PROGRESS','READY_FOR_FIRST_MONTH','COMPLETED','SUSPENDED')""",
+            (TENANT_ID, plan["id"], plan["cutoff_date"], plan["first_open_month"])).fetchone()["n"]
+        if completeness is None:
+            completeness = d_plan_completeness(db, plan)
+        first_month_status = plan["status"] in ("READY_FOR_FIRST_MONTH", "COMPLETED")
+        approved = (plan["approved_by"] is not None and plan["approved_at"] is not None
+                    and plan["status"] != "DRAFT")
+        unfinished = [job["id"] for job in d_plan_jobs(db, plan["id"])
+                      if job["track"] == "OPENING" and job["status"] != "RECONCILED"]
+        opening_required = any(scope["kind"] == "OPENING" and scope["status"] == "REQUIRED"
+                               for scope in completeness["detail"].values())
+        opening_detail = ("OPENING scope reconciliation checked" if opening_required
+                          else "no OPENING required scopes")
+        if unfinished:
+            opening_detail += f"; OPENING jobs awaiting reconciliation: {unfinished}"
+        blocking = d_blocking_count(db)
+        parallel = d_parallel_cutover(db, plan)
+        cutover_keys = tuple(f"cutover_state:{domain}" for domain in
+                             ("management_fee", "expenses", "remittance"))
+        configs = db.execute(
+            "SELECT config_key, value_json FROM system_configs WHERE config_key IN (?, ?, ?)",
+            cutover_keys).fetchall()
+        activated = {row["config_key"] for row in configs if _loads(row["value_json"]) == "ACTIVATED"}
+        inactive = sorted(set(cutover_keys) - activated)
+        conditions = {
+            "c1_unique_plan": (other_plans == 0 and plan["status"] != "DRAFT",
+                               f"other plans for cutoff and first open month: {other_plans}"),
+            "c2_approved": (approved, "approval recorded" if approved else "approval missing"),
+            "c3_identity_complete": (completeness["identity_ok"], "required scope identities checked"),
+            "c4_master_landed": (completeness["master_ok"], "MASTER scope landing checked"),
+            "c5_opening_reconciled": (completeness["opening_ok"] and not unfinished, opening_detail),
+            "c6_no_blocking": (blocking["total"] == 0, f"blocking items: {blocking['total']}"),
+            "c7_plan_state": (first_month_status, f"plan status: {plan['status']}"),
+            "c8_parallel_cutover": parallel,
+            "c9_cutover_domains": (not inactive, f"cutover domains awaiting activation: {inactive}"),
+        }
+        suspended = plan["status"] == "SUSPENDED"
+        return {"plan_id": plan["id"],
+                "open": all(ok for ok, _ in conditions.values()) and not suspended,
+                "evaluated_at": datetime.utcnow().isoformat() + "Z",
+                "conditions": {name: {"ok": ok, "detail": detail}
+                               for name, (ok, detail) in conditions.items()},
+                "blocking": blocking, "suspended": suspended}
+
+    @router.post("/jobs/{job_id}/control-snapshots", dependencies=[Depends(g106_write)])
+    def create_control_snapshot(job_id: int, payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("snapshot_kind",), required=("snapshot_kind",))
+        kind = values["snapshot_kind"]
+        if kind not in D_SNAPSHOT_KINDS:
+            invalid("snapshot_kind must be DECLARED, VALIDATED or POSTED")
+
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            snapshot = d_make_snapshot(db, actor, job, kind)
+            audit106(db, actor, "g106.reconcile.snapshot", "onboarding_import_jobs",
+                     job_id, ref=f"{kind}:{snapshot['version']}")
+            return present(snapshot)
+        return write(operation)
+
+    @router.get("/jobs/{job_id}/control-snapshots", dependencies=[Depends(g106_read)])
+    def list_control_snapshots(job_id: int):
+        def operation(db):
+            job_or_404(db, job_id)
+            rows = db.execute(
+                """SELECT * FROM import_control_snapshots WHERE tenant_id=? AND job_id=?
+                   ORDER BY snapshot_kind, version""", (TENANT_ID, job_id)).fetchall()
+            return [present(row) for row in rows]
+        return write(operation)
+
+    def d_store_report(db, actor, job, version, content, digest):
+        job_id = job["id"]
+        storage_key = f"g106/reconciliation/{job_id}/v{version}.json"
+        data = content.encode("utf-8")
+        file_id = insert(db, actor, "stored_files", {
+            "storage_key": storage_key,
+            "original_name": f"reconciliation-{job['job_code']}-v{version}.json",
+            "mime_type": "application/json", "size_bytes": len(data), "sha256": digest,
+            "uploaded_by": actor.user_id, "status": "ACTIVE", "created_actor_type": "USER",
+        })
+        insert(db, actor, "file_links", {
+            "file_id": file_id, "entity_type": "IMPORT_JOB", "entity_id": job_id,
+            "link_role": "REPORT", "visibility_class": "INTERNAL", "linked_by": actor.user_id,
+        })
+        target = os.path.join(os.environ.get("ATTACHMENT_STORAGE_DIR") or "/app/attachments",
+                              storage_key)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        temporary = f"{target}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temporary, "wb") as handle:
+                handle.write(data)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return file_id
+
+    @router.post("/jobs/{job_id}/reconcile", dependencies=[Depends(g106_write)])
+    def reconcile_job(job_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            previous_status = job["status"]
+            if previous_status not in ("POSTED", "RECONCILING", "RECONCILED"):
+                conflict("E-RECONCILE-STATE: job is unavailable for reconciliation")
+            snapshots = {}
+            for kind in D_SNAPSHOT_KINDS:
+                snapshot = d_make_snapshot(db, actor, job, kind)
+                snapshots[kind] = {"version": snapshot["version"], "hash": snapshot["snapshot_hash"]}
+
+            result = d_run_reconciliation(db, job)
+            suspended = False
+            plan = None
+            if previous_status == "RECONCILED" and job["plan_id"] is not None:
+                plan = get(db, "onboarding_plans", job["plan_id"], lock=True)
+                suspended = plan["status"] == "SUSPENDED"
+            # Bind the report to the version that confirm will lock and read.
+            # A fresh report for a previously reconciled job also needs confirmation.
+            if previous_status != "RECONCILING":
+                transition_job(db, actor, job, "RECONCILING")
+            batch = d_batch_of(db, job) if job["track"] == "OPENING" else None
+            facts, fact_hash = d_fact_version(db, job, batch)
+            report_body = _canonical({"reconciliation": result, "fact_version": facts,
+                                      "snapshots": snapshots})
+            report_hash = _sha256(report_body)
+            version = d_next_version(db, "import_reconciliation_reports", job_id)
+            file_id = d_store_report(db, actor, job, version, report_body, report_hash)
+            report_id = insert(db, actor, "import_reconciliation_reports", {
+                "job_id": job_id, "batch_id": result["batch_id"], "version": version,
+                "fact_version": _canonical(facts), "fact_version_hash": fact_hash,
+                "report_hash": report_hash, "report_file_id": file_id, "result": _canonical(result),
+            })
+            if plan is not None and not result["zero_diff"] and plan["status"] in (
+                    "READY_FOR_FIRST_MONTH", "IN_PROGRESS"):
+                update(db, actor, "onboarding_plans", plan, {"status": "SUSPENDED"})
+                audit106(db, actor, "g106.plans.suspend", "onboarding_plans",
+                         plan["id"], ref="reconciliation-difference", note={"report_id": report_id})
+                suspended = True
+            audit106(db, actor, "g106.jobs.reconcile", "onboarding_import_jobs",
+                     job_id, ref=f"report:{report_id}")
+            return {"report": present(get(db, "import_reconciliation_reports", report_id)),
+                    "reconciliation": result, "fact_version": facts,
+                    "fact_version_hash": fact_hash, "suspended": suspended}
+        return write(operation)
+
+    @router.get("/jobs/{job_id}/reconciliation-reports", dependencies=[Depends(g106_read)])
+    def list_reconciliation_reports(job_id: int):
+        def operation(db):
+            job_or_404(db, job_id)
+            rows = db.execute(
+                """SELECT * FROM import_reconciliation_reports WHERE tenant_id=? AND job_id=?
+                   ORDER BY version""", (TENANT_ID, job_id)).fetchall()
+            return [present(row) for row in rows]
+        return write(operation)
+
+    @router.post("/jobs/{job_id}/reconcile/confirm", dependencies=[Depends(executive)])
+    def confirm_reconciliation(job_id: int, payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("report_id",), required=("report_id",))
+        report_id = values["report_id"]
+        if not _is_int(report_id):
+            invalid("report_id must be an integer")
+
+        def operation(db):
+            job = job_or_404(db, job_id, lock=True)
+            if job["status"] not in ("POSTED", "RECONCILING"):
+                conflict("E-RECONCILE-STATE: job is unavailable for confirmation")
+            if job["status"] == "POSTED":
+                transition_job(db, actor, job, "RECONCILING")
+            posted_by = job["posted_by"]
+            if posted_by is None:
+                receipt = db.execute(
+                    """SELECT created_by FROM posting_receipts WHERE tenant_id=? AND job_id=?
+                       ORDER BY id DESC LIMIT 1""", (TENANT_ID, job_id)).fetchone()
+                posted_by = receipt["created_by"] if receipt is not None else None
+            for field, user_id in (("posted_by", posted_by), ("requested_by", job["requested_by"])):
+                if actor.user_id == user_id:
+                    raise HTTPException(403, f"E-RECONCILER-QUALIFICATION: {field} cannot confirm reconciliation")
+            batch = d_batch_of(db, job, lock=True) if job["track"] == "OPENING" else None
+            report = db.execute(
+                """SELECT * FROM import_reconciliation_reports WHERE tenant_id=? AND id=?
+                   AND job_id=?""", (TENANT_ID, report_id, job_id)).fetchone()
+            if report is None:
+                raise HTTPException(404, "reconciliation report not found")
+            if report["confirmed_by"] is not None:
+                conflict("E-RECONCILE-CONFIRMED: report has already been confirmed")
+
+            _, fact_hash = d_fact_version(db, job, batch)
+            result = d_run_reconciliation(db, job)
+            if fact_hash != report["fact_version_hash"]:
+                conflict("E-RECONCILE-STALE: facts changed since the report; re-run reconciliation")
+            if not result["zero_diff"]:
+                raise HTTPException(422, "E-CTRL-TOTAL: reconciliation differences remain: "
+                                    + "; ".join(result["differences"][:3]))
+            db.execute(
+                """UPDATE import_reconciliation_reports SET confirmed_by=?, confirmed_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""", (actor.user_id, TENANT_ID, report_id))
+            transition_job(db, actor, job, "RECONCILED")
+            if batch is not None:
+                db.execute(
+                    """UPDATE migration_batches SET status='RECONCILED', reconciled_by=?, version=version+1
+                       WHERE tenant_id=? AND id=?""", (actor.user_id, TENANT_ID, batch["id"]))
+            audit106(db, actor, "g106.jobs.reconcile-confirm", "onboarding_import_jobs",
+                     job_id, ref=f"report:{report_id}")
+            return dict(present(job_or_404(db, job_id)), report_id=report_id)
+        return write(operation)
+
+    @router.get("/plans/{plan_id}/first-month-gate", dependencies=[Depends(g106_read)])
+    def get_first_month_gate(plan_id: int):
+        def operation(db):
+            plan = get(db, "onboarding_plans", plan_id)
+            completeness = d_plan_completeness(db, plan)
+            result = d_evaluate_gate(db, plan, completeness=completeness)
+            result["matrix"] = {
+                "closed_entries": [op for op, entry in D_GATE_MATRIX.items() if entry[0] == "DENY"],
+                "open_entries": [op for op, entry in D_GATE_MATRIX.items() if entry[0] == "ALLOW"],
+            }
+            incomplete = [scope for scope, detail in completeness["detail"].items()
+                          if not detail["ok"]]
+            jobs = d_plan_jobs(db, plan_id)
+            job = next((job for job in jobs if job["track"] == "OPENING"
+                        and job["status"] != "RECONCILED"), None)
+            job_id = job["id"] if job else "<job_id>"
+            result["guidance"] = {
+                "incomplete_scopes": incomplete,
+                "reconciliation_entry": f"/api/rental/g106/jobs/{job_id}/reconcile",
+            }
+            return result
+        return write(operation)
+
+    @router.get("/first-month-gate/blocking-items", dependencies=[Depends(g106_read)])
+    def first_month_blocking_items():
+        return write(d_blocking_count)
+
+    @router.post("/first-month-gate/check", dependencies=[Depends(g106_read)])
+    def check_first_month_gate(payload: dict):
+        values = body_of(payload, ("operation", "plan_id"), required=("operation",))
+        name = values["operation"]
+        if not isinstance(name, str):
+            invalid("operation must be a string")
+        entry = D_GATE_MATRIX.get(name)
+        if entry is None:
+            raise HTTPException(403, "E-GATE-AMBIGUOUS: operation is treated as a new "
+                                "instruction and refused while the gate is closed")
+        plan_id = values.get("plan_id")
+        if plan_id is not None and not _is_int(plan_id):
+            invalid("plan_id must be an integer")
+
+        def operation(db):
+            if plan_id is not None:
+                plan = db.execute(
+                    "SELECT * FROM onboarding_plans WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, plan_id)).fetchone()
+            else:
+                plans = db.execute(
+                    """SELECT * FROM onboarding_plans WHERE tenant_id=?
+                       AND status<>'DRAFT' LIMIT 2""", (TENANT_ID,)).fetchall()
+                plan = plans[0] if len(plans) == 1 else None
+            gate_open = d_evaluate_gate(db, plan)["open"] if plan is not None else None
+            if entry[0] == "DENY" and not gate_open:
+                raise HTTPException(403, f"E-GATE-CLOSED: first-month gate is closed for operation {name}")
+            return {"allowed": True, "gate_open": gate_open, "operation": name}
+        return write(operation)
+
+    @router.post("/plans/{plan_id}/recover", dependencies=[Depends(executive)])
+    def recover_plan(plan_id: int, payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("correction_actor_id",), required=("correction_actor_id",))
+        correction_actor_id = values["correction_actor_id"]
+        if not _is_int(correction_actor_id):
+            invalid("correction_actor_id must be an integer")
+
+        def operation(db):
+            plan = get(db, "onboarding_plans", plan_id, lock=True)
+            if plan["status"] != "SUSPENDED":
+                conflict("E-RECOVERY-STATE: plan is not suspended")
+            if actor.user_id == correction_actor_id:
+                raise HTTPException(403, "E-RECOVERY-QUALIFICATION: recovery confirmer "
+                                    "must differ from correction performer")
+            jobs = d_plan_jobs(db, plan_id)
+            opening_jobs = [job for job in jobs if job["track"] == "OPENING"]
+            report_ids = []
+            for job in opening_jobs:
+                latest = d_latest_report(db, job["id"])
+                if (not d_confirmed_zero_diff(latest)
+                        or latest["confirmed_at"] <= plan["updated_at"]):
+                    raise HTTPException(422, "E-RECOVERY-PRECONDITION: re-reconciliation "
+                                        "with zero differences is required")
+                report_ids.append(latest["id"])
+            if not opening_jobs and not any(job["track"] == "MASTER" and job["status"] == "POSTED"
+                                            for job in jobs):
+                raise HTTPException(422, "E-RECOVERY-PRECONDITION: a posted MASTER job is required")
+            update(db, actor, "onboarding_plans", plan, {"status": "IN_PROGRESS"})
+            recovery = {"confirmed_by": actor.user_id, "correction_actor_id": correction_actor_id,
+                        "at": datetime.utcnow().isoformat() + "Z", "report_ids": report_ids}
+            recovery["audit_id"] = audit106(db, actor, "g106.plans.recover", "onboarding_plans",
+                                            plan_id, note=recovery)
+            return dict(present(get(db, "onboarding_plans", plan_id)), recovery=recovery)
+        return write(operation)
 
     # -- B5 module A: disposition, error report, completeness -------
     # (spec sections 8.1 / 8.3 / 8.4 / 8.5; build brief section 4)

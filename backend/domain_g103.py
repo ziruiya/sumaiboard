@@ -188,6 +188,45 @@ def register_g103_routes(app, connect, require_actor, audit,
     finance = require_roles("hq_finance", "executive")
     account_read = require_roles("executive", "hq_finance", "manager")
 
+    def g106_first_month_gate_blocks(db, operation):
+        # G1-06 B5 section 10.4 additive gate check (activation-scoped: only
+        # while an onboarding plan is in flight). Full 9-condition evaluation
+        # lives in domain_g106 d_evaluate_gate and is authoritative via the gate endpoints.
+        plans = db.execute(
+            """SELECT * FROM onboarding_plans WHERE tenant_id=?
+               AND status IN ('IN_PROGRESS','READY_FOR_FIRST_MONTH','SUSPENDED')
+               ORDER BY id""", (TENANT_ID,)).fetchall()
+        if not plans:
+            return False
+        if any(plan["status"] == "SUSPENDED" for plan in plans):
+            return True
+        plan = plans[0]
+        if plan["status"] != "READY_FOR_FIRST_MONTH" or plan["approved_by"] is None:
+            return True
+        if db.execute(
+                """SELECT 1 FROM execution_blocks WHERE tenant_id=? AND status='ACTIVE'
+                   AND reason='REMITTANCE_UNKNOWN_UNVERIFIED' LIMIT 1""", (TENANT_ID,)).fetchone():
+            return True
+        if db.execute(
+                """SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+                   AND TABLE_NAME='operation_cases'""").fetchone():
+            status_column = db.execute(
+                """SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+                   AND TABLE_NAME='operation_cases' AND COLUMN_NAME='status'""").fetchone()
+            status = " AND status NOT IN ('CLOSED','RESOLVED')" if status_column else ""
+            if db.execute(
+                    """SELECT 1 FROM operation_cases WHERE tenant_id=?
+                       AND go_live_impact='BLOCKING'""" + status + " LIMIT 1",
+                    (TENANT_ID,)).fetchone():
+                return True
+        if any(cutover_state(db, domain) != "ACTIVATED"
+               for domain in ("management_fee", "expenses", "remittance")):
+            return True
+        return db.execute(
+            """SELECT 1 FROM onboarding_import_jobs WHERE tenant_id=? AND plan_id=?
+               AND track='OPENING' AND status='RECONCILED' LIMIT 1""",
+            (TENANT_ID, plan["id"])).fetchone() is None
+
     def get(db, table, row_id, *, lock=False):
         suffix = " FOR UPDATE" if lock else ""
         row = db.execute(
@@ -4854,6 +4893,8 @@ def register_g103_routes(app, connect, require_actor, audit,
             _check_str(values["idempotency_key"], "idempotency_key", 100)
 
         def operation(db):
+            if g106_first_month_gate_blocks(db, "payment_allocation"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for payment_allocation")
             return allocate_core(db, actor, row_id, values["charge_id"],
                                  values["amount"], basis="MANUAL",
                                  request_key=values.get("idempotency_key"))
@@ -5418,6 +5459,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                          required=("evidence_bank_transaction_id",))
 
         def operation(db):
+            if g106_first_month_gate_blocks(db, "refund_execute"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for refund_execute")
             month = _month_of(_today_jst())
             lock_periods(db, [month])
             record = get(db, "tenant_refund_records", row_id, lock=True)
@@ -7600,6 +7643,8 @@ def register_g103_routes(app, connect, require_actor, audit,
         if not isinstance(lines_in, list) or not lines_in:
             invalid("lines を 1 件以上指定してください")
         def operation(db):
+            if g106_first_month_gate_blocks(db, "remittance_instruction"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for remittance_instruction")
             account = get(db, "fund_accounts", int(values["fund_account_id"]))
             expected_type = "COMPANY_FUNDS" if values["payer_fund_source"] == "COMPANY_FUNDS" else "OWNER_FUNDS"
             if account["account_type"] != expected_type:
@@ -8134,6 +8179,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                                    "payee_party_id", "evidence_ref",
                                    "idempotency_key"))
         def operation(db):
+            if g106_first_month_gate_blocks(db, "expense_payment"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for expense_payment")
             # M-09: period lock on the paid month BEFORE entity locks.
             lock_periods(db, [_month_of(_check_date(
                 values["paid_date"], "paid_date"))], scope="expense_payment")
@@ -8747,6 +8794,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                          required=("management_contract_id", "period_month"))
         month = _check_month(values["period_month"], "period_month")
         def operation(db):
+            if g106_first_month_gate_blocks(db, "first_settlement_generate"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for first_settlement_generate")
             lock_periods(db, [month])
             contract = get(db, "management_contracts",
                            int(values["management_contract_id"]), lock=True)
