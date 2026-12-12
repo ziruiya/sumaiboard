@@ -2889,8 +2889,16 @@ check("c2/7.3 fixture: payee party entity revocation lands",
 
 
 def c2_f10_job(payee, basis, settlement):
+    # The F1 row rides in the same job (the pattern of fragment D's
+    # section 10.4 setup): without it the F10 basis reference stays
+    # unresolved (W-OPENING-REF) and the row is held before the
+    # payee revalidation is ever reached.
     return opening_job(
-        {"F10": [F10_H, row(F10_H, **{
+        {"F1": [F1_H, row(F1_H, **{
+            "精算キー": settlement, "口座キー": f"C2-{TAG}",
+            "残高区分": "CUSTODY_SEGREGATED", "確定残高": 30000,
+            "証明済金額": 30000, "未識別金額": 0, "根拠参照": "EV-C2"})],
+         "F10": [F10_H, row(F10_H, **{
             "精算キー": settlement, "義務連番": 1, "帰属根拠キー": basis,
             "未清償残額": 30000, "保管口座キー": f"C2-{TAG}",
             "実行主体": "旧管理会社", "試行日": "2026-11-20",
@@ -2901,12 +2909,21 @@ def c2_f10_job(payee, basis, settlement):
 
 
 c2_job_rev, (c2_st, c2_body) = c2_f10_job("PA-C2P", "BK-C2R", "STL-C2R")
-check("9.5/7.3 landing: F10 naming a revoked payee fails posting "
-      "(E-REVALIDATION via E-REVOKED-ENTITY), job not POSTED",
-      c2_st != 200 and job_status(c2_job_rev) != "POSTED",
-      f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_rev)}")
+check("9.5/7.3 landing: F10 naming a revoked payee does not land "
+      "(posting-time revalidation E-REVALIDATION via E-REVOKED-ENTITY; "
+      "no settlement shell, no obligation)",
+      sql1("SELECT COUNT(*) FROM owner_settlements "
+           "WHERE settlement_code='STL-C2R'") == "0"
+      and sql1("SELECT COALESCE(target_entity_id, 'NULL') "
+               "FROM import_staging_rows "
+               f"WHERE job_id={c2_job_rev} AND sheet_kind='F10'") == "NULL",
+      f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_rev)} "
+      f"{row_of(c2_job_rev, 'F10', 'STL-C2R')}")
 c2_job_live, (c2_st, c2_body) = c2_f10_job("PA-C2T", "BK-C2L", "STL-C2L")
 check("9.5/7.3 landing (positive control): F10 naming the live payee "
-      "posts as before",
-      c2_st == 200 and job_status(c2_job_live) == "POSTED",
-      f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_live)}")
+      "lands (settlement shell created) and the job posts",
+      c2_st == 200 and job_status(c2_job_live) == "POSTED"
+      and sql1("SELECT COUNT(*) FROM owner_settlements "
+               "WHERE settlement_code='STL-C2L'") == "1",
+      f"{c2_st} {detail_of(c2_body)} {job_status(c2_job_live)} "
+      f"{row_of(c2_job_live, 'F10', 'STL-C2L')}")
