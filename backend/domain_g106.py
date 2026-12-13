@@ -9500,6 +9500,8 @@ def register_g106_routes(app, connect, require_actor, audit,
             return {"plan_id": plan_id, "version": version,
                     "report_file_id": file_id, "report_hash": digest,
                     **report}
+        return write(operation)
+
     # -- B6 module B: parallel runs and formal cutover (spec 11.3) --
     # The vessel for parallel running, the single execution right
     # (M-076), the two-track incremental takeover with its waterline
