@@ -352,6 +352,9 @@ ERROR_CATALOG = frozenset({
     # B7 module A additions (section 12.3 mapping rules)
     "E-MAP-CONFLICT", "E-MAP-MISSING", "E-MAP-INPUT",
     "E-JOURNAL-INPUT",
+    # B7 module B additions (section 12.4)
+    "E-JOURNAL-CORRECTION", "E-JOURNAL-EXPORT", "E-JOURNAL-COVERAGE",
+    "E-JOURNAL-CONFIRM", "E-JOURNAL-STATE",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -10586,6 +10589,561 @@ def register_g106_routes(app, connect, require_actor, audit,
                      "job_executions", attempt["id"], ref=period)
             return summary
         return write(execute)
+
+    # B7 module B additions (spec 12.4: correction chain, the two
+    # export operations, coverage reconciliation, batch lifecycle)
+    # Correction chain (M-083): the original line is kept; a REV line
+    # (same amount, debit/credit swapped, reversal_of_line_id pointing
+    # at the currently effective line) and a COR line are created in
+    # one atomic commit. The correction event identity is carried on
+    # the COR row's correction_event_key: the v33 UNIQUE
+    # (tenant_id, fact_key, correction_event_key) admits exactly one
+    # row per (fact, event), and the REV row is bound to the event
+    # through the shared correction_seq, its :REV:{seq} canonical
+    # suffix and reversal_of_line_id. A retry of the same event
+    # returns the existing pair without issuing a new seq.
+    # Export (M-084/M-085): redownload re-acquires the existing
+    # batch file (no new facts); an incremental export batch is built
+    # only from lines whose export_batch_id is still NULL. Batch
+    # confirmation recomputes the expected row set
+    # {fact + presentation_kind + correction_seq} and the
+    # per-source_kind control totals independently from journal_lines
+    # and requires an exact match with the batched rows -- balanced
+    # debit/credit totals alone never confirm a batch. Confirmation
+    # is executive-only and the confirmer must differ from the
+    # generator (section 18 / INV-K). SUPERSEDED applies only to
+    # unexported DRAFT batches. File generation goes through the
+    # format adapter of module C at integration; this module stores
+    # GENERIC_CSV content (the batch keeps its requested format).
+    journal_write = require_roles("manager", "executive", "hq_finance")
+    B7B_BATCH_STATUSES = ("DRAFT", "CONFIRMED", "EXPORTED",
+                          "SUPERSEDED", "FAILED")
+    B7B_FORMATS = ("YAYOI", "KANTAHO", "GENERIC_CSV")
+    B7B_OPENING_KINDS = ("OPENING_BALANCE", "OPENING_ITEM")
+
+    def b7b_insert(db, table, values):
+        columns = ", ".join(values.keys())
+        placeholders = ", ".join("?" for _ in values)
+        db.execute(
+            f"INSERT INTO {table} (tenant_id, {columns}) "
+            f"VALUES (?, {placeholders})",
+            (TENANT_ID, *values.values()))
+        return db.execute(
+            "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+
+    def b7b_get_batch(db, batch_id, *, lock=False):
+        row = db.execute(
+            "SELECT * FROM journal_export_batches "
+            "WHERE tenant_id=? AND id=?"
+            + (" FOR UPDATE" if lock else ""),
+            (TENANT_ID, batch_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "対象データが見つかりません")
+        return row
+
+    def b7b_generic_csv(lines):
+        out = ["journal_date,debit_account,debit_amount,"
+               "credit_account,credit_amount,summary"]
+        for row in lines:
+            out.append(",".join((
+                str(row["journal_date"]), row["debit_account_name"],
+                str(int(row["amount"])), row["credit_account_name"],
+                str(int(row["amount"])), row["summary"] or "")))
+        return "\n".join(out) + "\n"
+
+    def b7b_store_file(db, actor, batch_code, content):
+        data = content.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        storage_key = f"g106-journal/{batch_code}.csv"
+        file_id = insert(db, actor, "stored_files", {
+            "storage_key": storage_key,
+            "original_name": f"journal-{batch_code}.csv",
+            "mime_type": "text/csv", "size_bytes": len(data),
+            "sha256": digest, "uploaded_by": actor.user_id,
+            "status": "ACTIVE",
+        })
+        storage_dir = os.environ.get("ATTACHMENT_STORAGE_DIR") \
+            or "/app/attachments"
+        target = os.path.join(storage_dir, storage_key)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        temporary = f"{target}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temporary, "wb") as handle:
+                handle.write(data)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return file_id
+
+    def b7b_coverage(db, batch):
+        """Independent coverage recomputation (M-085): the expected
+        row set is rebuilt from journal_lines -- every line in the
+        batch period that is either in this batch or still unexported,
+        mode-filtered, minus the recorded exclusions -- and the
+        per-source_kind control totals are recomputed from the line
+        amounts themselves, never copied from the batch totals."""
+        rows = db.execute(
+            """SELECT * FROM journal_lines WHERE tenant_id=?
+               AND (export_batch_id=? OR export_batch_id IS NULL)
+               ORDER BY id""",
+            (TENANT_ID, batch["id"])).fetchall()
+        period = batch["period_month"]
+        mode = batch["mode"] or "NORMAL"
+
+        def in_scope(row):
+            if period and str(row["journal_date"])[:7] != period:
+                return False
+            if mode == "OPENING":
+                return row["source_kind"] in B7B_OPENING_KINDS
+            return row["source_kind"] not in B7B_OPENING_KINDS
+
+        exclusions = _loads(batch["exclusions_json"]) or []
+        excluded_keys = {
+            (e.get("fact_key"), e.get("presentation_kind", "STANDARD"),
+             int(e.get("correction_seq") or 0))
+            for e in exclusions if isinstance(e, dict)}
+
+        def key_of(row):
+            return (row["fact_key"], row["presentation_kind"],
+                    int(row["correction_seq"]))
+
+        def entry(row):
+            return {"fact_key": row["fact_key"],
+                    "presentation_kind": row["presentation_kind"],
+                    "correction_seq": int(row["correction_seq"]),
+                    "canonical_fact_key": row["canonical_fact_key"],
+                    "source_kind": row["source_kind"],
+                    "amount": int(row["amount"])}
+
+        expected = [entry(r) for r in rows
+                    if in_scope(r) and key_of(r) not in excluded_keys]
+        actual_rows = db.execute(
+            """SELECT * FROM journal_lines WHERE tenant_id=?
+               AND export_batch_id=? ORDER BY id""",
+            (TENANT_ID, batch["id"])).fetchall()
+        actual = [entry(r) for r in actual_rows]
+        exp_keys = sorted((e["fact_key"], e["presentation_kind"],
+                           e["correction_seq"], e["canonical_fact_key"])
+                          for e in expected)
+        act_keys = sorted((e["fact_key"], e["presentation_kind"],
+                           e["correction_seq"], e["canonical_fact_key"])
+                          for e in actual)
+        exp_totals = {}
+        for e in expected:
+            exp_totals[e["source_kind"]] = (
+                exp_totals.get(e["source_kind"], 0) + e["amount"])
+        act_totals = {}
+        for e in actual:
+            act_totals[e["source_kind"]] = (
+                act_totals.get(e["source_kind"], 0) + e["amount"])
+        expected_total = sum(exp_totals.values())
+        verified = (
+            exp_keys == act_keys and exp_totals == act_totals
+            and int(batch["total_debit"]) == expected_total
+            and int(batch["total_credit"]) == expected_total)
+        return {
+            "verified": verified,
+            "expected_count": len(expected),
+            "actual_count": len(actual),
+            "missing": [list(k) for k in
+                        sorted(set(exp_keys) - set(act_keys))],
+            "extra": [list(k) for k in
+                      sorted(set(act_keys) - set(exp_keys))],
+            "source_kind_totals_expected": exp_totals,
+            "source_kind_totals_actual": act_totals,
+            "batch_total_debit": int(batch["total_debit"]),
+            "batch_total_credit": int(batch["total_credit"]),
+            "balanced_only_is_not_sufficient": True,
+        }
+
+    def b7b_present_batch(db, batch):
+        out = present(batch)
+        out["coverage"] = _loads(batch["coverage_json"])
+        out["exclusions"] = _loads(batch["exclusions_json"]) or []
+        return out
+
+    @router.post("/journal-lines/{line_id}/corrections",
+                 dependencies=[Depends(journal_write)])
+    def correct_journal_line(line_id: int, payload: dict,
+                             actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "correction_event_key", "amount", "rule_id", "rule_version",
+            "journal_date", "debit_account_code", "debit_account_name",
+            "debit_sub_name", "debit_tax_category", "debit_tax_amount",
+            "credit_account_code", "credit_account_name",
+            "credit_sub_name", "credit_tax_category",
+            "credit_tax_amount", "summary"),
+            required=("correction_event_key",))
+        event_key = _check_str(values["correction_event_key"],
+                               "correction_event_key", 191)
+        if values.get("amount") is not None and (
+                not _is_int(values["amount"]) or values["amount"] <= 0):
+            invalid("E-JOURNAL-CORRECTION: amount が正しくありません")
+
+        def operation(db):
+            target = get(db, "journal_lines", line_id, lock=True)
+            fact_key = target["fact_key"]
+            chain = db.execute(
+                """SELECT * FROM journal_lines WHERE tenant_id=?
+                   AND fact_key=? ORDER BY correction_seq, id
+                   FOR UPDATE""",
+                (TENANT_ID, fact_key)).fetchall()
+            for row in chain:
+                if row["correction_event_key"] == event_key:
+                    seq = int(row["correction_seq"])
+                    root_canonical = row["canonical_fact_key"].rsplit(
+                        f":COR:{seq}", 1)[0]
+                    rev = next(
+                        (r for r in chain
+                         if r["canonical_fact_key"]
+                         == f"{root_canonical}:REV:{seq}"), None)
+                    return {"reversal_line": present(rev),
+                            "correction_line": present(row),
+                            "correction_seq": seq,
+                            "idempotent_replay": True}
+            if values.get("amount") is None:
+                invalid("E-JOURNAL-CORRECTION: 新規更正には amount が"
+                        "必要です")
+            originals = [r for r in chain
+                         if int(r["correction_seq"]) == 0
+                         and ":REV:" not in r["canonical_fact_key"]
+                         and ":COR:" not in r["canonical_fact_key"]]
+            if not originals:
+                conflict("E-JOURNAL-CORRECTION: 原行が見つかりません")
+            original = originals[0]
+            root_canonical = original["canonical_fact_key"]
+            corrections = [r for r in chain
+                           if ":COR:" in r["canonical_fact_key"]]
+            effective = (max(corrections,
+                             key=lambda r: int(r["correction_seq"]))
+                         if corrections else original)
+            seq = max(int(r["correction_seq"]) for r in chain) + 1
+            now = datetime.utcnow()
+            base = {
+                "fact_key": fact_key,
+                "source_entity": effective["source_entity"],
+                "source_id": effective["source_id"],
+                "presentation_kind": effective["presentation_kind"],
+                "source_kind": effective["source_kind"],
+                "correction_seq": seq,
+                "export_batch_id": None,
+                "created_by": actor.user_id, "created_at": now,
+            }
+            rev_values = dict(base)
+            rev_values.update({
+                "canonical_fact_key": f"{root_canonical}:REV:{seq}",
+                "correction_event_key": None,
+                "rule_id": effective["rule_id"],
+                "rule_version": effective["rule_version"],
+                "journal_date": effective["journal_date"],
+                "debit_account_code": effective["credit_account_code"],
+                "debit_account_name": effective["credit_account_name"],
+                "debit_sub_name": effective["credit_sub_name"],
+                "debit_tax_category": effective["credit_tax_category"],
+                "debit_tax_amount": effective["credit_tax_amount"],
+                "credit_account_code": effective["debit_account_code"],
+                "credit_account_name": effective["debit_account_name"],
+                "credit_sub_name": effective["debit_sub_name"],
+                "credit_tax_category": effective["debit_tax_category"],
+                "credit_tax_amount": effective["debit_tax_amount"],
+                "amount": effective["amount"],
+                "summary": effective["summary"],
+                "reversal_of_line_id": effective["id"],
+            })
+            rev_id = b7b_insert(db, "journal_lines", rev_values)
+            cor_values = dict(base)
+            cor_values.update({
+                "canonical_fact_key": f"{root_canonical}:COR:{seq}",
+                "correction_event_key": event_key,
+                "rule_id": values.get("rule_id") or effective["rule_id"],
+                "rule_version": (values.get("rule_version")
+                                 or effective["rule_version"]),
+                "journal_date": (values.get("journal_date")
+                                 or effective["journal_date"]),
+                "debit_account_code": (
+                    values.get("debit_account_code")
+                    or effective["debit_account_code"]),
+                "debit_account_name": (
+                    values.get("debit_account_name")
+                    or effective["debit_account_name"]),
+                "debit_sub_name": (
+                    values.get("debit_sub_name")
+                    if values.get("debit_sub_name") is not None
+                    else effective["debit_sub_name"]),
+                "debit_tax_category": (
+                    values.get("debit_tax_category")
+                    if values.get("debit_tax_category") is not None
+                    else effective["debit_tax_category"]),
+                "debit_tax_amount": (
+                    values.get("debit_tax_amount")
+                    if values.get("debit_tax_amount") is not None
+                    else effective["debit_tax_amount"]),
+                "credit_account_code": (
+                    values.get("credit_account_code")
+                    or effective["credit_account_code"]),
+                "credit_account_name": (
+                    values.get("credit_account_name")
+                    or effective["credit_account_name"]),
+                "credit_sub_name": (
+                    values.get("credit_sub_name")
+                    if values.get("credit_sub_name") is not None
+                    else effective["credit_sub_name"]),
+                "credit_tax_category": (
+                    values.get("credit_tax_category")
+                    if values.get("credit_tax_category") is not None
+                    else effective["credit_tax_category"]),
+                "credit_tax_amount": (
+                    values.get("credit_tax_amount")
+                    if values.get("credit_tax_amount") is not None
+                    else effective["credit_tax_amount"]),
+                "amount": values["amount"],
+                "summary": (values.get("summary")
+                            if values.get("summary") is not None
+                            else effective["summary"]),
+                "reversal_of_line_id": None,
+            })
+            cor_id = b7b_insert(db, "journal_lines", cor_values)
+            audit106(db, actor, "g106.journal.correction",
+                     "journal_lines", cor_id,
+                     ref=f"event={event_key} seq={seq} "
+                         f"rev={rev_id}")
+            return {
+                "reversal_line": present(get(db, "journal_lines",
+                                             rev_id)),
+                "correction_line": present(get(db, "journal_lines",
+                                               cor_id)),
+                "correction_seq": seq, "idempotent_replay": False}
+        return write(operation)
+
+    @router.post("/journal-export-batches",
+                 dependencies=[Depends(journal_write)])
+    def create_journal_export_batch(payload: dict,
+                                    actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "batch_code", "mode", "period_month", "format",
+            "exclusions", "scope_identity"),
+            required=("period_month", "format"))
+        period = values["period_month"]
+        if not isinstance(period, str) or not re.fullmatch(
+                r"\d{4}-\d{2}", period):
+            invalid("E-JOURNAL-EXPORT: period_month が正しくありません")
+        fmt = values["format"]
+        if fmt not in B7B_FORMATS:
+            invalid("E-JOURNAL-EXPORT: format が正しくありません")
+        mode = values.get("mode") or "NORMAL"
+        if mode not in ("NORMAL", "OPENING"):
+            invalid("E-JOURNAL-EXPORT: mode が正しくありません")
+        exclusions = values.get("exclusions") or []
+        if not isinstance(exclusions, list):
+            invalid("E-JOURNAL-EXPORT: exclusions が正しくありません")
+        for entry in exclusions:
+            if not isinstance(entry, dict) \
+                    or not entry.get("fact_key") \
+                    or not entry.get("reason"):
+                invalid("E-JOURNAL-EXPORT: 除外には事実と理由が"
+                        "必要です")
+        excluded_keys = {
+            (e["fact_key"], e.get("presentation_kind", "STANDARD"),
+             int(e.get("correction_seq") or 0)) for e in exclusions}
+        batch_code = values.get("batch_code") or (
+            "JB-" + uuid.uuid4().hex[:12].upper())
+        _check_str(batch_code, "batch_code", 32)
+
+        def operation(db):
+            candidates = db.execute(
+                """SELECT * FROM journal_lines WHERE tenant_id=?
+                   AND export_batch_id IS NULL
+                   ORDER BY id FOR UPDATE""",
+                (TENANT_ID,)).fetchall()
+            candidates = [r for r in candidates
+                          if str(r["journal_date"])[:7] == period]
+            if mode == "OPENING":
+                candidates = [r for r in candidates
+                              if r["source_kind"] in B7B_OPENING_KINDS]
+            else:
+                candidates = [r for r in candidates
+                              if r["source_kind"]
+                              not in B7B_OPENING_KINDS]
+            included = [
+                r for r in candidates
+                if (r["fact_key"], r["presentation_kind"],
+                    int(r["correction_seq"])) not in excluded_keys]
+            total = sum(int(r["amount"]) for r in included)
+            now = datetime.utcnow()
+            batch_id = b7b_insert(db, "journal_export_batches", {
+                "batch_code": batch_code, "mode": mode,
+                "period_month": period, "format": fmt,
+                "status": "DRAFT", "total_debit": total,
+                "total_credit": total, "coverage_json": None,
+                "exclusions_json": _canonical(exclusions),
+                "file_id": None,
+                "scope_identity": values.get("scope_identity"),
+                "generated_by": actor.user_id, "confirmed_by": None,
+                "confirmed_at": None, "created_at": now,
+                "updated_at": now,
+            })
+            for row in included:
+                db.execute(
+                    """UPDATE journal_lines SET export_batch_id=?
+                       WHERE tenant_id=? AND id=?""",
+                    (batch_id, TENANT_ID, row["id"]))
+            content = b7b_generic_csv(included)
+            file_id = b7b_store_file(db, actor, batch_code, content)
+            batch = b7b_get_batch(db, batch_id, lock=True)
+            coverage = b7b_coverage(db, batch)
+            db.execute(
+                """UPDATE journal_export_batches SET file_id=?,
+                   coverage_json=?, updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (file_id, _canonical(coverage), TENANT_ID, batch_id))
+            audit106(db, actor, "g106.journal.export_batch.create",
+                     "journal_export_batches", batch_id,
+                     ref=f"lines={len(included)} total={total}")
+            return b7b_present_batch(
+                db, b7b_get_batch(db, batch_id))
+        return write(operation)
+
+    @router.get("/journal-export-batches",
+                dependencies=[Depends(g106_read)])
+    def list_journal_export_batches(actor=Depends(require_actor)):
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM journal_export_batches
+                   WHERE tenant_id=? ORDER BY id""",
+                (TENANT_ID,)).fetchall()
+            return [b7b_present_batch(db, r) for r in rows]
+        return write(operation)
+
+    @router.get("/journal-export-batches/{batch_id}",
+                dependencies=[Depends(g106_read)])
+    def get_journal_export_batch(batch_id: int,
+                                 actor=Depends(require_actor)):
+        def operation(db):
+            return b7b_present_batch(db, b7b_get_batch(db, batch_id))
+        return write(operation)
+
+    @router.get("/journal-export-batches/{batch_id}/download",
+                dependencies=[Depends(g106_read)])
+    def redownload_journal_export_batch(
+            batch_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            batch = b7b_get_batch(db, batch_id)
+            if batch["file_id"] is None:
+                conflict("E-JOURNAL-EXPORT: ファイルが未生成です")
+            stored = db.execute(
+                """SELECT * FROM stored_files WHERE tenant_id=?
+                   AND id=?""",
+                (TENANT_ID, batch["file_id"])).fetchone()
+            if stored is None:
+                conflict("E-JOURNAL-EXPORT: ファイルが見つかりません")
+            storage_dir = os.environ.get("ATTACHMENT_STORAGE_DIR") \
+                or "/app/attachments"
+            target = os.path.join(storage_dir, stored["storage_key"])
+            content = None
+            if os.path.exists(target):
+                with open(target, encoding="utf-8") as handle:
+                    content = handle.read()
+            if content is None:
+                lines = db.execute(
+                    """SELECT * FROM journal_lines WHERE tenant_id=?
+                       AND export_batch_id=? ORDER BY id""",
+                    (TENANT_ID, batch_id)).fetchall()
+                content = b7b_generic_csv(lines)
+            return {"batch_id": batch_id,
+                    "file_id": int(batch["file_id"]),
+                    "mode": "REDOWNLOAD", "content": content,
+                    "batch": b7b_present_batch(db, batch)}
+        return write(operation)
+
+    @router.post("/journal-export-batches/{batch_id}/confirm",
+                 dependencies=[Depends(executive)])
+    def confirm_journal_export_batch(batch_id: int,
+                                     actor=Depends(require_actor)):
+        def operation(db):
+            batch = b7b_get_batch(db, batch_id, lock=True)
+            if batch["status"] != "DRAFT":
+                conflict("E-JOURNAL-STATE: DRAFT の批次のみ確認でき"
+                         "ます")
+            if int(batch["generated_by"]) == actor.user_id:
+                conflict("E-JOURNAL-CONFIRM: 確認者は生成者と異なる"
+                         " executive でなければなりません")
+            coverage = b7b_coverage(db, batch)
+            if not coverage["verified"]:
+                db.execute(
+                    """UPDATE journal_export_batches
+                       SET status='FAILED', coverage_json=?,
+                       updated_at=UTC_TIMESTAMP(6)
+                       WHERE tenant_id=? AND id=?""",
+                    (_canonical(coverage), TENANT_ID, batch_id))
+                return {"coverage_failed": coverage}
+            db.execute(
+                """UPDATE journal_export_batches
+                   SET status='CONFIRMED', coverage_json=?,
+                   confirmed_by=?, confirmed_at=UTC_TIMESTAMP(6),
+                   updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (_canonical(coverage), actor.user_id, TENANT_ID,
+                 batch_id))
+            audit106(db, actor, "g106.journal.export_batch.confirm",
+                     "journal_export_batches", batch_id,
+                     ref="coverage-verified")
+            return {"batch": b7b_present_batch(
+                        db, b7b_get_batch(db, batch_id)),
+                    "coverage": coverage}
+        result = write(operation)
+        if isinstance(result, dict) and result.get("coverage_failed"):
+            cov = result["coverage_failed"]
+            conflict("E-JOURNAL-COVERAGE: 覆蓋対照が一致しません"
+                     f"(expected={cov['expected_count']} "
+                     f"actual={cov['actual_count']})")
+        return result
+
+    @router.post("/journal-export-batches/{batch_id}/export",
+                 dependencies=[Depends(journal_write)])
+    def export_journal_export_batch(batch_id: int,
+                                    actor=Depends(require_actor)):
+        def operation(db):
+            batch = b7b_get_batch(db, batch_id, lock=True)
+            if batch["status"] != "CONFIRMED":
+                conflict("E-JOURNAL-STATE: CONFIRMED の批次のみ輸出"
+                         "できます")
+            db.execute(
+                """UPDATE journal_export_batches SET status='EXPORTED',
+                   updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, batch_id))
+            audit106(db, actor, "g106.journal.export_batch.export",
+                     "journal_export_batches", batch_id,
+                     ref=f"file_id={batch['file_id']}")
+            return b7b_present_batch(
+                db, b7b_get_batch(db, batch_id))
+        return write(operation)
+
+    @router.post("/journal-export-batches/{batch_id}/supersede",
+                 dependencies=[Depends(journal_write)])
+    def supersede_journal_export_batch(batch_id: int,
+                                       actor=Depends(require_actor)):
+        def operation(db):
+            batch = b7b_get_batch(db, batch_id, lock=True)
+            if batch["status"] != "DRAFT":
+                conflict("E-JOURNAL-STATE: SUPERSEDED は未輸出の下書き"
+                         "批次にのみ使えます")
+            db.execute(
+                """UPDATE journal_lines SET export_batch_id=NULL
+                   WHERE tenant_id=? AND export_batch_id=?""",
+                (TENANT_ID, batch_id))
+            db.execute(
+                """UPDATE journal_export_batches
+                   SET status='SUPERSEDED',
+                   updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, batch_id))
+            audit106(db, actor, "g106.journal.export_batch.supersede",
+                     "journal_export_batches", batch_id)
+            return b7b_present_batch(
+                db, b7b_get_batch(db, batch_id))
+        return write(operation)
 
 
     app.include_router(router)
