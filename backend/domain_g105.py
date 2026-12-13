@@ -1684,7 +1684,36 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
     def lock_contract(db, contract_id):
         return get(db, "management_contracts", contract_id, lock=True)
 
+
+    # -- G1-06 B6 module D (F-B5-4, spec 9.5): registration-revocation
+    # eligibility on the g105 derivation surface. Mirror of the g103
+    # assert_not_revoked103 / E-REVOKED-ENTITY form (B5 road 3b): an
+    # entity whose registration was revoked (registration_revoked_at
+    # IS NOT NULL) has lost ordinary business eligibility, so the
+    # version resolution / phase derivation / succession attribution
+    # paths below refuse it with 409 instead of silently deriving
+    # from it (frozen spec 9.5, M-061).
+    REVOKED_TABLES105 = ("buildings", "units", "parties",
+                         "management_contracts", "leases")
+
+    def entity_revoked105(db, table, entity_id):
+        if table not in REVOKED_TABLES105 or entity_id is None:
+            return False
+        row = db.execute(
+            f"""SELECT registration_revoked_at FROM {table}
+                WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(entity_id))).fetchone()
+        return row is not None and \
+            row["registration_revoked_at"] is not None
+
+    def assert_not_revoked105(db, table, entity_id):
+        if entity_revoked105(db, table, entity_id):
+            conflict(f"E-REVOKED-ENTITY: {table} {entity_id} "
+                     "（登記撤銷済み対象は業務資格を喪失しています"
+                     "・冻结规格 §9.5）")
+
     def resolve_version_on(db, contract_id, on_date):
+        assert_not_revoked105(db, "management_contracts", contract_id)
         return db.execute(
             """SELECT * FROM contract_terms_versions WHERE tenant_id=?
                AND contract_id=? AND version_status<>'SUPERSEDED'
@@ -1693,6 +1722,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             (TENANT_ID, contract_id, on_date, on_date)).fetchone()
 
     def latest_version(db, contract_id):
+        assert_not_revoked105(db, "management_contracts", contract_id)
         return db.execute(
             """SELECT * FROM contract_terms_versions WHERE tenant_id=?
                AND contract_id=? AND version_status<>'SUPERSEDED'
@@ -2252,6 +2282,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         return write(operation)
 
     def succession_attribution(db, contract_id, on_date):
+        assert_not_revoked105(db, "management_contracts", contract_id)
         mapping = db.execute(
             """SELECT * FROM succession_mappings WHERE tenant_id=?
                AND contract_id=? AND status='CONFIRMED'
@@ -3029,6 +3060,9 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             mother, classes = [], {c: 0 for c in RENEWAL_CLASSES}
             case_ids = {}
             for contract in contracts:
+                if entity_revoked105(db, "management_contracts",
+                                     contract["id"]):
+                    continue
                 seen = set()
                 for version in db.execute(
                         """SELECT * FROM contract_terms_versions
@@ -4754,6 +4788,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         def operation(db):
             settlement = get(db, "owner_settlements",
                              values["settlement_id"], lock=True)
+            assert_not_revoked105(db, "management_contracts",
+                                  settlement["management_contract_id"])
             assert_not_blocked(db, actor, "SETTLEMENT", settlement["id"])
             assert_not_blocked(db, actor, "CONTRACT",
                                settlement["management_contract_id"])

@@ -4683,6 +4683,109 @@ def register_g106_routes(app, connect, require_actor, audit,
             "created_actor_type": "SYSTEM"})
         return get(db, "execution_blocks", row_id)
 
+
+    # ---- B6 module D (F-B5-1): terminal qualification re-read -----
+    # Closing option (ii) of the B5 verdict section 6 / F-B5-1: the
+    # qualification facts the approval package does NOT bind (account
+    # status / is_simulated, destination status, payee
+    # registration_revoked, contract rows' share-gate premises) are
+    # re-read with locking reads (SELECT ... FOR UPDATE) at the very
+    # end of the posting transaction -- after every landing write,
+    # before COMMIT -- and re-validated. A plain SELECT would see
+    # the transaction's earlier snapshot, so only a locking read
+    # observes a disqualification committed by a frozen-domain write
+    # path after the section 7.6 / M-026 revalidation ran; the row
+    # locks are then held to COMMIT, closing the residual TOCTOU
+    # window for these facts. Failure raises _PostingFailure, so the
+    # whole transaction rolls back and the job takes the existing
+    # POST_FAILED (re-enterable) form. The C-1 shared locks and the
+    # section 7.6 revalidation behaviour are unchanged.
+    def _terminal_reread_account(db, row, account_code):
+        account = db.execute(
+            """SELECT * FROM fund_accounts
+               WHERE tenant_id=? AND account_code=? FOR UPDATE""",
+            (TENANT_ID, account_code)).fetchone()
+        if account is None or account["is_simulated"] \
+                or account["status"] != "ACTIVE":
+            raise _PostingFailure(
+                "E-REVALIDATION", row["id"],
+                "終端再読で失格しました（口座の启用資格："
+                f"{account_code}）")
+        return account
+
+    def _terminal_reread_destination(db, job, row, payload):
+        try:
+            payee = resolve_ref_entity(db, job, "PARTY",
+                                       payload.get("payee_key"))
+        except HTTPException as error:
+            if not str(error.detail).startswith("E-REVOKED-ENTITY"):
+                raise
+            raise _PostingFailure(
+                "E-REVALIDATION", row["id"],
+                "Revoked payee") from error
+        dest = None
+        if payee is not None:
+            found = find_destination(
+                db, payee[1], payload.get("destination_version"))
+            if found is not None:
+                dest = db.execute(
+                    """SELECT * FROM remittance_destinations
+                       WHERE tenant_id=? AND id=? FOR UPDATE""",
+                    (TENANT_ID, found["id"])).fetchone()
+        if dest is None or dest["status"] != "ACTIVE":
+            raise _PostingFailure(
+                "E-REVALIDATION", row["id"],
+                "終端再読で失格しました（目的地版本が确认済・"
+                "現行ではありません）")
+        party = db.execute(
+            """SELECT status, registration_revoked_at FROM parties
+               WHERE tenant_id=? AND id=? FOR UPDATE""",
+            (TENANT_ID, payee[1])).fetchone()
+        if party is not None and \
+                party["registration_revoked_at"] is not None:
+            raise _PostingFailure(
+                "E-REVALIDATION", row["id"], "Revoked payee")
+        if party is None or party["status"] != "ACTIVE":
+            raise _PostingFailure(
+                "E-REVALIDATION", row["id"],
+                "終端再読で失格しました（payee が ACTIVE "
+                "ではありません）")
+        return dest
+
+    def _terminal_reread_contract(db, contract_row, contract):
+        for party_field in ("owner_party_id", "principal_party_id"):
+            party = db.execute(
+                """SELECT status FROM parties
+                   WHERE tenant_id=? AND id=? FOR UPDATE""",
+                (TENANT_ID, contract[party_field])).fetchone()
+            if party is None or party["status"] != "ACTIVE":
+                raise _PostingFailure(
+                    "E-PARTY-NOT-ACTIVE", contract_row["id"],
+                    "終端再読で失格しました"
+                    f"（{party_field} が ACTIVE ではありません）")
+        units = db.execute(
+            """SELECT * FROM management_contract_units
+               WHERE tenant_id=? AND management_contract_id=?
+               ORDER BY valid_from, id""",
+            (TENANT_ID, contract["id"])).fetchall()
+        for cu in units:
+            db.execute(
+                """SELECT id FROM ownership_shares
+                   WHERE tenant_id=? AND unit_id=? FOR UPDATE""",
+                (TENANT_ID, int(cu["unit_id"]))).fetchall()
+            violations = share_gate_violations(
+                db, TENANT_ID, int(cu["unit_id"]),
+                cu["valid_from"], cu["valid_to"])
+            if violations:
+                violation = violations[0]
+                raise _PostingFailure(
+                    "E-SHARE-GATE", contract_row["id"],
+                    "E-SHARE-GATE: "
+                    f"unit_id={cu['unit_id']} "
+                    f"権利主体={violation['party_ids']} "
+                    f"共有区間={violation['from']}"
+                    f"..{violation['to']}")
+
     def post_opening(db, actor, job, attempt, candidates):
         """The OPENING branch of execute_posting (spec 7.3-7.6):
         section 7.6 revalidation, one migration_batches row, the
@@ -5070,6 +5173,20 @@ def register_g106_routes(app, connect, require_actor, audit,
         audit106(db, actor, "g106.jobs.posted",
                  "onboarding_import_jobs", job_id,
                  ref=attempt["execution_id"])
+        # B6 module D (F-B5-1): terminal qualification re-read --
+        # locking re-read of the unbound qualification facts after
+        # all landing writes, before COMMIT (see helper above).
+        for row in rows:
+            category = row["object_category"]
+            payload = payloads[row["id"]]
+            if category in ("OPENING_BALANCE", "UNALLOCATED_PAYMENT",
+                            "REPAIR_PAYABLE_RESERVED",
+                            "SETTLED_UNREMITTED", "REMITTANCE_UNKNOWN"):
+                _terminal_reread_account(
+                    db, row, payload.get("account_key"))
+            if category in ("SETTLED_UNREMITTED",
+                            "REMITTANCE_UNKNOWN"):
+                _terminal_reread_destination(db, job, row, payload)
         return {"job": present(job_or_404(db, job_id)),
                 "receipt_id": receipt_id, "registered": registered,
                 "idempotent": idempotent, "restored": 0, "total": total,
@@ -6286,6 +6403,15 @@ def register_g106_routes(app, connect, require_actor, audit,
             audit106(db, actor, "g106.jobs.posted",
                      "onboarding_import_jobs", job_id,
                      ref=attempt["execution_id"])
+            # B6 module D (F-B5-1): terminal qualification re-read
+            # for contract rows -- locking re-read of the contract
+            # parties and of the shares behind the share gate, after
+            # all landing writes, before COMMIT.
+            for contract_entity_id, contract_row, _is_new \
+                    in posted_contracts.values():
+                contract = get(db, "management_contracts",
+                               contract_entity_id, lock=True)
+                _terminal_reread_contract(db, contract_row, contract)
             return {"job": present(job_or_404(db, job_id)),
                     "receipt_id": receipt_id,
                     "registered": registered, "idempotent": idempotent,
