@@ -117,7 +117,7 @@ for table in ("termination_cases", "termination_case_items",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-h.check("B3-SCHEMA migrations include 30", versions.endswith(",31"),
+h.check("B3-SCHEMA migrations include 32", versions.endswith(",32"),
         versions)
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
