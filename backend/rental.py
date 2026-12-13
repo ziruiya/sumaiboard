@@ -6472,7 +6472,7 @@ CREATE TABLE IF NOT EXISTS takeover_absorbed_identities (
               THEN CONCAT(tenant_id, ':', identity_kind, ':',
                           identity_key) END) STORED,
     UNIQUE (active_key),
-    CONSTRAINT ck_tai_status CHECK (status IN ('ACTIVE', 'RELEASED'))
+    CONSTRAINT ck_tai_status CHECK (status IN ('ACTIVE', 'RELEASED', 'HELD'))
 ) ENGINE=InnoDB;
 """
 
