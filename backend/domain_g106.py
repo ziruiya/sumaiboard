@@ -320,6 +320,11 @@ ERROR_CATALOG = frozenset({
     "W-SEGMENT-OCCUPIED", "W-SEGMENT-OVERFLOW",
     "W-DECLARATION-UNKNOWN", "E-DECLARATION-MISSING",
     "E-REVALIDATION", "E-SEGMENT-OVERFLOW", "E-TRACK-MIX",
+    # B6 module A additions (operation_cases / go-live report)
+    "E-CASE-TYPE", "E-CASE-OWNER", "E-CASE-REF", "E-CASE-DUE",
+    "E-CASE-IMPACT", "E-CASE-CONFIRMATION", "E-CASE-CODE-DUP",
+    "E-CASE-TRANSITION", "E-CASE-CLOSURE-BASIS", "E-REPORT-PLAN",
+    "E-REPORT-CONFIRMATION",
     # B5 additions
     "E-DISPOSITION-INPUT", "E-DISPOSITION-STATE",
     "E-DISPOSITION-SCOPE", "E-DISPOSITION-AUTHORITY", "E-CATALOG",
@@ -413,6 +418,24 @@ class _DupRoot(_PostingFailure):
             f"E-DUP-ROOT: {source_identity_key}")
         self.source_identity_key = source_identity_key
 
+
+
+
+def f11_payload_amount(source_payload):
+    """B6-C-10 (F-B4-1 / T-12): the single reader for an F11
+    (UNRESOLVED) item's amount. The amount is taken from the item's
+    payload only; the ledger columns (source_amount / posted_amount,
+    which are 0 / NULL for F11 by the section 7.3 matrix) are never
+    consulted, and neither is any amount_applicable ledger flag.
+    Returns None when the payload carries no numeric amount (amount
+    not applicable -- a fabricated 0 is never produced)."""
+    payload = _loads(source_payload)
+    if not isinstance(payload, dict):
+        return None
+    amount = payload.get("amount")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        return None
+    return int(amount)
 
 def register_g106_routes(app, connect, require_actor, audit,
                          normalize_role=None):
@@ -3010,6 +3033,10 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "domain_record_type": domain[0],
                 "domain_record_id": domain[1],
             })
+        if ostatus in ("PENDING", "UNKNOWN"):
+            # T-10 (C-B6-7): automatic operation_cases linkage in the
+            # same transaction as the note registration.
+            link_obligation_case(db, actor, note_id)
         return note_id
 
     def obligation_domain_completed(db, domain_type, domain_id):
@@ -4869,6 +4896,10 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "item_role": "ROOT",
                 "created_actor_type": "MIGRATION",
             })
+            if category == "UNRESOLVED":
+                # B6-C-4 connection point: the landed F11 root spawns
+                # its UNRESOLVED_FOLLOWUP case in the same transaction.
+                link_unresolved_case(db, actor, item_id, payload)
             if payload.get("evidence_file_id"):
                 link = db.execute(
                     """SELECT id FROM file_links WHERE tenant_id=?
@@ -5596,9 +5627,15 @@ def register_g106_routes(app, connect, require_actor, audit,
                     blockers.append({"item_id": root_by_segment[allocation["segment_id"]],
                                      "kind": "ALLOCATION_INACTIVE", "detail": allocation["id"]})
             if blockers:
-                # This audit is the connection record until B6 operation_cases.
                 audit106(db, actor, "g106.opening.reversal_blocked",
                          "migration_batches", batch_id, result="BLOCKED", note=blockers)
+                # B6-C-4 connection point: the blocked reversal spawns
+                # its REVERSAL_BLOCKED case (idempotent while open).
+                ensure_case(db, actor, code_base=f"RB-{batch_id}",
+                            case_type="REVERSAL_BLOCKED",
+                            ref_type="migration_batches",
+                            ref_id=batch_id, owner=actor.user_id,
+                            due=None, impact="NON_BLOCKING")
                 return {"blockers": blockers}
 
             reversal_ids = {}
@@ -6384,6 +6421,16 @@ def register_g106_routes(app, connect, require_actor, audit,
             audit106(db, actor, "g106.jobs.post_unknown_escalated",
                      "onboarding_import_jobs", job_id, result="PENDING",
                      note="judgement impossible; operator escalation")
+            # B6-C-4 connection point: the undetermined POST_UNKNOWN
+            # spawns its POST_UNKNOWN case (idempotent while open).
+            ensure_case(
+                db, actor, code_base=f"PU-{job_id}",
+                case_type="POST_UNKNOWN",
+                ref_type="onboarding_import_jobs", ref_id=job_id,
+                owner=job["requested_by"] or actor.user_id,
+                due=(datetime.utcnow() + timedelta(days=14)).date()
+                    .isoformat(),
+                impact="BLOCKING")
             return {"result": "undetermined", "job_status": "POST_UNKNOWN"}
         return write(operation)
 
@@ -7349,7 +7396,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                 reasons.append("evidence missing")
             if payload.get("suspected_unregistered_debt") or not evidence:
                 reasons.append("unregistered-debt suspicion")
-            if int(payload.get("amount") or 0) > 0 and not evidence:
+            if (f11_payload_amount(payload) or 0) > 0 and not evidence:
                 reasons.append("zero-diff unprovable")
             if row["cash_fact"] or row["follow_up_status"] is None:
                 reasons.append("isolation missing")
@@ -7742,6 +7789,13 @@ def register_g106_routes(app, connect, require_actor, audit,
                 update(db, actor, "onboarding_plans", plan, {"status": "SUSPENDED"})
                 audit106(db, actor, "g106.plans.suspend", "onboarding_plans",
                          plan["id"], ref="reconciliation-difference", note={"report_id": report_id})
+                # B6-C-4 connection point: the suspension spawns its
+                # QUALIFICATION_SUSPENDED case (idempotent while open).
+                ensure_case(db, actor, code_base=f"QS-{plan['id']}",
+                            case_type="QUALIFICATION_SUSPENDED",
+                            ref_type="onboarding_plans",
+                            ref_id=int(plan["id"]), owner=actor.user_id,
+                            due=None, impact="BLOCKING")
                 suspended = True
             audit106(db, actor, "g106.jobs.reconcile", "onboarding_import_jobs",
                      job_id, ref=f"report:{report_id}")
@@ -8680,6 +8734,455 @@ def register_g106_routes(app, connect, require_actor, audit,
                    WHERE tenant_id=? AND job_id=? ORDER BY version""",
                 (TENANT_ID, job_id)).fetchall()
             return [present(r) for r in rows]
+        return write(operation)
+
+    # -- B6 module A: operation_cases (spec 11.4) ----------------------
+    # Case registry for operational matters. Existing records keep
+    # their own form (B6-C-4); a case is an additive companion record
+    # pointing at the existing record through ref_object. Closure
+    # requires closure_basis (INV-K). go_live_impact defaults follow
+    # the module A rule table (build brief sections 3.2/3.3):
+    #   UNRESOLVED_FOLLOWUP  BLOCKING when the section 10.6 conditions
+    #                        hold (evidence missing / suspected
+    #                        unregistered debt), else NON_BLOCKING
+    #   REVERSAL_BLOCKED     NON_BLOCKING (the reversal itself stays
+    #                        refused by E-REVERSAL-DEPENDENCY; the case
+    #                        is the tracking / escalation record)
+    #   POST_UNKNOWN         BLOCKING
+    #   QUALIFICATION_SUSPENDED BLOCKING
+    #   ANCHOR_FAILURE       BLOCKING
+    #   MIGRATION_OBLIGATION BLOCKING when the obligation type is
+    #                        fund-attribution related (name carries a
+    #                        fund marker), else NON_BLOCKING
+    #   OTHER                NON_BLOCKING
+    # An explicit go_live_impact in the creation payload overrides the
+    # default.
+    CASE_TYPES = (
+        "UNRESOLVED_FOLLOWUP", "REVERSAL_BLOCKED", "POST_UNKNOWN",
+        "QUALIFICATION_SUSPENDED", "ANCHOR_FAILURE",
+        "MIGRATION_OBLIGATION", "OTHER")
+    CASE_EDGES = {
+        "OPEN": {"IN_PROGRESS", "ESCALATED"},
+        "IN_PROGRESS": {"RESOLVED", "ESCALATED"},
+        "ESCALATED": {"IN_PROGRESS", "RESOLVED"},
+        "RESOLVED": set(),
+    }
+    CASE_DUE_REQUIRED = {
+        "MIGRATION_OBLIGATION", "UNRESOLVED_FOLLOWUP", "POST_UNKNOWN"}
+    FUND_OBLIGATION_MARKERS = (
+        "REMITTANCE", "SETTLEMENT", "DEPOSIT", "PAYMENT", "FUND")
+
+    def case_default_impact(case_type, *, obligation_type=None):
+        if case_type in ("POST_UNKNOWN", "QUALIFICATION_SUSPENDED",
+                         "ANCHOR_FAILURE"):
+            return "BLOCKING"
+        if case_type == "MIGRATION_OBLIGATION":
+            text = str(obligation_type or "").upper()
+            if any(marker in text for marker in FUND_OBLIGATION_MARKERS):
+                return "BLOCKING"
+            return "NON_BLOCKING"
+        return "NON_BLOCKING"
+
+    def case_present(db, row):
+        out = present(row)
+        if row["ref_object_type"] == "migration_batch_items":
+            item = db.execute(
+                """SELECT source_payload FROM migration_batch_items
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, row["ref_object_id"])).fetchone()
+            out["amount"] = (f11_payload_amount(item["source_payload"])
+                             if item is not None else None)
+        return out
+
+    def create_case_row(db, actor, *, case_code, case_type, ref_type,
+                        ref_id, owner, due, impact, confirmation=None):
+        case_id = insert_append(db, actor, "operation_cases", {
+            "case_code": case_code, "case_type": case_type,
+            "ref_object_type": ref_type, "ref_object_id": ref_id,
+            "owner_user_id": owner, "due_date": due, "status": "OPEN",
+            "closure_basis": None, "go_live_impact": impact,
+            "customer_confirmation": (_canonical(confirmation)
+                                      if confirmation is not None
+                                      else None),
+        })
+        audit106(db, actor, "g106.operation_cases.created",
+                 "operation_cases", case_id, ref=case_type,
+                 note={"case_code": case_code})
+        return case_id
+
+    def ensure_case(db, actor, *, code_base, case_type, ref_type,
+                    ref_id, owner, due, impact):
+        """Idempotent companion-case creation for the existing-record
+        connection points: an unresolved case for the same ref is
+        reused, never duplicated."""
+        existing = db.execute(
+            """SELECT id FROM operation_cases WHERE tenant_id=?
+               AND case_type=? AND ref_object_type=? AND ref_object_id=?
+               AND status IN ('OPEN', 'IN_PROGRESS', 'ESCALATED')
+               ORDER BY id LIMIT 1""",
+            (TENANT_ID, case_type, ref_type, ref_id)).fetchone()
+        if existing is not None:
+            return int(existing["id"]), False
+        code = code_base
+        suffix = 1
+        while db.execute(
+                """SELECT 1 FROM operation_cases
+                   WHERE tenant_id=? AND case_code=?""",
+                (TENANT_ID, code)).fetchone() is not None:
+            suffix += 1
+            code = f"{code_base}-{suffix}"
+        case_id = create_case_row(
+            db, actor, case_code=code, case_type=case_type,
+            ref_type=ref_type, ref_id=ref_id, owner=owner, due=due,
+            impact=impact)
+        return case_id, True
+
+    def link_obligation_case(db, actor, note_id):
+        """T-10 (C-B6-7): a PENDING / UNKNOWN obligation note spawns
+        its MIGRATION_OBLIGATION case in the note's own transaction.
+        The case_code is derived deterministically from the note id
+        (MC-<note_id>) so the (tenant, case_code) uniqueness makes a
+        second spawn structurally impossible. Unassigned notes spawn
+        nothing: assignment is required first (the bulk link endpoint
+        picks them up once assigned)."""
+        note = db.execute(
+            """SELECT * FROM migration_obligation_notes
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, note_id)).fetchone()
+        if note is None or note["status"] not in ("PENDING", "UNKNOWN"):
+            return None
+        if not note["assignee_user_id"]:
+            return None
+        code = f"MC-{note_id}"
+        existing = db.execute(
+            """SELECT id FROM operation_cases
+               WHERE tenant_id=? AND case_code=?""",
+            (TENANT_ID, code)).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+        return create_case_row(
+            db, actor, case_code=code,
+            case_type="MIGRATION_OBLIGATION",
+            ref_type="MIGRATION_OBLIGATION_NOTE", ref_id=int(note_id),
+            owner=int(note["assignee_user_id"]), due=note["due_date"],
+            impact=case_default_impact(
+                "MIGRATION_OBLIGATION",
+                obligation_type=note["obligation_type"]))
+
+    def link_unresolved_case(db, actor, item_id, payload):
+        """F11 connection point (B6-C-4): a landed UNRESOLVED root
+        spawns its UNRESOLVED_FOLLOWUP case (code UF-<item_id>). The
+        impact follows section 10.6: evidence missing or a suspected
+        unregistered debt makes the matter BLOCKING."""
+        owner = resolve_user_id(db, payload.get("assignee_key"))
+        if owner is None:
+            return None
+        code = f"UF-{item_id}"
+        existing = db.execute(
+            """SELECT id FROM operation_cases
+               WHERE tenant_id=? AND case_code=?""",
+            (TENANT_ID, code)).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+        evidence = any(payload.get(key)
+                       for key in D_UNRESOLVED_EVIDENCE_FIELDS)
+        blocking = (not evidence) or bool(
+            payload.get("suspected_unregistered_debt"))
+        return create_case_row(
+            db, actor, case_code=code,
+            case_type="UNRESOLVED_FOLLOWUP",
+            ref_type="migration_batch_items", ref_id=int(item_id),
+            owner=owner, due=payload.get("follow_up_due"),
+            impact="BLOCKING" if blocking else "NON_BLOCKING")
+
+    @router.post("/operation-cases/link-obligation-notes",
+                 dependencies=[Depends(g106_write)])
+    def link_obligation_notes(actor=Depends(require_actor)):
+        """T-10 bulk link: one pass over the PENDING / UNKNOWN notes
+        that predate B6 (or were left unassigned); re-running spawns
+        nothing twice (deterministic case_code)."""
+        def operation(db):
+            notes = db.execute(
+                """SELECT id FROM migration_obligation_notes
+                   WHERE tenant_id=? AND status IN ('PENDING', 'UNKNOWN')
+                   ORDER BY id""", (TENANT_ID,)).fetchall()
+            created = 0
+            skipped_unassigned = 0
+            already_linked = 0
+            for note in notes:
+                note_id = int(note["id"])
+                before = db.execute(
+                    """SELECT id FROM operation_cases
+                       WHERE tenant_id=? AND case_code=?""",
+                    (TENANT_ID, f"MC-{note_id}")).fetchone()
+                if before is not None:
+                    already_linked += 1
+                    continue
+                case_id = link_obligation_case(db, actor, note_id)
+                if case_id is None:
+                    skipped_unassigned += 1
+                else:
+                    created += 1
+            audit106(db, actor, "g106.operation_cases.bulk_link",
+                     "migration_obligation_notes", 0,
+                     note={"created": created,
+                           "skipped_unassigned": skipped_unassigned,
+                           "already_linked": already_linked})
+            return {"created": created,
+                    "skipped_unassigned": skipped_unassigned,
+                    "already_linked": already_linked}
+        return write(operation)
+
+    @router.post("/operation-cases/escalate-overdue",
+                 dependencies=[Depends(g106_write)])
+    def escalate_overdue_cases(actor=Depends(require_actor)):
+        """Spec 11.4 / F11: matters past their due date escalate."""
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM operation_cases WHERE tenant_id=?
+                   AND status IN ('OPEN', 'IN_PROGRESS')
+                   AND due_date IS NOT NULL
+                   AND due_date < CURRENT_DATE ORDER BY id""",
+                (TENANT_ID,)).fetchall()
+            escalated = []
+            for row in rows:
+                update(db, actor, "operation_cases", row,
+                       {"status": "ESCALATED"})
+                audit106(db, actor, "g106.operation_cases.transition",
+                         "operation_cases", row["id"],
+                         ref=f"{row['status']}->ESCALATED",
+                         note="overdue sweep")
+                escalated.append(int(row["id"]))
+            return {"escalated": escalated, "count": len(escalated)}
+        return write(operation)
+
+    @router.post("/operation-cases", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def create_operation_case(payload: dict,
+                              actor=Depends(require_actor)):
+        values = body_of(
+            payload,
+            ("case_code", "case_type", "ref_object_type",
+             "ref_object_id", "owner_user_id", "due_date",
+             "go_live_impact", "customer_confirmation"),
+            required=("case_type", "ref_object_type", "ref_object_id"))
+        case_type = values.get("case_type")
+        if case_type not in CASE_TYPES:
+            invalid(f"E-CASE-TYPE: case_type must be one of "
+                    f"{', '.join(CASE_TYPES)}")
+        owner = values.get("owner_user_id")
+        if not _is_int(owner):
+            invalid("E-CASE-OWNER: owner_user_id is required "
+                    "(unassigned cases are refused)")
+        ref_id = values.get("ref_object_id")
+        if not _is_int(ref_id):
+            invalid("E-CASE-REF: ref_object_id must be an integer")
+        ref_type = _check_str(values.get("ref_object_type"),
+                              "ref_object_type", 64)
+        due = values.get("due_date")
+        if due is not None:
+            if not isinstance(due, str):
+                invalid("E-CASE-DUE: due_date must be a date string")
+            try:
+                datetime.strptime(due, "%Y-%m-%d")
+            except ValueError:
+                invalid("E-CASE-DUE: due_date must be YYYY-MM-DD")
+        if case_type in CASE_DUE_REQUIRED and not due:
+            invalid(f"E-CASE-DUE: due_date is required for "
+                    f"{case_type}")
+        impact = values.get("go_live_impact")
+        if impact is not None and impact not in ("BLOCKING",
+                                                 "NON_BLOCKING"):
+            invalid("E-CASE-IMPACT: go_live_impact must be BLOCKING "
+                    "or NON_BLOCKING")
+        if impact is None:
+            impact = case_default_impact(case_type)
+        confirmation = values.get("customer_confirmation")
+        if confirmation is not None and not isinstance(confirmation,
+                                                        dict):
+            invalid("E-CASE-CONFIRMATION: customer_confirmation must "
+                    "be an object")
+        provided_code = values.get("case_code")
+        if provided_code is not None:
+            provided_code = _check_str(provided_code, "case_code", 32)
+
+        def operation(db):
+            user = db.execute(
+                "SELECT id FROM users WHERE id=?",
+                (owner,)).fetchone()
+            if user is None:
+                invalid("E-CASE-OWNER: owner user does not exist")
+            code = provided_code
+            if code is not None:
+                if db.execute(
+                        """SELECT 1 FROM operation_cases
+                           WHERE tenant_id=? AND case_code=?""",
+                        (TENANT_ID, code)).fetchone() is not None:
+                    conflict(f"E-CASE-CODE-DUP: case_code {code} "
+                             f"already exists in this tenant")
+            else:
+                for _attempt in range(5):
+                    candidate = "OC-" + uuid.uuid4().hex[:12].upper()
+                    if db.execute(
+                            """SELECT 1 FROM operation_cases
+                               WHERE tenant_id=? AND case_code=?""",
+                            (TENANT_ID, candidate)).fetchone() is None:
+                        code = candidate
+                        break
+                if code is None:
+                    conflict("E-CASE-CODE-DUP: could not generate a "
+                             "unique case_code")
+            case_id = create_case_row(
+                db, actor, case_code=code, case_type=case_type,
+                ref_type=ref_type, ref_id=ref_id, owner=owner,
+                due=due, impact=impact, confirmation=confirmation)
+            return case_present(
+                db, get(db, "operation_cases", case_id))
+        return write(operation)
+
+    @router.get("/operation-cases", dependencies=[Depends(g106_read)])
+    def list_operation_cases(status: str = None, case_type: str = None,
+                             go_live_impact: str = None,
+                             actor=Depends(require_actor)):
+        def operation(db):
+            sql = ("SELECT * FROM operation_cases WHERE tenant_id=?")
+            args = [TENANT_ID]
+            for column, value in (("status", status),
+                                  ("case_type", case_type),
+                                  ("go_live_impact", go_live_impact)):
+                if value is not None:
+                    sql += f" AND {column}=?"
+                    args.append(value)
+            rows = db.execute(sql + " ORDER BY id",
+                              tuple(args)).fetchall()
+            return [case_present(db, row) for row in rows]
+        return write(operation)
+
+    @router.get("/operation-cases/{case_id}",
+                dependencies=[Depends(g106_read)])
+    def get_operation_case(case_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            return case_present(db, get(db, "operation_cases", case_id))
+        return write(operation)
+
+    @router.post("/operation-cases/{case_id}/transition",
+                 dependencies=[Depends(g106_write)])
+    def transition_operation_case(case_id: int, payload: dict,
+                                  actor=Depends(require_actor)):
+        values = body_of(payload, ("to_status", "closure_basis"),
+                         required=("to_status",))
+        to_status = values["to_status"]
+
+        def operation(db):
+            row = get(db, "operation_cases", case_id, lock=True)
+            if to_status not in CASE_EDGES.get(row["status"], set()):
+                conflict(f"E-CASE-TRANSITION: {row['status']} -> "
+                         f"{to_status} is not permitted")
+            changes = {"status": to_status}
+            if to_status == "RESOLVED":
+                basis = values.get("closure_basis") \
+                    or row["closure_basis"]
+                if not basis or not str(basis).strip():
+                    invalid("E-CASE-CLOSURE-BASIS: closure_basis "
+                            "(evidence reference) is required to "
+                            "resolve a case (INV-K)")
+                changes["closure_basis"] = basis
+            elif values.get("closure_basis") is not None:
+                changes["closure_basis"] = values["closure_basis"]
+            update(db, actor, "operation_cases", row, changes)
+            audit106(db, actor, "g106.operation_cases.transition",
+                     "operation_cases", case_id,
+                     ref=f"{row['status']}->{to_status}")
+            return case_present(db, get(db, "operation_cases", case_id))
+        return write(operation)
+
+    # -- B6 module A: go-live completion report (B6-C-9) ---------------
+    @router.post("/go-live-report", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def generate_go_live_report(payload: dict,
+                                actor=Depends(require_actor)):
+        """Introduction completion report: stored_files versioning
+        plus a file_links meta row on the plan (no plan-scoped report
+        meta table exists; the dry-run / reconciliation meta tables
+        are job-bound, so the link row is the meta row -- disclosed in
+        the module A report). Mandatory sections: the open-case list,
+        the go_live_impact split and the customer confirmation
+        identity; a missing section fails generation itself."""
+        values = body_of(payload, ("plan_id", "customer_confirmation"),
+                         required=("plan_id",))
+        plan_id = values["plan_id"]
+        if not _is_int(plan_id):
+            invalid("E-REPORT-PLAN: plan_id must be an integer")
+        confirmation = values.get("customer_confirmation")
+        if not isinstance(confirmation, dict) \
+                or not confirmation.get("confirmed_by"):
+            invalid("E-REPORT-CONFIRMATION: customer_confirmation with "
+                    "confirmed_by is mandatory for the go-live report")
+
+        def operation(db):
+            plan = get(db, "onboarding_plans", plan_id)
+            rows = db.execute(
+                """SELECT * FROM operation_cases WHERE tenant_id=?
+                   AND status IN ('OPEN', 'IN_PROGRESS', 'ESCALATED')
+                   ORDER BY id""", (TENANT_ID,)).fetchall()
+            open_cases = [case_present(db, row) for row in rows]
+            split = {"BLOCKING": 0, "NON_BLOCKING": 0}
+            f11_total = 0
+            for case in open_cases:
+                split[case["go_live_impact"]] = \
+                    split.get(case["go_live_impact"], 0) + 1
+                if case.get("amount"):
+                    f11_total += int(case["amount"])
+            blocking = d_blocking_count(db)
+            report = {
+                "plan_id": int(plan["id"]),
+                "plan_code": plan["plan_code"],
+                "generated_at": datetime.utcnow().strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"),
+                "open_cases": open_cases,
+                "open_cases_total": len(open_cases),
+                "go_live_impact_counts": split,
+                "f11_amount_total": f11_total,
+                "blocking": blocking,
+                "customer_confirmation": confirmation,
+            }
+            content = _canonical(report)
+            digest = _sha256(content)
+            version = int(db.execute(
+                """SELECT COUNT(*) AS n FROM file_links
+                   WHERE tenant_id=? AND entity_type='ONBOARDING_PLAN'
+                     AND entity_id=? AND link_role='REPORT'""",
+                (TENANT_ID, plan_id)).fetchone()["n"]) + 1
+            storage_key = (f"g106/go-live/{plan_id}/"
+                           f"v{version}-{digest[:12]}.json")
+            data = content.encode("utf-8")
+            file_id = insert(db, actor, "stored_files", {
+                "storage_key": storage_key,
+                "original_name": f"go-live-report-plan{plan_id}"
+                                 f"-v{version}.json",
+                "mime_type": "application/json",
+                "size_bytes": len(data), "sha256": digest,
+                "uploaded_by": actor.user_id, "status": "ACTIVE",
+                "created_actor_type": "USER",
+            })
+            insert(db, actor, "file_links", {
+                "file_id": file_id, "entity_type": "ONBOARDING_PLAN",
+                "entity_id": plan_id, "link_role": "REPORT",
+                "visibility_class": "INTERNAL",
+                "linked_by": actor.user_id,
+            })
+            target = os.path.join(
+                os.environ.get("ATTACHMENT_STORAGE_DIR")
+                or "/app/attachments", storage_key)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as handle:
+                handle.write(data)
+            audit106(db, actor, "g106.go_live_report.generated",
+                     "onboarding_plans", plan_id,
+                     ref=f"version={version} sha256={digest[:12]}")
+            return {"plan_id": plan_id, "version": version,
+                    "report_file_id": file_id, "report_hash": digest,
+                    **report}
         return write(operation)
 
     app.include_router(router)

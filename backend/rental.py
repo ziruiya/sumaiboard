@@ -6353,6 +6353,248 @@ G106_B5_NAMED_CHECKS = (
 )
 
 
+
+# ---- G1-06 B6 (spec section 11) migration v32 objects -----------------
+# Module A owns this migration for the whole batch (build brief
+# section 3.1): five new tables plus the three takeover watermark
+# columns on migration_batches (used by module B). Purely additive,
+# guarded; the generated-column partial-uniqueness pattern follows the
+# opening_allocations precedent.
+
+G106_B6_NEW_TABLES = (
+    "operation_cases", "parallel_runs", "parallel_run_decisions",
+    "parallel_run_results", "takeover_absorbed_identities",
+)
+
+OPERATION_CASES_DDL = """
+CREATE TABLE IF NOT EXISTS operation_cases (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    case_code VARCHAR(32) NOT NULL,
+    case_type VARCHAR(32) NOT NULL,
+    ref_object_type VARCHAR(64) NOT NULL,
+    ref_object_id BIGINT NOT NULL,
+    owner_user_id INT NOT NULL,
+    due_date DATE NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+    closure_basis TEXT NULL,
+    go_live_impact VARCHAR(16) NOT NULL,
+    customer_confirmation JSON NULL,
+    UNIQUE (tenant_id, case_code),
+    CONSTRAINT ck_oc_status CHECK
+        (status IN ('OPEN', 'IN_PROGRESS', 'RESOLVED', 'ESCALATED')),
+    CONSTRAINT ck_oc_impact CHECK
+        (go_live_impact IN ('BLOCKING', 'NON_BLOCKING')),
+    CONSTRAINT ck_oc_type CHECK
+        (case_type IN ('UNRESOLVED_FOLLOWUP', 'REVERSAL_BLOCKED',
+                       'POST_UNKNOWN', 'QUALIFICATION_SUSPENDED',
+                       'ANCHOR_FAILURE', 'MIGRATION_OBLIGATION', 'OTHER'))
+) ENGINE=InnoDB;
+"""
+
+PARALLEL_RUNS_DDL = """
+CREATE TABLE IF NOT EXISTS parallel_runs (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    plan_id BIGINT NOT NULL,
+    target_month VARCHAR(7) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'PLANNED',
+    comparison_summary JSON NULL,
+    diff_items JSON NULL,
+    decision VARCHAR(16) NULL,
+    decided_by INT NULL,
+    decided_at DATETIME(6) NULL,
+    cutover_effective_date DATE NULL,
+    holds_execution_right TINYINT NOT NULL DEFAULT 0,
+    exec_right_key VARCHAR(64) GENERATED ALWAYS AS
+        (CASE WHEN holds_execution_right=1
+              THEN CONCAT(tenant_id, ':', plan_id) END) STORED,
+    UNIQUE (exec_right_key),
+    CONSTRAINT ck_pr_status CHECK
+        (status IN ('PLANNED', 'RUNNING', 'COMPARED', 'DECIDED'))
+) ENGINE=InnoDB;
+"""
+
+PARALLEL_RUN_DECISIONS_DDL = """
+CREATE TABLE IF NOT EXISTS parallel_run_decisions (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT,
+    parallel_run_id BIGINT NOT NULL,
+    decision VARCHAR(16) NOT NULL,
+    decided_by INT NOT NULL,
+    decided_at DATETIME(6) NOT NULL,
+    effective_date DATE NULL,
+    boundary_value DATETIME(6) NULL,
+    reconciliation_hash VARCHAR(64) NULL,
+    qualification_snapshot JSON NULL,
+    comparison_ref JSON NULL,
+    note TEXT NULL
+) ENGINE=InnoDB;
+"""
+
+PARALLEL_RUN_RESULTS_DDL = """
+CREATE TABLE IF NOT EXISTS parallel_run_results (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT,
+    parallel_run_id BIGINT NOT NULL,
+    target_month VARCHAR(7) NOT NULL,
+    calc_kind VARCHAR(32) NOT NULL,
+    input_snapshot_ref JSON NULL,
+    result_json JSON NOT NULL
+) ENGINE=InnoDB;
+"""
+
+TAKEOVER_ABSORBED_IDENTITIES_DDL = """
+CREATE TABLE IF NOT EXISTS takeover_absorbed_identities (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    batch_id BIGINT NOT NULL,
+    identity_kind VARCHAR(24) NOT NULL,
+    identity_key VARCHAR(191) NOT NULL,
+    source_ref VARCHAR(191) NULL,
+    absorbed_amount BIGINT NOT NULL DEFAULT 0,
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    active_key VARCHAR(255) GENERATED ALWAYS AS
+        (CASE WHEN status='ACTIVE'
+              THEN CONCAT(tenant_id, ':', identity_kind, ':',
+                          identity_key) END) STORED,
+    UNIQUE (active_key),
+    CONSTRAINT ck_tai_status CHECK (status IN ('ACTIVE', 'RELEASED'))
+) ENGINE=InnoDB;
+"""
+
+G106_B6_CUSTOM_DDLS = (
+    OPERATION_CASES_DDL, PARALLEL_RUNS_DDL, PARALLEL_RUN_DECISIONS_DDL,
+    PARALLEL_RUN_RESULTS_DDL, TAKEOVER_ABSORBED_IDENTITIES_DDL,
+)
+
+G106_B6_COLUMN_SPECS = (
+    ("operation_cases", "case_code", "varchar(32)", "NO"),
+    ("operation_cases", "case_type", "varchar(32)", "NO"),
+    ("operation_cases", "ref_object_type", "varchar(64)", "NO"),
+    ("operation_cases", "ref_object_id", "bigint", "NO"),
+    ("operation_cases", "owner_user_id", "int", "NO"),
+    ("operation_cases", "due_date", "date", "YES"),
+    ("operation_cases", "status", "varchar(16)", "NO"),
+    ("operation_cases", "closure_basis", "text", "YES"),
+    ("operation_cases", "go_live_impact", "varchar(16)", "NO"),
+    ("operation_cases", "customer_confirmation", "json", "YES"),
+    ("parallel_runs", "plan_id", "bigint", "NO"),
+    ("parallel_runs", "target_month", "varchar(7)", "NO"),
+    ("parallel_runs", "status", "varchar(16)", "NO"),
+    ("parallel_runs", "comparison_summary", "json", "YES"),
+    ("parallel_runs", "diff_items", "json", "YES"),
+    ("parallel_runs", "decision", "varchar(16)", "YES"),
+    ("parallel_runs", "decided_by", "int", "YES"),
+    ("parallel_runs", "decided_at", "datetime(6)", "YES"),
+    ("parallel_runs", "cutover_effective_date", "date", "YES"),
+    ("parallel_runs", "holds_execution_right", "tinyint", "NO"),
+    ("parallel_runs", "exec_right_key", "varchar(64)", "YES"),
+    ("parallel_run_decisions", "parallel_run_id", "bigint", "NO"),
+    ("parallel_run_decisions", "decision", "varchar(16)", "NO"),
+    ("parallel_run_decisions", "decided_by", "int", "NO"),
+    ("parallel_run_decisions", "decided_at", "datetime(6)", "NO"),
+    ("parallel_run_decisions", "effective_date", "date", "YES"),
+    ("parallel_run_decisions", "boundary_value", "datetime(6)", "YES"),
+    ("parallel_run_decisions", "reconciliation_hash", "varchar(64)",
+     "YES"),
+    ("parallel_run_decisions", "qualification_snapshot", "json", "YES"),
+    ("parallel_run_decisions", "comparison_ref", "json", "YES"),
+    ("parallel_run_decisions", "note", "text", "YES"),
+    ("parallel_run_results", "parallel_run_id", "bigint", "NO"),
+    ("parallel_run_results", "target_month", "varchar(7)", "NO"),
+    ("parallel_run_results", "calc_kind", "varchar(32)", "NO"),
+    ("parallel_run_results", "input_snapshot_ref", "json", "YES"),
+    ("parallel_run_results", "result_json", "json", "NO"),
+    ("takeover_absorbed_identities", "batch_id", "bigint", "NO"),
+    ("takeover_absorbed_identities", "identity_kind", "varchar(24)",
+     "NO"),
+    ("takeover_absorbed_identities", "identity_key", "varchar(191)",
+     "NO"),
+    ("takeover_absorbed_identities", "source_ref", "varchar(191)",
+     "YES"),
+    ("takeover_absorbed_identities", "absorbed_amount", "bigint", "NO"),
+    ("takeover_absorbed_identities", "status", "varchar(16)", "NO"),
+    ("takeover_absorbed_identities", "active_key", "varchar(255)",
+     "YES"),
+    ("migration_batches", "takeover_boundary_at", "datetime(6)", "YES"),
+    ("migration_batches", "takeover_identity_digest", "varchar(64)",
+     "YES"),
+    ("migration_batches", "takeover_absorbed_total", "bigint", "YES"),
+)
+
+G106_B6_UNIQUES = (
+    ("operation_cases", ("tenant_id", "case_code")),
+    ("parallel_runs", ("exec_right_key",)),
+    ("takeover_absorbed_identities", ("active_key",)),
+)
+
+G106_B6_NAMED_CHECKS = (
+    ("operation_cases", "ck_oc_status"),
+    ("operation_cases", "ck_oc_impact"),
+    ("operation_cases", "ck_oc_type"),
+    ("parallel_runs", "ck_pr_status"),
+    ("takeover_absorbed_identities", "ck_tai_status"),
+)
+
+
+def add_g106_b6_schema(db):
+    """G1-06 B6 migration v32 (module A ownership, build brief
+    section 3.1): operation_cases (spec 11.4), the parallel-run tables
+    (spec 11.3, module B surface), the absorbed-identity registry
+    (B6-C-7) and the takeover watermark columns on migration_batches
+    (module B). Additive only, guarded, no backfill."""
+    for ddl in G106_B6_CUSTOM_DDLS:
+        db.execute(ddl)
+    for column, definition in (
+        ("takeover_boundary_at", "takeover_boundary_at DATETIME(6) NULL"),
+        ("takeover_identity_digest",
+         "takeover_identity_digest VARCHAR(64) NULL"),
+        ("takeover_absorbed_total",
+         "takeover_absorbed_total BIGINT NULL"),
+    ):
+        _g102_add_column(db, "migration_batches", column, definition)
+
+
+def verify_g106_b6_schema(db):
+    """Startup gate for the G1-06 B6 v32 objects."""
+    prefix = "G1-06 B6 migration v32 blocked: "
+    missing = []
+    for table in G106_B6_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B6_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B6_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B6_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
 def add_g106_b5_schema(db):
     """G1-06 B5 migration v31 (module A ownership, build brief
     section 3): the disposition record columns on import_staging_rows
@@ -6454,7 +6696,8 @@ def ensure_rental_schema(db):
                              (28, add_g106_b2_schema),
                              (29, add_g106_b3_schema),
                              (30, add_g106_b4_schema),
-                             (31, add_g106_b5_schema)):
+                             (31, add_g106_b5_schema),
+                             (32, add_g106_b6_schema)):
         if version in applied:
             continue
         if migrate:
@@ -6497,6 +6740,7 @@ def ensure_rental_schema(db):
     verify_g106_b3_schema(db)
     verify_g106_b4_schema(db)
     verify_g106_b5_schema(db)
+    verify_g106_b6_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)

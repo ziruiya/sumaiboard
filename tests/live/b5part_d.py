@@ -578,11 +578,14 @@ check("d_gate_c6_setup: F10 UNVERIFIABLE job posts and raises the guard",
 d_st, d_body = manager.call(
     "GET", f"{G106}/first-month-gate/blocking-items")
 check("d_blocking_port: C-10 query port returns the real guard count "
-      "and operation_cases NOT_LANDED meta (B6 hand-off (ii))",
+      "and the operation_cases LANDED connection (B6 C-10(ii))",
       d_st == 200 and _int(d_body.get("guard_unresolved")) >= 1
-      and d_body.get("operation_cases_status") == "NOT_LANDED"
-      and d_body.get("operation_cases_blocking") is None
-      and _int(d_body.get("total")) >= 1, f"{d_st} {d_body}")
+      and d_body.get("operation_cases_status") == "LANDED"
+      and isinstance(d_body.get("operation_cases_blocking"), int)
+      and _int(d_body.get("total"))
+      == _int(d_body.get("guard_unresolved"))
+      + _int(d_body.get("operation_cases_blocking")),
+      f"{d_st} {d_body}")
 d_st, d_body = d_gate(d_plan2)
 d_conds = d_body.get("conditions") or {}
 check("d_gate_c6_guard: one unresolved guard item closes the gate "

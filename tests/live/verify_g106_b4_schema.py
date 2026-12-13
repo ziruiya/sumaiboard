@@ -8,8 +8,8 @@ CHECKs, the per-account migration cutoff columns on fund_accounts
 migration_batch_items (21.3), the completeness declaration column on
 onboarding_import_jobs (7.6) and the generated opening identity on
 expense_items (cross-batch F5/F7/F8 uniqueness). Also pins the
-product shape after v31: 242 tables and the migration registry
-exactly {1..31}. The expectations below are stated independently of
+product shape after v31: 247 tables and the migration registry
+exactly {1..32}. The expectations below are stated independently of
 the migration code.
 """
 import os
@@ -101,14 +101,14 @@ for table, check_name in CHECKS:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..31}",
-       versions == ",".join(str(i) for i in range(1, 32)), versions)
+expect("migrations registry is exactly {1..32}",
+       versions == ",".join(str(i) for i in range(1, 33)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 242 (236 at v29 + 2 B4 tables)", tables == "242",
+expect("table count is 247 (236 at v29 + 2 B4 tables)", tables == "247",
        tables)
 
 TOTAL = (len(COLUMN_SPECS) + len(UNIQUES) + len(CHECKS) + 2)
