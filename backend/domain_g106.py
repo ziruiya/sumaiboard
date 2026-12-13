@@ -183,6 +183,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 import uuid
 import zipfile
 from datetime import date, datetime, timedelta
@@ -292,6 +293,11 @@ EXECUTION_FINAL_STATES = {"SUCCEEDED", "FAILED", "UNKNOWN"}
 # enforces membership; adding a code anywhere without registering it
 # here fails structurally.
 ERROR_CATALOG = frozenset({
+    # B6 module B self-assigned (parallel runs / cutover, spec 11.3)
+    "E-EXEC-RIGHT", "E-PARALLEL-TRANSITION", "E-TAKEOVER-STATE",
+    "E-TAKEOVER-ROOT", "E-TAKEOVER-IDENTITY", "E-TAKEOVER-KIND",
+    "E-CUTOVER-STATE", "E-CUTOVER-PACKAGE", "E-CUTOVER-HELD",
+    "E-CUTOVER-FUND-DIFF", "E-DECISION-STATE",
     # frozen section 8.2
     "E-VALUE", "E-FORMULA-KEY", "E-RESOURCE", "E-GATE-PLAN",
     "E-CUTOFF", "E-ALLOC-DOUBLE", "E-FUND-EQ", "E-CTRL-TOTAL",
@@ -390,6 +396,62 @@ def _sha256(text):
 
 def _payload_hash(payload):
     return _sha256(_canonical(payload))
+
+
+def _normalize_bank_fact_component(value):
+    """Mechanical normalisation only (spec 11.3 / B6-C-2): Unicode
+    NFKC (full-width -> half-width forms) and removal of every
+    whitespace character. No name-similarity or semantic matching is
+    ever applied."""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value))
+    return "".join(ch for ch in text if not ch.isspace())
+
+
+def canonical_bank_fact_key_detailed(account_ref, txn_date, amount,
+                                     counterparty, bank_ref):
+    """The single shared canonical bank-fact identity (spec 11.3,
+    M-074): derived deterministically from account + transaction
+    date + amount + counterparty + bank transaction reference, as a
+    SHA-256 over the mechanically normalised components. Used by the
+    incremental takeover registration and by the normal bank-import
+    dedupe alike. Returns (key, held_reasons); the key is None when
+    the identity cannot be derived with certainty -- such a fact is
+    HELD and must never be matched by amount alone."""
+    reasons = []
+    account = _normalize_bank_fact_component(account_ref)
+    if not account:
+        reasons.append("account_ref")
+    date_text = str(txn_date)[:10] if txn_date is not None else ""
+    if not date_text:
+        reasons.append("txn_date")
+    amount_int = None
+    if amount is None:
+        reasons.append("amount")
+    else:
+        try:
+            amount_int = int(amount)
+        except (TypeError, ValueError):
+            reasons.append("amount")
+    counterparty_n = _normalize_bank_fact_component(counterparty)
+    if not counterparty_n:
+        reasons.append("counterparty")
+    ref = _normalize_bank_fact_component(bank_ref)
+    if not ref:
+        reasons.append("bank_ref")
+    if reasons:
+        return None, reasons
+    joined = "|".join((account, date_text, str(amount_int),
+                       counterparty_n, ref))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest(), []
+
+
+def canonical_bank_fact_key(account_ref, txn_date, amount, counterparty,
+                            bank_ref):
+    key, _reasons = canonical_bank_fact_key_detailed(
+        account_ref, txn_date, amount, counterparty, bank_ref)
+    return key
 
 
 class _PostingFailure(Exception):
@@ -9183,6 +9245,567 @@ def register_g106_routes(app, connect, require_actor, audit,
             return {"plan_id": plan_id, "version": version,
                     "report_file_id": file_id, "report_hash": digest,
                     **report}
+    # -- B6 module B: parallel runs and formal cutover (spec 11.3) --
+    # The vessel for parallel running, the single execution right
+    # (M-076), the two-track incremental takeover with its waterline
+    # (M-074), cross-plan inheritance, and the CUTOVER hard conditions
+    # (M-075 / M-077). DDL for parallel_runs / parallel_run_decisions /
+    # takeover_absorbed_identities and the migration_batches waterline
+    # columns is owned by migration v32 (module A); this section only
+    # reads and writes those objects.
+    PR_TRANSITIONS = {
+        "PLANNED": {"RUNNING"},
+        "RUNNING": {"COMPARED"},
+        "COMPARED": set(),
+        "DECIDED": set(),
+    }
+
+    def pr_insert(db, table, values):
+        columns = ", ".join(values.keys())
+        placeholders = ", ".join("?" for _ in values)
+        db.execute(
+            f"INSERT INTO {table} (tenant_id, {columns}) "
+            f"VALUES (?, {placeholders})",
+            (TENANT_ID, *values.values()))
+        return db.execute("SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+
+    def pr_get_run(db, run_id, *, lock=False):
+        row = db.execute(
+            "SELECT * FROM parallel_runs WHERE tenant_id=? AND id=?"
+            + (" FOR UPDATE" if lock else ""),
+            (TENANT_ID, run_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "対象データが見つかりません")
+        return row
+
+    def pr_update_run(db, run_id, values):
+        assignments = ", ".join(f"{key}=?" for key in values)
+        db.execute(
+            f"UPDATE parallel_runs SET {assignments}, "
+            "updated_at=UTC_TIMESTAMP(6) WHERE tenant_id=? AND id=?",
+            (*values.values(), TENANT_ID, run_id))
+
+    def pr_absorbed_state(db):
+        """The tenant-wide ACTIVE absorbed identity state. Absorbed
+        uniqueness is plan-independent (spec 21.3 partial unique), so
+        the cumulative state is global: a new plan inherits it."""
+        rows = db.execute(
+            """SELECT identity_kind, identity_key, absorbed_amount
+               FROM takeover_absorbed_identities
+               WHERE tenant_id=? AND status='ACTIVE'
+               ORDER BY identity_key""", (TENANT_ID,)).fetchall()
+        bank_keys = sorted(r["identity_key"] for r in rows
+                           if r["identity_kind"] == "BANK_FACT")
+        return {
+            "identity_count": len(rows),
+            "bank_identity_count": len(bank_keys),
+            "absorbed_total": sum(int(r["absorbed_amount"] or 0)
+                                  for r in rows
+                                  if r["identity_kind"] == "BANK_FACT"),
+            "identity_digest": _sha256("|".join(bank_keys)),
+        }
+
+    def pr_run_batches(db, run_id):
+        return db.execute(
+            """SELECT * FROM migration_batches WHERE tenant_id=?
+               AND batch_code LIKE ? ORDER BY id""",
+            (TENANT_ID, f"TKO-R{run_id}-%")).fetchall()
+
+    def pr_run_held_count(db, run_id):
+        batches = pr_run_batches(db, run_id)
+        if not batches:
+            return 0
+        ids = ", ".join(str(int(b["id"])) for b in batches)
+        return db.execute(
+            f"""SELECT COUNT(*) AS n FROM takeover_absorbed_identities
+                WHERE tenant_id=? AND status='HELD'
+                AND batch_id IN ({ids})""",
+            (TENANT_ID,)).fetchone()["n"]
+
+    @router.post("/parallel-runs/canonical-bank-fact-key",
+                 dependencies=[Depends(g106_read)])
+    def canonical_bank_fact_key_endpoint(payload: dict,
+                                         actor=Depends(require_actor)):
+        values = body_of(payload, ("account_ref", "txn_date", "amount",
+                                   "counterparty", "bank_ref"))
+        key, reasons = canonical_bank_fact_key_detailed(
+            values.get("account_ref"), values.get("txn_date"),
+            values.get("amount"), values.get("counterparty"),
+            values.get("bank_ref"))
+        return {"key": key, "held": key is None, "held_reasons": reasons}
+
+    @router.post("/parallel-runs/bank-import-classify",
+                 dependencies=[Depends(g106_write)])
+    def bank_import_classify(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("facts",), required=("facts",))
+        if not isinstance(values["facts"], list):
+            invalid("facts はリストで指定してください")
+
+        def operation(db):
+            results = []
+            for fact in values["facts"]:
+                if not isinstance(fact, dict):
+                    invalid("facts の要素が正しくありません")
+                key = canonical_bank_fact_key(
+                    fact.get("account_ref"), fact.get("txn_date"),
+                    fact.get("amount"), fact.get("counterparty"),
+                    fact.get("bank_ref"))
+                if key is None:
+                    classification = "HELD"
+                else:
+                    hit = db.execute(
+                        """SELECT 1 FROM takeover_absorbed_identities
+                           WHERE tenant_id=? AND identity_kind='BANK_FACT'
+                           AND identity_key=? AND status='ACTIVE'
+                           LIMIT 1""", (TENANT_ID, key)).fetchone()
+                    classification = ("ABSORBED_EVIDENCE_ONLY" if hit
+                                      else "NEW")
+                results.append({"key": key,
+                                "classification": classification})
+            # Absorbed rows are evidence classification only on the
+            # normal import side: this classification never creates a
+            # cash fact, so regenerations are structurally zero here;
+            # the g103 convert path applies the same rule (see
+            # domain_g103.convert_txn).
+            return {"results": results, "cash_regenerations": 0}
+        return write(operation)
+
+    @router.post("/parallel-runs", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def create_parallel_run(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("plan_id", "target_month"),
+                         required=("plan_id", "target_month"))
+
+        def operation(db):
+            plan = get(db, "onboarding_plans", values["plan_id"])
+            run_id = pr_insert(db, "parallel_runs", {
+                "plan_id": plan["id"],
+                "target_month": str(values["target_month"])[:7],
+                "status": "PLANNED", "holds_execution_right": 0,
+                "created_at": datetime.utcnow(),
+                "updated_at": datetime.utcnow(),
+            })
+            audit106(db, actor, "g106.parallel_run.create",
+                     "parallel_runs", run_id, ref=plan["plan_code"])
+            return present(pr_get_run(db, run_id))
+        return write(operation)
+
+    @router.get("/parallel-runs/{run_id}",
+                dependencies=[Depends(g106_read)])
+    def get_parallel_run(run_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            return present(pr_get_run(db, run_id))
+        return write(operation)
+
+    @router.get("/plans/{plan_id}/parallel-runs",
+                dependencies=[Depends(g106_read)])
+    def list_parallel_runs(plan_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            get(db, "onboarding_plans", plan_id)
+            rows = db.execute(
+                """SELECT * FROM parallel_runs WHERE tenant_id=?
+                   AND plan_id=? ORDER BY id""",
+                (TENANT_ID, plan_id)).fetchall()
+            return [present(row) for row in rows]
+        return write(operation)
+
+    @router.post("/parallel-runs/{run_id}/transition",
+                 dependencies=[Depends(g106_write)])
+    def transition_parallel_run(run_id: int, payload: dict,
+                                actor=Depends(require_actor)):
+        values = body_of(payload, ("to_status", "comparison_summary",
+                                   "diff_items"),
+                         required=("to_status",))
+        target = values["to_status"]
+
+        def operation(db):
+            run = pr_get_run(db, run_id, lock=True)
+            allowed = PR_TRANSITIONS.get(run["status"], set())
+            if target not in allowed:
+                conflict(f"E-PARALLEL-TRANSITION: {run['status']} から "
+                         f"{target} への遷移は許可されていません")
+            updates = {"status": target}
+            if target == "RUNNING":
+                # Single execution right (M-076): the plan row lock
+                # serialises acquisition; the generated-column UNIQUE
+                # on exec_right_key is the database backstop.
+                plan = get(db, "onboarding_plans", run["plan_id"],
+                           lock=True)
+                holder = db.execute(
+                    """SELECT id FROM parallel_runs WHERE tenant_id=?
+                       AND plan_id=? AND holds_execution_right=1
+                       AND id<>? LIMIT 1""",
+                    (TENANT_ID, plan["id"], run_id)).fetchone()
+                if holder is not None:
+                    conflict("E-EXEC-RIGHT: 同一計画で執行権を保持中の "
+                             "並行運行が既にあります"
+                             f"（run {holder['id']}）")
+                updates["holds_execution_right"] = 1
+            if target == "COMPARED":
+                summary = values.get("comparison_summary")
+                if summary is None:
+                    summary = _loads(run["comparison_summary"])
+                if summary is None:
+                    invalid("comparison_summary が必要です")
+                updates["comparison_summary"] = _canonical(summary)
+                if values.get("diff_items") is not None:
+                    updates["diff_items"] = _canonical(values["diff_items"])
+            pr_update_run(db, run_id, updates)
+            audit106(db, actor, "g106.parallel_run.transition",
+                     "parallel_runs", run_id, ref=target)
+            return present(pr_get_run(db, run_id))
+        return write(operation)
+
+    @router.post("/parallel-runs/{run_id}/takeover",
+                 dependencies=[Depends(g106_write)])
+    def takeover_parallel_run(run_id: int, payload: dict,
+                              actor=Depends(require_actor)):
+        values = body_of(payload, ("boundary_at", "facts"),
+                         required=("boundary_at", "facts"))
+        if not isinstance(values["facts"], list) or not values["facts"]:
+            invalid("facts が必要です")
+        boundary_raw = str(values["boundary_at"]).replace("T", " ")
+        try:
+            boundary = datetime.fromisoformat(boundary_raw)
+        except ValueError:
+            invalid("boundary_at が正しくありません")
+
+        def operation(db):
+            run = pr_get_run(db, run_id, lock=True)
+            if run["status"] not in ("RUNNING", "COMPARED"):
+                conflict("E-TAKEOVER-STATE: 接管は RUNNING / COMPARED "
+                         "の並行運行でのみ実行できます")
+            plan = get(db, "onboarding_plans", run["plan_id"])
+            seq = db.execute(
+                """SELECT COUNT(*) AS n FROM migration_batches
+                   WHERE tenant_id=? AND batch_code LIKE ?""",
+                (TENANT_ID, f"TKO-R{run_id}-%")).fetchone()["n"] + 1
+            batch_id = insert(db, actor, "migration_batches", {
+                "batch_code": f"TKO-R{run_id}-{seq}"[:60],
+                "migration_kind": "OPENING_ADJUSTMENT",
+                "source_description":
+                    f"G106 B6 incremental takeover run {run_id}",
+                "cutoff_date": str(plan["cutoff_date"])[:10],
+                "first_open_month": str(plan["first_open_month"])[:10],
+                "status": "POSTED", "posted_by": actor.user_id,
+                "control_totals": _canonical(
+                    {"count": len(values["facts"]), "amount": 0}),
+                "created_actor_type": "MIGRATION",
+            })
+            absorbed, skipped, held = [], [], []
+            for fact in values["facts"]:
+                if not isinstance(fact, dict):
+                    invalid("facts の要素が正しくありません")
+                kind = fact.get("kind")
+                if kind == "BANK_FACT":
+                    key, reasons = canonical_bank_fact_key_detailed(
+                        fact.get("account_ref"), fact.get("txn_date"),
+                        fact.get("amount"), fact.get("counterparty"),
+                        fact.get("bank_ref"))
+                    amount = fact.get("amount")
+                    if key is None:
+                        held_key = "HELD:" + _payload_hash(
+                            {k: fact.get(k) for k in (
+                                "account_ref", "txn_date", "amount",
+                                "counterparty", "bank_ref")})
+                        pr_insert(db, "takeover_absorbed_identities", {
+                            "batch_id": batch_id,
+                            "identity_kind": "BANK_FACT",
+                            "identity_key": held_key,
+                            "source_ref": fact.get("bank_ref"),
+                            "absorbed_amount": int(amount or 0),
+                            "status": "HELD",
+                            "created_at": datetime.utcnow(),
+                            "updated_at": datetime.utcnow(),
+                        })
+                        held.append({"identity_key": held_key,
+                                     "held_reasons": reasons})
+                        continue
+                    existing = db.execute(
+                        """SELECT id FROM takeover_absorbed_identities
+                           WHERE tenant_id=? AND identity_kind='BANK_FACT'
+                           AND identity_key=? AND status='ACTIVE'
+                           LIMIT 1""", (TENANT_ID, key)).fetchone()
+                    if existing is not None:
+                        # Already absorbed (this or any other plan):
+                        # evidence classification only, never a new
+                        # fact (M-074 anti-duplication boundary).
+                        skipped.append({"identity_key": key,
+                                        "classification":
+                                            "EVIDENCE_ONLY"})
+                        continue
+                    root_key = fact.get("root_identity_key")
+                    root = db.execute(
+                        """SELECT * FROM migration_batch_items
+                           WHERE tenant_id=? AND source_identity_key=?
+                           AND item_role='ROOT' LIMIT 1""",
+                        (TENANT_ID, root_key)).fetchone() \
+                        if root_key else None
+                    if root is None:
+                        invalid("E-TAKEOVER-ROOT: 原 F1 根が見つかりません"
+                                f"（{root_key}）")
+                    pr_insert(db, "takeover_absorbed_identities", {
+                        "batch_id": batch_id,
+                        "identity_kind": "BANK_FACT",
+                        "identity_key": key,
+                        "source_ref": fact.get("bank_ref"),
+                        "absorbed_amount": int(amount),
+                        "status": "ACTIVE",
+                        "created_at": datetime.utcnow(),
+                        "updated_at": datetime.utcnow(),
+                    })
+                    # Land against the ORIGINAL F1 root as an
+                    # OPENING_ADJUSTMENT item in this batch, in the
+                    # frozen CORRECTION item form (root_identity_key
+                    # stays NULL): the original fact is taken over,
+                    # never counted as a new period occurrence. The
+                    # identity registration above and this landing
+                    # share one atomic commit boundary (this
+                    # transaction).
+                    corr_seq = db.execute(
+                        """SELECT COALESCE(MAX(correction_seq), 0) AS s
+                           FROM migration_batch_items
+                           WHERE tenant_id=? AND root_item_id=?""",
+                        (TENANT_ID, root["id"])).fetchone()["s"] + 1
+                    item_values = {k: root[k] for k in (
+                        "source_system", "source_namespace",
+                        "source_record_key", "object_category")}
+                    item_values.update({
+                        "batch_id": batch_id,
+                        "item_role": "CORRECTION",
+                        "root_item_id": root["id"],
+                        "correction_seq": corr_seq,
+                        "result": "POSTED",
+                        "source_identity_key":
+                            f"{root_key}:TAKEOVER:{batch_id}:{key[:12]}",
+                        "source_amount": int(amount),
+                        "posted_amount": int(amount),
+                        "source_payload": _canonical({
+                            "takeover": True,
+                            "canonical_bank_fact_key": key,
+                            "parallel_run_id": run_id}),
+                        "source_payload_hash": _payload_hash(
+                            {"canonical_bank_fact_key": key}),
+                        "created_actor_type": "MIGRATION",
+                    })
+                    insert(db, actor, "migration_batch_items",
+                           item_values)
+                    absorbed.append({"kind": kind, "identity_key": key,
+                                     "amount": int(amount)})
+                elif kind in ("MASTER_SOURCE", "OBLIGATION"):
+                    if kind == "MASTER_SOURCE":
+                        identity_key = fact.get("source_identity_key")
+                        amount = 0
+                    else:
+                        identity_key = fact.get("obligation_identity")
+                        amount = int(fact.get("amount") or 0)
+                    if not identity_key:
+                        invalid(f"E-TAKEOVER-IDENTITY: {kind} の身份が"
+                                "必要です")
+                    existing = db.execute(
+                        """SELECT id FROM takeover_absorbed_identities
+                           WHERE tenant_id=? AND identity_kind=?
+                           AND identity_key=? AND status='ACTIVE'
+                           LIMIT 1""",
+                        (TENANT_ID, kind, identity_key)).fetchone()
+                    if existing is not None:
+                        skipped.append({"identity_key": identity_key,
+                                        "classification":
+                                            "EVIDENCE_ONLY"})
+                        continue
+                    pr_insert(db, "takeover_absorbed_identities", {
+                        "batch_id": batch_id,
+                        "identity_kind": kind,
+                        "identity_key": identity_key,
+                        "source_ref": identity_key,
+                        "absorbed_amount": amount,
+                        "status": "ACTIVE",
+                        "created_at": datetime.utcnow(),
+                        "updated_at": datetime.utcnow(),
+                    })
+                    absorbed.append({"kind": kind,
+                                     "identity_key": identity_key,
+                                     "amount": amount})
+                else:
+                    invalid(f"E-TAKEOVER-KIND: kind {kind} は未対応です")
+            state = pr_absorbed_state(db)
+            db.execute(
+                """UPDATE migration_batches
+                   SET takeover_boundary_at=?,
+                       takeover_identity_digest=?,
+                       takeover_absorbed_total=?
+                   WHERE tenant_id=? AND id=?""",
+                (boundary, state["identity_digest"],
+                 state["absorbed_total"], TENANT_ID, batch_id))
+            audit106(db, actor, "g106.parallel_run.takeover",
+                     "parallel_runs", run_id,
+                     ref=f"batch={batch_id} absorbed={len(absorbed)} "
+                         f"skipped={len(skipped)} held={len(held)}")
+            return {"batch_id": batch_id, "absorbed": absorbed,
+                    "skipped": skipped, "held": held,
+                    "waterline": {
+                        "boundary_at": boundary.isoformat(),
+                        "identity_digest": state["identity_digest"],
+                        "absorbed_total": state["absorbed_total"]}}
+        return write(operation)
+
+    @router.get("/parallel-runs/{run_id}/takeover-state",
+                dependencies=[Depends(g106_read)])
+    def get_takeover_state(run_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            pr_get_run(db, run_id)
+            state = pr_absorbed_state(db)
+            batches = pr_run_batches(db, run_id)
+            latest = None
+            for batch in batches:
+                if batch["takeover_boundary_at"] is not None:
+                    latest = batch["takeover_boundary_at"]
+            state.update({
+                "run_id": run_id,
+                "latest_boundary_at":
+                    latest.isoformat() if latest is not None else None,
+                "held_count": pr_run_held_count(db, run_id),
+                "batches": [present(b) for b in batches],
+            })
+            return state
+        return write(operation)
+
+    @router.get("/parallel-runs/{run_id}/decisions",
+                dependencies=[Depends(g106_read)])
+    def list_parallel_decisions(run_id: int,
+                                actor=Depends(require_actor)):
+        def operation(db):
+            pr_get_run(db, run_id)
+            rows = db.execute(
+                """SELECT * FROM parallel_run_decisions
+                   WHERE tenant_id=? AND parallel_run_id=?
+                   ORDER BY id""", (TENANT_ID, run_id)).fetchall()
+            return [present(row) for row in rows]
+        return write(operation)
+
+    @router.post("/parallel-runs/{run_id}/decisions",
+                 dependencies=[Depends(executive)])
+    def decide_parallel_run(run_id: int, payload: dict,
+                            actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "decision", "effective_date", "old_side_total",
+            "difference_label", "qualification_snapshot",
+            "comparison_ref", "note"),
+            required=("decision",))
+        decision = values["decision"]
+        if decision not in ("CUTOVER", "EXTEND", "ABORT"):
+            invalid("decision が正しくありません")
+
+        def operation(db):
+            run = pr_get_run(db, run_id, lock=True)
+            now = datetime.utcnow()
+            base = {
+                "parallel_run_id": run_id, "decision": decision,
+                "decided_by": actor.user_id, "decided_at": now,
+                "effective_date": values.get("effective_date"),
+                "note": values.get("note"),
+                "created_at": now,
+            }
+            if decision == "EXTEND":
+                if run["status"] == "DECIDED":
+                    conflict("E-DECISION-STATE: DECIDED の並行運行は"
+                             "延長できません")
+                decision_id = pr_insert(db, "parallel_run_decisions",
+                                        base)
+                audit106(db, actor, "g106.parallel_run.decision",
+                         "parallel_runs", run_id, ref="EXTEND")
+                return present(db.execute(
+                    """SELECT * FROM parallel_run_decisions
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, decision_id)).fetchone())
+            if decision == "ABORT":
+                # M-077: decisions are appended, never overwritten.
+                # Landed takeover facts are KEPT (they are real
+                # absorbed facts, not shadow results); abandoning a
+                # takeover goes only through the formal section 9.6
+                # reversal path. The execution right is released.
+                decision_id = pr_insert(db, "parallel_run_decisions",
+                                        base)
+                pr_update_run(db, run_id, {
+                    "status": "DECIDED", "decision": "ABORT",
+                    "decided_by": actor.user_id, "decided_at": now,
+                    "holds_execution_right": 0})
+                audit106(db, actor, "g106.parallel_run.decision",
+                         "parallel_runs", run_id, ref="ABORT")
+                return present(db.execute(
+                    """SELECT * FROM parallel_run_decisions
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, decision_id)).fetchone())
+            # CUTOVER (M-075 hard conditions, C-B6-8 approval package
+            # bound to the decision record).
+            if run["status"] != "COMPARED":
+                conflict("E-CUTOVER-STATE: CUTOVER は COMPARED の"
+                         "並行運行でのみ成立します")
+            qualification = values.get("qualification_snapshot")
+            comparison_ref = values.get("comparison_ref")
+            if comparison_ref is None and run["comparison_summary"]:
+                comparison_ref = {
+                    "comparison_summary":
+                        _loads(run["comparison_summary"])}
+            if not isinstance(qualification, dict) or not qualification:
+                conflict("E-CUTOVER-PACKAGE: 資格確認スナップショットが"
+                         "承認包に含まれていません")
+            if comparison_ref is None:
+                conflict("E-CUTOVER-PACKAGE: 対照結果が承認包に含まれて"
+                         "いません")
+            if values.get("old_side_total") is None:
+                invalid("old_side_total が必要です")
+            if pr_run_held_count(db, run_id) > 0:
+                conflict("E-CUTOVER-HELD: 規範銀行事実身份を導出できない"
+                         "HELD 事実を含む範囲では CUTOVER できません")
+            state = pr_absorbed_state(db)
+            absorbed_total = state["absorbed_total"]
+            fund_difference = (int(values["old_side_total"])
+                               - absorbed_total)
+            # Judged by the nature of the amount, never by a label:
+            # a fund difference relabelled as a calibre difference
+            # (difference_label) is still a fund difference (M-075).
+            if fund_difference != 0:
+                conflict("E-CUTOVER-FUND-DIFF: 資金差異が零ではありま"
+                         f"せん（旧側 {int(values['old_side_total'])} "
+                         f"- 吸収済 {absorbed_total} = "
+                         f"{fund_difference}）")
+            batches = [b for b in pr_run_batches(db, run_id)
+                       if b["takeover_boundary_at"] is not None]
+            if not batches:
+                conflict("E-CUTOVER-PACKAGE: 最終処理境界を結bindする"
+                         "接管水位がありません")
+            boundary_value = max(b["takeover_boundary_at"]
+                                 for b in batches)
+            reconciliation_hash = _sha256(_canonical({
+                "parallel_run_id": run_id,
+                "old_side_total": int(values["old_side_total"]),
+                "absorbed_total": absorbed_total,
+                "fund_difference": 0,
+                "identity_digest": state["identity_digest"],
+                "boundary_value": str(boundary_value),
+            }))
+            base.update({
+                "boundary_value": boundary_value,
+                "reconciliation_hash": reconciliation_hash,
+                "qualification_snapshot": _canonical(qualification),
+                "comparison_ref": _canonical(comparison_ref),
+            })
+            decision_id = pr_insert(db, "parallel_run_decisions", base)
+            # CUTOVER completes the parallel run (M-076: the right
+            # is released on ABORT or on completion); the formal
+            # execution authority opens at the effective date.
+            pr_update_run(db, run_id, {
+                "status": "DECIDED", "decision": "CUTOVER",
+                "decided_by": actor.user_id, "decided_at": now,
+                "holds_execution_right": 0,
+                "cutover_effective_date": values.get("effective_date")})
+            audit106(db, actor, "g106.parallel_run.decision",
+                     "parallel_runs", run_id, ref="CUTOVER")
+            return present(db.execute(
+                """SELECT * FROM parallel_run_decisions
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, decision_id)).fetchone())
         return write(operation)
 
     app.include_router(router)

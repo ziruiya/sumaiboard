@@ -4261,7 +4261,34 @@ def register_g103_routes(app, connect, require_actor, audit,
                                       continuation=True):
                 blocked(["銀行取引は既に別の現金事実に消費されて"
                          "います（統一資金身份主張・M-40）"])
-            evidence_only = False
+            # B6 module B (spec 11.3, M-074): a bank fact already
+            # absorbed by an incremental takeover is evidence-only on
+            # the normal import side -- it must never regenerate a
+            # cash fact. The canonical bank-fact identity is the
+            # single shared function in domain_g106 (same function,
+            # same normalisation rules as the takeover side). The
+            # check is additive and fail-open only when the takeover
+            # table does not exist yet (pre-B6 schema).
+            absorbed_evidence_only = False
+            try:
+                from backend import domain_g106 as _g106_b6
+                _fact_key = _g106_b6.canonical_bank_fact_key(
+                    account.get("bank_account_number"),
+                    txn["transaction_date"], int(txn["amount"]),
+                    txn["counterparty_name"],
+                    txn["bank_transaction_ref"])
+                if _fact_key is not None:
+                    _hit = db.execute(
+                        """SELECT 1 FROM takeover_absorbed_identities
+                           WHERE tenant_id=?
+                             AND identity_kind='BANK_FACT'
+                             AND identity_key=? AND status='ACTIVE'
+                           LIMIT 1""",
+                        (TENANT_ID, _fact_key)).fetchone()
+                    absorbed_evidence_only = _hit is not None
+            except Exception:  # noqa: BLE001 - pre-B6 schema / no key
+                absorbed_evidence_only = False
+            evidence_only = absorbed_evidence_only
             if cutoff is not None and txn["transaction_date"] <= cutoff:
                 # M-21 (RW-3): evidence-only treatment requires a
                 # VERIFIED opening fact (real identity: amount and
