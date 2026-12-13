@@ -347,6 +347,8 @@ ERROR_CATALOG = frozenset({
     "E-RECOVERY-QUALIFICATION", "E-RECOVERY-STATE", "E-REVERSAL-APPROVER",
     "E-REVERSAL-DEPENDENCY", "E-REVERSAL-STATE", "E-REVOCATION-APPROVER",
     "E-REVOCATION-REFERENCED", "E-REVOKED-ENTITY", "E-UNRESOLVED",
+    # B6 module C additions (section 11.2 shadow calculation)
+    "E-SHADOW-TABLE", "E-SHADOW-ENGINE", "E-SHADOW-LEAK",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -7759,6 +7761,133 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "conditions": {name: {"ok": ok, "detail": detail}
                                for name, (ok, detail) in conditions.items()},
                 "blocking": blocking, "suspended": suspended}
+
+
+    # -- B6 module C: section 11.2 shadow calculation -----------------
+    # The trial computation itself is the frozen 03 mechanism
+    # (domain_g103.compute_settlement103 / compute_fee_f -- pure
+    # functions that persist nothing), reached through the handle the
+    # g103 register publishes on app.state. This side ONLY stores the
+    # outcome in parallel_run_results; no formal ledger row or formal
+    # business root (settlement / allocation / charge fact) is ever
+    # created here, and the stored result is marked as a trial without
+    # audit attribution (M-072).
+    SHADOW_ENTITY_TABLES = ("owner_settlements", "settlement_lines",
+                            "remittance_obligations",
+                            "payment_allocations", "rent_charges",
+                            "management_fee_accruals")
+
+    def shadow_entity_counts(db):
+        return {table: db.execute(
+            f"SELECT COUNT(*) AS n FROM {table} WHERE tenant_id=?",
+            (TENANT_ID,)).fetchone()["n"]
+            for table in SHADOW_ENTITY_TABLES}
+
+    @router.post("/parallel-runs/{run_id}/shadow-calculations",
+                 status_code=201, dependencies=[Depends(g106_write)])
+    def create_shadow_calculation(run_id: int, payload: dict,
+                                  actor=Depends(require_actor)):
+        values = body_of(payload, ("management_contract_id", "calc_kind",
+                                   "target_month"),
+                         required=("management_contract_id", "calc_kind"))
+        calc_kind = values["calc_kind"]
+        if calc_kind not in ("SETTLEMENT", "FEE"):
+            invalid("calc_kind must be SETTLEMENT or FEE")
+        if not _is_int(values["management_contract_id"]):
+            invalid("management_contract_id must be an integer")
+
+        def operation(db):
+            if not d_table_columns(db, "parallel_run_results"):
+                conflict("E-SHADOW-TABLE: parallel_run_results is not "
+                         "landed yet (migration v32)")
+            run = db.execute(
+                """SELECT * FROM parallel_runs WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, run_id)).fetchone()
+            if run is None:
+                raise HTTPException(404, "parallel run not found")
+            month_text = str(values.get("target_month")
+                             or run["target_month"])[:7]
+            try:
+                month = datetime.strptime(
+                    month_text + "-01", "%Y-%m-%d").date()
+            except ValueError:
+                invalid("target_month must be a YYYY-MM month")
+            registry = getattr(app.state, "g103_trial_calculation", None)
+            if not registry:
+                conflict("E-SHADOW-ENGINE: the 03 trial-calculation "
+                         "engine is not registered")
+            before = shadow_entity_counts(db)
+            if calc_kind == "SETTLEMENT":
+                computed = registry["compute_settlement103"](
+                    db, int(values["management_contract_id"]), month)
+                snapshot_ref = computed["snapshot"]
+                result_payload = {
+                    "shadow": True, "result_kind": "SHADOW",
+                    "audit_attribution": None,
+                    "note": "試算（影子計算）：正式台帳・正式業務根"
+                            "ではありません",
+                    "calc_kind": "SETTLEMENT",
+                    "management_contract_id":
+                        int(values["management_contract_id"]),
+                    "target_month": month_text,
+                    "lines": computed["lines"],
+                    "totals": computed["totals"]}
+            else:
+                fee_result, fee_error = registry["compute_fee_f"](
+                    db, int(values["management_contract_id"]), month)
+                if fee_error:
+                    invalid(fee_error)
+                snapshot_ref = {"fee_basis_detail":
+                                fee_result.get("basis_detail")}
+                result_payload = {
+                    "shadow": True, "result_kind": "SHADOW",
+                    "audit_attribution": None,
+                    "note": "試算（影子計算）：正式台帳・正式業務根"
+                            "ではありません",
+                    "calc_kind": "FEE",
+                    "management_contract_id":
+                        int(values["management_contract_id"]),
+                    "target_month": month_text,
+                    "fee": {k: v for k, v in fee_result.items()
+                            if k != "basis_detail"}}
+            if shadow_entity_counts(db) != before:
+                conflict("E-SHADOW-LEAK: the trial calculation "
+                         "created a formal business root")
+            cursor = db.execute(
+                """INSERT INTO parallel_run_results
+                   (tenant_id, parallel_run_id, target_month, calc_kind,
+                    input_snapshot_ref, result_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6))""",
+                (TENANT_ID, run_id, month_text, calc_kind,
+                 json.dumps(snapshot_ref, ensure_ascii=False,
+                            default=str),
+                 json.dumps(result_payload, ensure_ascii=False,
+                            default=str)))
+            return {"id": int(cursor.lastrowid),
+                    "parallel_run_id": run_id,
+                    "target_month": month_text, "calc_kind": calc_kind,
+                    "shadow": True}
+        return write(operation)
+
+    @router.get("/parallel-runs/{run_id}/shadow-results",
+                dependencies=[Depends(g106_read)])
+    def list_shadow_results(run_id: int):
+        def operation(db):
+            if not d_table_columns(db, "parallel_run_results"):
+                conflict("E-SHADOW-TABLE: parallel_run_results is not "
+                         "landed yet (migration v32)")
+            rows = db.execute(
+                """SELECT * FROM parallel_run_results
+                   WHERE tenant_id=? AND parallel_run_id=?
+                   ORDER BY id""", (TENANT_ID, run_id)).fetchall()
+            return [{"id": int(r["id"]),
+                     "parallel_run_id": int(r["parallel_run_id"]),
+                     "target_month": r["target_month"],
+                     "calc_kind": r["calc_kind"],
+                     "input_snapshot_ref": _loads(r["input_snapshot_ref"]),
+                     "result": _loads(r["result_json"]),
+                     "created_at": str(r["created_at"])} for r in rows]
+        return write(operation)
 
     @router.post("/jobs/{job_id}/control-snapshots", dependencies=[Depends(g106_write)])
     def create_control_snapshot(job_id: int, payload: dict, actor=Depends(require_actor)):
