@@ -10938,8 +10938,39 @@ def register_g106_routes(app, connect, require_actor, audit,
                    AND fact_key=? ORDER BY correction_seq, id
                    FOR UPDATE""",
                 (TENANT_ID, fact_key)).fetchall()
+            keyed = db.execute(
+                """SELECT * FROM journal_lines WHERE tenant_id=?
+                   AND correction_event_key=?""",
+                (TENANT_ID, event_key)).fetchall()
+            for keyed_row in keyed:
+                if keyed_row["fact_key"] != fact_key:
+                    conflict("E-JOURNAL-CORRECTION: "
+                             "correction_event_key が別の対象行で"
+                             "使用されています（競合）")
             for row in chain:
                 if row["correction_event_key"] == event_key:
+                    # B9-C-2(b) / F-B7-4: idempotent replay is only
+                    # for the SAME content. A retry whose amount,
+                    # rule_id or rule_version differs from the
+                    # recorded correction is a key-reuse conflict:
+                    # refuse it and create no rows on either side.
+                    if values.get("amount") is not None and \
+                            int(values["amount"]) != int(row["amount"]):
+                        conflict("E-JOURNAL-CORRECTION: "
+                                 "correction_event_key が異なる金額で"
+                                 "再利用されています（競合）")
+                    if values.get("rule_id") is not None and \
+                            int(values["rule_id"]) != int(row["rule_id"]):
+                        conflict("E-JOURNAL-CORRECTION: "
+                                 "correction_event_key が異なる rule_id "
+                                 "で再利用されています（競合）")
+                    if values.get("rule_version") is not None and \
+                            int(values["rule_version"]) != \
+                            int(row["rule_version"]):
+                        conflict("E-JOURNAL-CORRECTION: "
+                                 "correction_event_key が異なる "
+                                 "rule_version で再利用されています"
+                                 "（競合）")
                     seq = int(row["correction_seq"])
                     root_canonical = row["canonical_fact_key"].rsplit(
                         f":COR:{seq}", 1)[0]
