@@ -375,6 +375,11 @@ ERROR_CATALOG = frozenset({
     "E-EXPORT-DOWNLOADER", "E-EXPORT-STEPUP", "E-EXPORT-EXPIRED",
     "E-EXPORT-QUALIFICATION", "E-EXPORT-INTEGRITY",
     "E-EXPORT-FILE-INTEGRITY",
+    # B8 module C additions (section 16 manual / tickets / notices)
+    "E-MANUAL-VERSION", "E-MANUAL-PATH", "E-TICKET-INPUT",
+    "E-TICKET-REF", "E-TICKET-TRANSITION", "E-TICKET-STATE",
+    "E-NOTICE-INPUT", "E-NOTICE-SIGNATURE", "E-NOTICE-SCOPE",
+    "E-NOTICE-CHAIN", "E-NOTICE-KEY",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -12451,6 +12456,545 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "customer_confirmation": confirmation})
         return write(operation)
 
+
+    # ================================================================
+    # B8 module C (spec 16): bundled manual distribution, support
+    # tickets, incident notices. The manual's canonical copy is the
+    # static document set under docs/manual/ in this repository
+    # (version directories + CURRENT pointer); the online endpoints
+    # below are a replica distribution of that bundled copy and serve
+    # its bytes unchanged. Support tickets keep the customer-visible
+    # surface strictly separate from internal_note. Vendor incident
+    # notices arrive only as signed packages; the Ed25519 public key
+    # is read from the VENDOR_NOTICE_PUBLIC_KEY environment variable
+    # and no signing key exists anywhere in the application.
+    # ================================================================
+    import base64 as _b8c_b64
+    import os as _b8c_os
+
+    _B8C_MANUAL_ROOT = _b8c_os.path.join(
+        _b8c_os.path.dirname(_b8c_os.path.dirname(
+            _b8c_os.path.abspath(__file__))), "docs", "manual")
+    _B8C_TICKET_TRANSITIONS = {
+        "OPEN": {"IN_PROGRESS"},
+        "IN_PROGRESS": {"ANSWERED"},
+        "ANSWERED": {"CLOSED", "IN_PROGRESS"},
+        "CLOSED": {"REOPENED"},
+        "REOPENED": {"IN_PROGRESS"},
+    }
+    _B8C_TICKET_CATEGORIES = {
+        "OPERATION", "DATA", "INCIDENT", "CONTRACT", "BILLING"}
+    _B8C_REF_TABLES = {
+        "JOB": ("onboarding_import_jobs", "job_code"),
+        "PLAN": ("onboarding_plans", "plan_code"),
+        "BATCH": ("migration_batches", "batch_code"),
+        "CONTRACT": ("management_contracts", "contract_code"),
+    }
+    _B8C_NOTICE_FIELDS = (
+        "notice_key", "title", "body", "severity", "status",
+        "effective_from", "effective_to", "visible_scope",
+        "visible_tenants")
+    _B8C_SEVERITIES = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
+    _B8C_NOTICE_STATUSES = {"OPEN", "UPDATE", "RESOLVED", "CANCELLED"}
+
+    def _b8c_manual_versions():
+        versions = []
+        if _b8c_os.path.isdir(_B8C_MANUAL_ROOT):
+            for name in sorted(_b8c_os.listdir(_B8C_MANUAL_ROOT)):
+                if name.startswith("v") and _b8c_os.path.isdir(
+                        _b8c_os.path.join(_B8C_MANUAL_ROOT, name)):
+                    versions.append(name)
+        return versions
+
+    def _b8c_manual_current():
+        pointer = _b8c_os.path.join(_B8C_MANUAL_ROOT, "CURRENT")
+        try:
+            with open(pointer, encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError:
+            return None
+
+    @router.get("/manual", dependencies=[Depends(g106_read)])
+    def b8c_manual_index(actor=Depends(require_actor)):
+        return {"current_version": _b8c_manual_current(),
+                "versions": _b8c_manual_versions()}
+
+    @router.get("/manual/content", dependencies=[Depends(g106_read)])
+    def b8c_manual_content(version: str, name: str,
+                           actor=Depends(require_actor)):
+        if version not in _b8c_manual_versions():
+            raise HTTPException(404, "E-MANUAL-VERSION: 指定された版の"
+                                "手冊がありません")
+        if (not name or name in (".", "..") or "/" in name
+                or "\\" in name or ".." in name
+                or not name.endswith(".md")):
+            invalid("E-MANUAL-PATH: 手冊ファイル名が正しくありません")
+        target = _b8c_os.path.join(_B8C_MANUAL_ROOT, version, name)
+        if not _b8c_os.path.isfile(target):
+            raise HTTPException(404, "E-MANUAL-PATH: 指定された手冊"
+                                "ファイルがありません")
+        with open(target, "rb") as handle:
+            raw = handle.read()
+        return {"version": version, "name": name,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "content": raw.decode("utf-8")}
+
+    # -- support tickets ---------------------------------------------
+    def _b8c_ticket_or_404(db, ticket_id, *, lock=False):
+        row = db.execute(
+            "SELECT * FROM support_tickets WHERE tenant_id=? AND id=?"
+            + (" FOR UPDATE" if lock else ""), (TENANT_ID, ticket_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "対象データが見つかりません")
+        return row
+
+    def _b8c_verify_refs(db, refs):
+        if refs is None:
+            return []
+        if not isinstance(refs, list):
+            invalid("E-TICKET-REF: related_refs は配列で指定してください")
+        verified = []
+        for ref in refs:
+            if not isinstance(ref, dict):
+                invalid("E-TICKET-REF: related_refs の形式が不正です")
+            ref_type = ref.get("ref_type")
+            ref_id = ref.get("ref_id")
+            if ref_type not in _B8C_REF_TABLES or not _is_int(ref_id):
+                invalid("E-TICKET-REF: 参照種別または参照 ID が不正です")
+            table, label_col = _B8C_REF_TABLES[ref_type]
+            row = db.execute(
+                f"SELECT id, {label_col} AS label FROM {table} "
+                "WHERE tenant_id=? AND id=?", (TENANT_ID, ref_id),
+            ).fetchone()
+            if row is None:
+                invalid(f"E-TICKET-REF: 参照先 {ref_type}#{ref_id} が"
+                        "実在しません")
+            verified.append({"ref_type": ref_type, "ref_id": ref_id,
+                             "exists": True,
+                             "label": row["label"]})
+        return verified
+
+    def _b8c_ticket_present(db, row, *, internal):
+        out = present(row)
+        out["related_refs"] = _loads(row["related_refs"]) or []
+        replies = db.execute(
+            """SELECT * FROM support_ticket_replies
+               WHERE tenant_id=? AND ticket_id=? ORDER BY id""",
+            (TENANT_ID, row["id"])).fetchall()
+        out["replies"] = [present(r) for r in replies]
+        if not internal:
+            out.pop("internal_note", None)
+        return out
+
+    @router.post("/support-tickets", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def b8c_create_ticket(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "ticket_code", "category", "title", "body", "related_refs",
+            "customer_visibility", "assignee", "internal_note"),
+            required=("ticket_code", "category", "title", "body"))
+        _check_str(values["ticket_code"], "ticket_code", 32)
+        _check_str(values["title"], "title", 200)
+        if values["category"] not in _B8C_TICKET_CATEGORIES:
+            invalid("E-TICKET-INPUT: category が不正です")
+        visibility = values.get("customer_visibility") or "ALL"
+        if visibility not in ("ALL", "META_ONLY"):
+            invalid("E-TICKET-INPUT: customer_visibility が不正です")
+        if not isinstance(values["body"], str) or not values["body"]:
+            invalid("E-TICKET-INPUT: body が不正です")
+
+        def operation(db):
+            verified = _b8c_verify_refs(db, values.get("related_refs"))
+            assignee = values.get("assignee")
+            if assignee is not None:
+                if not _is_int(assignee) or db.execute(
+                        "SELECT id FROM users WHERE id=?",
+                        (assignee,)).fetchone() is None:
+                    invalid("E-TICKET-INPUT: assignee が実在しません")
+            db.execute(
+                """INSERT INTO support_tickets
+                   (tenant_id, ticket_code, category, title, body,
+                    related_refs, status, assignee, customer_visibility,
+                    internal_note, created_by, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(),
+                           UTC_TIMESTAMP())""",
+                (TENANT_ID, values["ticket_code"], values["category"],
+                 values["title"], values["body"], _canonical(verified),
+                 "OPEN", assignee, visibility,
+                 values.get("internal_note"), actor.user_id))
+            ticket_id = db.execute(
+                "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+            audit106(db, actor, "g106.support_ticket.create",
+                     "support_tickets", ticket_id,
+                     ref=values["ticket_code"])
+            return _b8c_ticket_present(
+                db, _b8c_ticket_or_404(db, ticket_id), internal=True)
+        return write(operation)
+
+    @router.get("/support-tickets/unassigned",
+                dependencies=[Depends(g106_read)])
+    def b8c_unassigned_tickets(actor=Depends(require_actor)):
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM support_tickets WHERE tenant_id=?
+                   AND assignee IS NULL
+                   AND status IN ('OPEN','IN_PROGRESS','ANSWERED',
+                                  'REOPENED')
+                   ORDER BY id""", (TENANT_ID,)).fetchall()
+            return [_b8c_ticket_present(db, r, internal=True)
+                    for r in rows]
+        return write(operation)
+
+    @router.get("/support-tickets/{ticket_id}",
+                dependencies=[Depends(g106_read)])
+    def b8c_get_ticket(ticket_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            return _b8c_ticket_present(
+                db, _b8c_ticket_or_404(db, ticket_id), internal=True)
+        return write(operation)
+
+    @router.get("/support-tickets/{ticket_id}/customer",
+                dependencies=[Depends(g106_read)])
+    def b8c_get_ticket_customer(ticket_id: int,
+                                actor=Depends(require_actor)):
+        def operation(db):
+            row = _b8c_ticket_or_404(db, ticket_id)
+            if row["customer_visibility"] == "META_ONLY":
+                return {"id": row["id"],
+                        "ticket_code": row["ticket_code"],
+                        "category": row["category"],
+                        "title": row["title"],
+                        "status": row["status"],
+                        "customer_visibility": "META_ONLY",
+                        "related_refs":
+                            _loads(row["related_refs"]) or [],
+                        "replies": []}
+            return _b8c_ticket_present(db, row, internal=False)
+        return write(operation)
+
+    @router.post("/support-tickets/{ticket_id}/assign",
+                 dependencies=[Depends(executive)])
+    def b8c_assign_ticket(ticket_id: int, payload: dict,
+                          actor=Depends(require_actor)):
+        values = body_of(payload, ("assignee",), required=("assignee",))
+
+        def operation(db):
+            row = _b8c_ticket_or_404(db, ticket_id, lock=True)
+            assignee = values["assignee"]
+            if not _is_int(assignee) or db.execute(
+                    "SELECT id FROM users WHERE id=?",
+                    (assignee,)).fetchone() is None:
+                invalid("E-TICKET-INPUT: assignee が実在しません")
+            db.execute(
+                """UPDATE support_tickets SET assignee=?,
+                   updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (assignee, TENANT_ID, ticket_id))
+            audit106(db, actor, "g106.support_ticket.assign",
+                     "support_tickets", ticket_id, ref=str(assignee))
+            return _b8c_ticket_present(
+                db, _b8c_ticket_or_404(db, ticket_id), internal=True)
+        return write(operation)
+
+    @router.post("/support-tickets/{ticket_id}/transition",
+                 dependencies=[Depends(g106_write)])
+    def b8c_transition_ticket(ticket_id: int, payload: dict,
+                              actor=Depends(require_actor)):
+        values = body_of(payload, ("to_status",), required=("to_status",))
+
+        def operation(db):
+            row = _b8c_ticket_or_404(db, ticket_id, lock=True)
+            target = values["to_status"]
+            allowed = _B8C_TICKET_TRANSITIONS.get(row["status"], set())
+            if target not in allowed:
+                conflict(f"E-TICKET-TRANSITION: {row['status']} から "
+                         f"{target} への遷移は許可されていません")
+            db.execute(
+                """UPDATE support_tickets SET status=?,
+                   updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (target, TENANT_ID, ticket_id))
+            audit106(db, actor, "g106.support_ticket.transition",
+                     "support_tickets", ticket_id,
+                     ref=f"{row['status']}->{target}")
+            return _b8c_ticket_present(
+                db, _b8c_ticket_or_404(db, ticket_id), internal=True)
+        return write(operation)
+
+    @router.post("/support-tickets/{ticket_id}/internal-note",
+                 dependencies=[Depends(executive)])
+    def b8c_ticket_internal_note(ticket_id: int, payload: dict,
+                                 actor=Depends(require_actor)):
+        values = body_of(payload, ("internal_note",),
+                         required=("internal_note",))
+
+        def operation(db):
+            _b8c_ticket_or_404(db, ticket_id, lock=True)
+            db.execute(
+                """UPDATE support_tickets SET internal_note=?,
+                   updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (values["internal_note"], TENANT_ID, ticket_id))
+            audit106(db, actor, "g106.support_ticket.internal_note",
+                     "support_tickets", ticket_id)
+            return _b8c_ticket_present(
+                db, _b8c_ticket_or_404(db, ticket_id), internal=True)
+        return write(operation)
+
+    @router.post("/support-tickets/{ticket_id}/replies", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def b8c_reply_ticket(ticket_id: int, payload: dict,
+                         actor=Depends(require_actor)):
+        values = body_of(payload, ("body", "attachment_file_id"),
+                         required=("body",))
+
+        def operation(db):
+            row = _b8c_ticket_or_404(db, ticket_id, lock=True)
+            if row["status"] == "CLOSED":
+                conflict("E-TICKET-STATE: CLOSED の工单には返信できません")
+            attachment = values.get("attachment_file_id")
+            if attachment is not None:
+                if not _is_int(attachment) or db.execute(
+                        """SELECT id FROM stored_files
+                           WHERE tenant_id=? AND id=?""",
+                        (TENANT_ID, attachment)).fetchone() is None:
+                    invalid("E-TICKET-REF: 添付ファイルが実在しません")
+            db.execute(
+                """INSERT INTO support_ticket_replies
+                   (tenant_id, ticket_id, speaker_user_id, speaker_role,
+                    body, attachment_file_id, created_at)
+                   VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())""",
+                (TENANT_ID, ticket_id, actor.user_id, role_of(actor),
+                 values["body"], attachment))
+            reply_id = db.execute(
+                "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+            audit106(db, actor, "g106.support_ticket.reply",
+                     "support_ticket_replies", reply_id,
+                     ref=str(ticket_id))
+            reply = db.execute(
+                """SELECT * FROM support_ticket_replies
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, reply_id)).fetchone()
+            return present(reply)
+        return write(operation)
+
+    @router.get("/support-tickets/{ticket_id}/replies/{reply_id}/attachment",
+                dependencies=[Depends(g106_read)])
+    def b8c_reply_attachment(ticket_id: int, reply_id: int,
+                             actor=Depends(require_actor)):
+        def operation(db):
+            _b8c_ticket_or_404(db, ticket_id)
+            reply = db.execute(
+                """SELECT * FROM support_ticket_replies
+                   WHERE tenant_id=? AND id=? AND ticket_id=?""",
+                (TENANT_ID, reply_id, ticket_id)).fetchone()
+            if reply is None:
+                raise HTTPException(404, "対象データが見つかりません")
+            if reply["attachment_file_id"] is None:
+                conflict("E-TICKET-STATE: この返信に添付はありません")
+            stored = db.execute(
+                """SELECT * FROM stored_files
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, reply["attachment_file_id"])).fetchone()
+            if stored is None:
+                conflict("E-TICKET-REF: 添付ファイルが見つかりません")
+            storage_dir = _b8c_os.environ.get(
+                "ATTACHMENT_STORAGE_DIR") or "/app/attachments"
+            target = _b8c_os.path.join(storage_dir,
+                                       stored["storage_key"])
+            if not _b8c_os.path.exists(target):
+                conflict("E-TICKET-STATE: 添付ファイル本体がありません")
+            with open(target, "rb") as handle:
+                content = handle.read()
+            return {"file_id": stored["id"],
+                    "original_name": stored["original_name"],
+                    "mime_type": stored["mime_type"],
+                    "size_bytes": stored["size_bytes"],
+                    "sha256": stored["sha256"],
+                    "content_base64":
+                        _b8c_b64.b64encode(content).decode()}
+        return write(operation)
+
+    # -- incident notices ---------------------------------------------
+    def _b8c_notice_present(row):
+        return present(row)
+
+    def _b8c_check_notice_scope(visible_scope, visible_tenants):
+        if visible_scope == "ALL_TENANTS":
+            return
+        if visible_scope == "TENANT_LIST":
+            if (isinstance(visible_tenants, list) and visible_tenants
+                    and all(t == TENANT_ID for t in visible_tenants)):
+                return
+            invalid("E-NOTICE-SCOPE: 対象範囲が当部署を含みません")
+        invalid("E-NOTICE-INPUT: visible_scope が不正です")
+
+    @router.post("/incident-notices/local", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def b8c_create_local_notice(payload: dict,
+                                actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "notice_key", "title", "body", "severity", "status",
+            "effective_from", "effective_to", "visible_scope",
+            "visible_tenants"),
+            required=("notice_key", "title", "body", "severity"))
+        _check_str(values["notice_key"], "notice_key", 64)
+        _check_str(values["title"], "title", 200)
+        if values["severity"] not in _B8C_SEVERITIES:
+            invalid("E-NOTICE-INPUT: severity が不正です")
+        status = values.get("status") or "OPEN"
+        if status != "OPEN":
+            invalid("E-NOTICE-INPUT: LOCAL 告知の新規発信は OPEN のみです")
+        scope = values.get("visible_scope") or "ALL_TENANTS"
+        _b8c_check_notice_scope(scope, values.get("visible_tenants"))
+
+        def operation(db):
+            db.execute(
+                """INSERT INTO incident_notices
+                   (tenant_id, notice_key, title, body, severity, status,
+                    effective_from, effective_to, visible_scope,
+                    visible_tenants, source, signature, supersedes_id,
+                    created_by, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?, 'LOCAL', NULL, NULL, ?,
+                           UTC_TIMESTAMP())""",
+                (TENANT_ID, values["notice_key"], values["title"],
+                 values["body"], values["severity"], status,
+                 values.get("effective_from"),
+                 values.get("effective_to"), scope,
+                 _canonical(values["visible_tenants"])
+                 if values.get("visible_tenants") is not None else None,
+                 actor.user_id))
+            notice_id = db.execute(
+                "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+            audit106(db, actor, "g106.incident_notice.local_create",
+                     "incident_notices", notice_id,
+                     ref=values["notice_key"])
+            row = db.execute(
+                """SELECT * FROM incident_notices
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, notice_id)).fetchone()
+            return _b8c_notice_present(row)
+        return write(operation)
+
+    @router.post("/incident-notices/vendor-import",
+                 dependencies=[Depends(executive)])
+    def b8c_import_vendor_notice(payload: dict,
+                                 actor=Depends(require_actor)):
+        values = body_of(payload, _B8C_NOTICE_FIELDS + ("signature",))
+        for key in ("notice_key", "title", "body", "severity", "status",
+                    "visible_scope", "signature"):
+            if values.get(key) is None:
+                invalid(f"E-NOTICE-INPUT: {key} が必須です")
+        public_raw = _b8c_os.environ.get("VENDOR_NOTICE_PUBLIC_KEY")
+        if not public_raw:
+            raise HTTPException(
+                503, "E-NOTICE-KEY: 検証鍵が配備されていません")
+        fields = {name: values.get(name) for name in _B8C_NOTICE_FIELDS}
+        canonical = json.dumps(fields, ensure_ascii=False,
+                               sort_keys=True, separators=(",", ":"))
+        verified = False
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives.asymmetric.ed25519 \
+                import Ed25519PublicKey
+            public_key = Ed25519PublicKey.from_public_bytes(
+                _b8c_b64.b64decode(public_raw))
+            public_key.verify(_b8c_b64.b64decode(values["signature"]),
+                              canonical.encode("utf-8"))
+            verified = True
+        except Exception:  # noqa: BLE001 - any failure is a bad signature
+            verified = False
+        if not verified:
+            def reject_audit(db):
+                audit106(db, actor, "g106.incident_notice.import_rejected",
+                         "incident_notices", None, result="FAILED",
+                         ref=str(fields.get("notice_key")),
+                         note="E-NOTICE-SIGNATURE")
+                return None
+            write(reject_audit)
+            invalid("E-NOTICE-SIGNATURE: 署名検証に失敗しました")
+        if fields["severity"] not in _B8C_SEVERITIES:
+            invalid("E-NOTICE-INPUT: severity が不正です")
+        if fields["status"] not in _B8C_NOTICE_STATUSES:
+            invalid("E-NOTICE-INPUT: status が不正です")
+        _b8c_check_notice_scope(fields["visible_scope"],
+                                fields["visible_tenants"])
+
+        def operation(db):
+            existing = db.execute(
+                """SELECT * FROM incident_notices WHERE tenant_id=?
+                   AND notice_key=? AND signature=?""",
+                (TENANT_ID, fields["notice_key"],
+                 values["signature"])).fetchone()
+            if existing is not None:
+                return 200, _b8c_notice_present(existing)
+            latest = db.execute(
+                """SELECT * FROM incident_notices WHERE tenant_id=?
+                   AND notice_key=? AND source='VENDOR'
+                   ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, fields["notice_key"])).fetchone()
+            supersedes_id = None
+            if fields["status"] == "OPEN":
+                if latest is not None:
+                    conflict("E-NOTICE-CHAIN: この notice_key の告知は"
+                             "既に取り込まれています")
+            else:
+                if latest is None:
+                    invalid("E-NOTICE-CHAIN: 状態変更の前提となる"
+                            "告知がありません")
+                supersedes_id = latest["id"]
+            db.execute(
+                """INSERT INTO incident_notices
+                   (tenant_id, notice_key, title, body, severity, status,
+                    effective_from, effective_to, visible_scope,
+                    visible_tenants, source, signature, supersedes_id,
+                    created_by, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?, 'VENDOR', ?, ?, ?,
+                           UTC_TIMESTAMP())""",
+                (TENANT_ID, fields["notice_key"], fields["title"],
+                 fields["body"], fields["severity"], fields["status"],
+                 fields["effective_from"], fields["effective_to"],
+                 fields["visible_scope"],
+                 _canonical(fields["visible_tenants"])
+                 if fields["visible_tenants"] is not None else None,
+                 values["signature"], supersedes_id, actor.user_id))
+            notice_id = db.execute(
+                "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+            audit106(db, actor, "g106.incident_notice.vendor_import",
+                     "incident_notices", notice_id,
+                     ref=fields["notice_key"])
+            row = db.execute(
+                """SELECT * FROM incident_notices
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, notice_id)).fetchone()
+            return 201, _b8c_notice_present(row)
+        outcome = write(operation)
+        if isinstance(outcome, tuple):
+            status_code, body = outcome
+            if status_code == 200:
+                return body
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=201, content=body)
+        return outcome
+
+    @router.get("/incident-notices/display",
+                dependencies=[Depends(g106_read)])
+    def b8c_display_notices(actor=Depends(require_actor)):
+        def operation(db):
+            rows = db.execute(
+                """SELECT n.* FROM incident_notices n
+                   WHERE n.tenant_id=?
+                     AND n.id = (SELECT MAX(n2.id) FROM incident_notices n2
+                                 WHERE n2.tenant_id=n.tenant_id
+                                   AND n2.notice_key=n.notice_key)
+                     AND (n.effective_from IS NULL
+                          OR n.effective_from <= UTC_TIMESTAMP())
+                     AND (n.effective_to IS NULL
+                          OR n.effective_to >= UTC_TIMESTAMP())
+                   ORDER BY n.id""", (TENANT_ID,)).fetchall()
+            return [_b8c_notice_present(r) for r in rows]
+        return write(operation)
 
 
 
