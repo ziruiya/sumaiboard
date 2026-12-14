@@ -10489,8 +10489,10 @@ def register_g106_routes(app, connect, require_actor, audit,
         return write(operation)
 
     # -- journal generation (spec 12.2 / 12.4 generation side) --------
+    journal_generation_dep = require_roles("hq_finance")
+
     @router.post("/journal-generations",
-                 dependencies=[Depends(g106_write)])
+                 dependencies=[Depends(journal_generation_dep)])
     def generate_journal(payload: dict, actor=Depends(require_actor)):
         values = body_of(payload, ("period_month", "idempotency_key"),
                          required=("period_month",))
