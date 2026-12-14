@@ -722,14 +722,14 @@ check("state machine: POSTED->VALIDATION_DONE is refused",
       status == 409 and job_status(p2) == "POSTED", f"{status} {body}")
 
 # ------------------------------------------------------------- schema pins
-check("schema: table count is 251 after v32",
+check("schema: table count is 259 after v32",
       sql1("SELECT COUNT(*) FROM information_schema.TABLES WHERE "
            "TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'sc_m05_probe'")
-      == "251")
-check("schema: migration registry is exactly {1..33}",
+      == "259")
+check("schema: migration registry is exactly {1..34}",
       sql1("SELECT GROUP_CONCAT(version ORDER BY version) FROM "
            "rental_schema_migrations")
-      == ",".join(str(i) for i in range(1, 34)))
+      == ",".join(str(i) for i in range(1, 35)))
 
 print(f"SUMMARY pass={h.PASS_COUNT} fail={len(h.FAILURES)}")
 if h.FAILURES:

@@ -4,8 +4,8 @@ Verifies the two B2 tables (import_templates / mapping_profiles,
 spec 3.1 / 3.2) against information_schema with exact column types /
 nullability, the business-key UNIQUEs and the named CHECKs, plus the
 frozen section 2.2 party supplement columns and buildings.branch_id.
-Also pins the product shape after v31: 251 tables and the migration
-registry exactly {1..33}. The expectations below are stated
+Also pins the product shape after v31: 259 tables and the migration
+registry exactly {1..34}. The expectations below are stated
 independently of the migration code.
 """
 import os
@@ -87,14 +87,14 @@ for table, check_name in CHECKS:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..33}",
-       versions == ",".join(str(i) for i in range(1, 34)), versions)
+expect("migrations registry is exactly {1..34}",
+       versions == ",".join(str(i) for i in range(1, 35)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 251 (235 at v28 + 1 B3 table)", tables == "251",
+expect("table count is 259 (235 at v28 + 1 B3 table)", tables == "259",
        tables)
 
 TOTAL = (len(COLUMN_SPECS) + len(UNIQUES) + len(CHECKS) + 2)

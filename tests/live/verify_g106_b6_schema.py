@@ -5,8 +5,8 @@ ownership) against information_schema: operation_cases (spec 11.4),
 parallel_runs / parallel_run_decisions / parallel_run_results
 (spec 11.3), takeover_absorbed_identities (B6-C-7), and the three
 takeover watermark columns on migration_batches. Also pins the
-product shape after v32: 251 tables and the migration registry
-exactly {1..33}. The expectations below are stated independently of
+product shape after v32: 259 tables and the migration registry
+exactly {1..34}. The expectations below are stated independently of
 the migration code.
 """
 import os
@@ -137,15 +137,15 @@ for table, column, marker in GENERATED:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..33}",
-       versions == ",".join(str(i) for i in range(1, 34)), versions)
+expect("migrations registry is exactly {1..34}",
+       versions == ",".join(str(i) for i in range(1, 35)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 251 (242 at v31 + 5 B6 tables)",
-       tables == "251", tables)
+expect("table count is 259 (242 at v31 + 5 B6 tables)",
+       tables == "259", tables)
 
 TOTAL = (len(COLUMN_SPECS) + len(UNIQUES) + len(CHECKS)
          + len(GENERATED) + 2)

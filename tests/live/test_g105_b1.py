@@ -99,8 +99,8 @@ n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
     "TABLE_SCHEMA=DATABASE() AND TABLE_NAME NOT IN "
     "('r3b_fi_flags', 'sc_m05_probe')")
-h.check("B1-SCHEMA total tables == 251 (suite scratch tables excluded; +7 B2 v21 +7 B3 v22 +4 B4 v23 +12 B5 v24 +11 B6 v25 +10 G1-06 B1 v27 tables)",
-        n_tables == "251", n_tables)
+h.check("B1-SCHEMA total tables == 259 (suite scratch tables excluded; +7 B2 v21 +7 B3 v22 +4 B4 v23 +12 B5 v24 +11 B6 v25 +10 G1-06 B1 v27 tables)",
+        n_tables == "259", n_tables)
 bal_col = h.sql(
     "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME='fund_accounts' AND COLUMN_NAME='balance_amount'")

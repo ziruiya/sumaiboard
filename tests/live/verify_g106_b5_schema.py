@@ -8,8 +8,8 @@ import_control_snapshots (C-7), the procedure completion records
 (C-2), the reconciliation report table (spec 10.3) and the
 registration-revocation fields on the five master entity tables
 (buildings / units / parties / management_contracts / leases, spec
-9.5). Also pins the product shape after v31: 251 tables and the
-migration registry exactly {1..33}. The expectations below are
+9.5). Also pins the product shape after v31: 259 tables and the
+migration registry exactly {1..34}. The expectations below are
 stated independently of the migration code.
 """
 import os
@@ -133,15 +133,15 @@ expect("index procedure_completion_records.idx_pcr_lookup exists",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..33}",
-       versions == ",".join(str(i) for i in range(1, 34)), versions)
+expect("migrations registry is exactly {1..34}",
+       versions == ",".join(str(i) for i in range(1, 35)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 251 (238 at v30 + 4 B5 tables)",
-       tables == "251", tables)
+expect("table count is 259 (238 at v30 + 4 B5 tables)",
+       tables == "259", tables)
 
 TOTAL = (len(COLUMN_SPECS) + len(UNIQUES) + len(CHECKS) + 3)
 print(f"SUMMARY pass={TOTAL - len(FAILURES)} fail={len(FAILURES)}")

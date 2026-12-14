@@ -4,8 +4,8 @@ Verifies the B7 migration v33 (build brief section 3.1, module A
 ownership) against information_schema: account_mapping_rules
 (spec 12.3), journal_lines (spec 12.2), journal_export_batches
 (spec 12.4) and opening_accounting_scopes (spec 12.5 / 21.3 M-120).
-Also pins the product shape after v33: 251 tables and the migration
-registry exactly {1..33}. The expectations below are stated
+Also pins the product shape after v33: 259 tables and the migration
+registry exactly {1..34}. The expectations below are stated
 independently of the migration code.
 """
 import os
@@ -155,15 +155,15 @@ expect("ck_jeb_status covers SUPERSEDED and FAILED", domain_probe == "1",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..33}",
-       versions == ",".join(str(i) for i in range(1, 34)), versions)
+expect("migrations registry is exactly {1..34}",
+       versions == ",".join(str(i) for i in range(1, 35)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
     "WHERE TABLE_SCHEMA=DATABASE() "
     "AND TABLE_NAME<>'sc_m05_probe'")
-expect("table count is 251 (247 at v32 + 4 B7 tables)",
-       tables == "251", tables)
+expect("table count is 259 (247 at v32 + 4 B7 tables)",
+       tables == "259", tables)
 
 TOTAL = (len(COLUMN_SPECS) + len(UNIQUES) + len(CHECKS) + 3)
 print(f"SUMMARY pass={TOTAL - len(FAILURES)} fail={len(FAILURES)}")
