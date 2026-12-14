@@ -2331,7 +2331,7 @@ upload(manager, d9_job_195, "import.xlsx", make_xlsx({
         "未清償残額": 50000, "保管口座キー": D9_ACCT_B,
         "実行主体": "旧管理会社", "試行日": "2026-11-20",
         "銀行証拠参照": "EV-D9", "出金証拠状態": "UNVERIFIABLE",
-        "送金先当事者キー": "PA-PAY", "目的地バージョン": 1,
+        "送金先当事者キー": "PA-D9PAY", "目的地バージョン": 1,
         "契约キー": "D9C-1", "試行金額": 50000})]}))
 declare(d9_job_195, (("D9C-1", "ITEMS_DECLARED"),))
 walk_to_approved(d9_job_195)
