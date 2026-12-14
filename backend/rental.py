@@ -7224,6 +7224,36 @@ def verify_g106_b8_schema(db):
     return True
 
 
+# ---- G1-06 B9 migration v35 -------------------------------------------
+# Purely additive: onboarding_plans.completion_report_file_id, the
+# section 21.2 FILE_ID reference for the onboarding completion report
+# (B9-C-10 partial activation; acceptance record 15.4). The type
+# follows the existing FILE_ID columns that reference stored_files
+# (file_links.file_id, migration_batch_items.evidence_file_id):
+# BIGINT, nullable, no backfill -- existing rows start NULL.
+
+G106_B9_COLUMN_SPECS = (
+    ("onboarding_plans", "completion_report_file_id", "bigint", "YES"),
+)
+
+
+def add_g106_b9_schema(db):
+    """G1-06 B9 migration v35: the completion_report_file_id column
+    on onboarding_plans (spec 21.2). Additive only, guarded."""
+    _g102_add_column(db, "onboarding_plans",
+                     "completion_report_file_id",
+                     "completion_report_file_id BIGINT NULL")
+
+
+def verify_g106_b9_schema(db):
+    """Startup gate for the G1-06 B9 v35 objects."""
+    prefix = "G1-06 B9 migration v35 blocked: "
+    for table, column, col_type, nullable in G106_B9_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    return True
+
+
 def add_g106_b5_schema(db):
     """G1-06 B5 migration v31 (module A ownership, build brief
     section 3): the disposition record columns on import_staging_rows
@@ -7328,7 +7358,8 @@ def ensure_rental_schema(db):
                              (31, add_g106_b5_schema),
                              (32, add_g106_b6_schema),
                              (33, add_g106_b7_schema),
-                             (34, add_g106_b8_schema)):
+                             (34, add_g106_b8_schema),
+                             (35, add_g106_b9_schema)):
         if version in applied:
             continue
         if migrate:
@@ -7374,6 +7405,7 @@ def ensure_rental_schema(db):
     verify_g106_b6_schema(db)
     verify_g106_b7_schema(db)
     verify_g106_b8_schema(db)
+    verify_g106_b9_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
