@@ -1765,10 +1765,20 @@ import threading as _threading
 import urllib.error as _uerr
 import urllib.request as _ureq
 
-D_APP = "sumaiboard-g106b8d-app"
-D_STORE = "sumaiboard-g106b8d-anchorstore"
-D_REPO = "/root/build/g106-b8/mod-d/repo"
-D_TOKENS_FILE = "/root/build/g106-b8/mod-d/stack/anchor-tokens.txt"
+# Coordinator integration fix (2026-12-14): module D was built against
+# its road stack (sumaiboard-g106b8d-*, mod-d tokens/repo). In the
+# assembled suite the stack identity comes from the harness
+# environment (G104_APP_CONTAINER, set by every stack runner) and the
+# tokens file / repo root can be pointed at the running stack via
+# G106_B8_TOKENS_FILE / G106_B8_REPO; defaults keep the road-D values.
+D_APP = os.environ.get("G104_APP_CONTAINER", "sumaiboard-g106b8d-app")
+D_STORE = os.environ.get(
+    "G106_B8_ANCHORSTORE_CONTAINER",
+    D_APP[:-4] + "-anchorstore" if D_APP.endswith("-app")
+    else "sumaiboard-g106b8d-anchorstore")
+D_REPO = os.environ.get("G106_B8_REPO", "/root/build/g106-b8/mod-d/repo")
+D_TOKENS_FILE = os.environ.get(
+    "G106_B8_TOKENS_FILE", "/root/build/g106-b8/mod-d/stack/anchor-tokens.txt")
 
 sql1("""CREATE TABLE IF NOT EXISTS audit_anchors (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
