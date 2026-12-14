@@ -355,6 +355,13 @@ ERROR_CATALOG = frozenset({
     # B7 module B additions (section 12.4)
     "E-JOURNAL-CORRECTION", "E-JOURNAL-EXPORT", "E-JOURNAL-COVERAGE",
     "E-JOURNAL-CONFIRM", "E-JOURNAL-STATE",
+    # B7 module C additions (section 12.5 opening linkage / 12.6
+    # format adapters)
+    "E-OPENING-RULE-MISSING", "E-OPENING-ALL-ENTERED",
+    "E-OPENING-UNBALANCED", "E-OPENING-EMPTY", "E-OPENING-STATE",
+    "E-FORMAT-CODE-MISSING",
+    # B7 module D additions (section 13 accounting reports)
+    "E-REPORT-PERIOD", "E-REPORT-SOURCE", "E-REPORT-BATCH",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -11144,6 +11151,1293 @@ def register_g106_routes(app, connect, require_actor, audit,
             return b7b_present_batch(
                 db, b7b_get_batch(db, batch_id))
         return write(operation)
+
+
+    # -- B7 module C additions (spec 12.5 opening accounting linkage
+    # mode + opening_accounting_scopes + spec 12.6 format adapters) --
+    # The opening mode is separated from the normal mode by
+    # journal_export_batches.mode='OPENING' (B7-C-5). Its mother set
+    # is the RECONCILED (or later) opening facts at their effective
+    # values under the acceptance-record section 13.4 calibre: the
+    # root amount with every landed CORRECTION applied (a section 9.4
+    # correction replaces the amount via its after_amount payload; an
+    # increment-form correction -- the B6 takeover landing form --
+    # adds its source_amount). Corrections never appear as separate
+    # facts, and no fact is expressed both as a period occurrence and
+    # as an opening transfer. F10 reclassification after qualification
+    # uses a REV/COR chain inside the opening mode (adjudication
+    # O-4); this is the minimal in-mode form -- at integration the
+    # generic correction machinery (module B) is the canonical path.
+    OA_SHORT = {
+        "OPENING_BALANCE": "F1", "UNALLOCATED_PAYMENT": "F2",
+        "OPENING_RECEIVABLE": "F3", "DEPOSIT_HELD": "F4",
+        "ADVANCE_TAKEN_OVER": "F5", "MGMT_FEE_CARRYOVER": "F6",
+        "REPAIR_PAYABLE_UNRESERVED": "F7",
+        "REPAIR_PAYABLE_RESERVED": "F8", "SETTLED_UNREMITTED": "F9",
+        "REMITTANCE_UNKNOWN": "F10", "UNRESOLVED": "F11",
+    }
+    OA_NATURE = {
+        "F1": "DEBIT", "F2": "CREDIT", "F3": "DEBIT", "F4": "CREDIT",
+        "F5": "DEBIT", "F6": "DEBIT", "F7": "CREDIT", "F8": "CREDIT",
+        "F9": "CREDIT", "F10": "CREDIT", "F11": "NONE",
+    }
+    OA_CUSTODIAN = {"COMPANY": "COMPANY", "管理会社": "COMPANY",
+                    "OWNER": "OWNER", "オーナー": "OWNER",
+                    "OTHER": "OTHER", "その他": "OTHER"}
+    OA_FORMATS = ("YAYOI", "KANTAHO", "GENERIC_CSV")
+    OA_SAMPLE_CODES = {"普通預金": "1110", "預り金": "2110",
+                       "管理費債権": "1150"}
+    OA_SCOPE_SENTINEL = "__scope_identity__"
+
+    def oa_insert(db, actor, table, values):
+        columns = ", ".join(values.keys())
+        placeholders = ", ".join("?" for _ in values)
+        db.execute(
+            f"INSERT INTO {table} (tenant_id, {columns}) "
+            f"VALUES (?, {placeholders})",
+            (TENANT_ID, *values.values()))
+        return db.execute(
+            "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+
+    def oa_scope_identity(db, actor):
+        row = db.execute(
+            """SELECT scope_identity FROM opening_accounting_scopes
+               WHERE tenant_id=? ORDER BY id LIMIT 1""",
+            (TENANT_ID,)).fetchone()
+        if row is not None:
+            return row["scope_identity"]
+        identity = "OSC-" + uuid.uuid4().hex[:24]
+        oa_insert(db, actor, "opening_accounting_scopes", {
+            "scope_identity": identity, "object_key": OA_SCOPE_SENTINEL,
+            "entered_flag": 0, "evidence_file_id": None, "version": 1,
+            "updated_by": actor.user_id,
+            "updated_at": datetime.utcnow()})
+        return identity
+
+    def oa_scopes(db, identity):
+        rows = db.execute(
+            """SELECT * FROM opening_accounting_scopes
+               WHERE tenant_id=? AND scope_identity=?
+                 AND object_key<>? ORDER BY object_key""",
+            (TENANT_ID, identity, OA_SCOPE_SENTINEL)).fetchall()
+        return {row["object_key"]: row for row in rows}
+
+    def oa_effective_amount(db, root):
+        """Effective value of one landed opening root (section 13.4
+        calibre). Returns (amount, extras). F5 expresses only its
+        opening_receivable component (the historical component is
+        evidence only and is never journalised, in any mode); F8 is
+        measured by the reservation sum (T-12 general rule: the
+        payload split is the authority, the ledger column is not
+        re-read); F11 has no amount here (payload listing only)."""
+        category = root["object_category"]
+        payload = _loads(root["source_payload"])
+        if not isinstance(payload, dict):
+            payload = {}
+        corrections = db.execute(
+            """SELECT * FROM migration_batch_items
+               WHERE tenant_id=? AND root_item_id=? AND
+                     item_role='CORRECTION' AND result='POSTED'
+               ORDER BY correction_seq""",
+            (TENANT_ID, root["id"])).fetchall()
+        if category == "ADVANCE_TAKEN_OVER":
+            amount = int(payload.get("opening_receivable_amount") or 0)
+            for corr in corrections:
+                cpayload = _loads(corr["source_payload"])
+                if isinstance(cpayload, dict) and \
+                        cpayload.get("opening_receivable_amount") \
+                        is not None:
+                    amount = int(cpayload["opening_receivable_amount"])
+            return amount, {
+                "historical_paid_amount":
+                    int(payload.get("historical_paid_amount") or 0)}
+        if category == "REPAIR_PAYABLE_RESERVED":
+            total = db.execute(
+                """SELECT COALESCE(SUM(reserved_amount), 0) AS total
+                   FROM expense_reservations
+                   WHERE tenant_id=? AND migration_item_id=?
+                     AND status='ACTIVE'""",
+                (TENANT_ID, root["id"])).fetchone()["total"]
+            if total:
+                return int(total), {}
+        amount = root["posted_amount"]
+        if amount is None:
+            amount = root["source_amount"]
+        amount = int(amount or 0)
+        for corr in corrections:
+            cpayload = _loads(corr["source_payload"])
+            if isinstance(cpayload, dict) and \
+                    cpayload.get("after_amount") is not None:
+                amount = int(cpayload["after_amount"])
+            else:
+                amount += int(corr["source_amount"] or 0)
+        return amount, {}
+
+    def oa_mother_facts(db, actor):
+        identity = oa_scope_identity(db, actor)
+        scopes = oa_scopes(db, identity)
+        batches = db.execute(
+            """SELECT * FROM migration_batches
+               WHERE tenant_id=? AND status IN ('RECONCILED', 'CLOSED')
+               ORDER BY id""", (TENANT_ID,)).fetchall()
+        facts = []
+        first_open = None
+        for batch in batches:
+            month = str(batch["first_open_month"])[:10]
+            if first_open is None or month < first_open:
+                first_open = month
+            roots = db.execute(
+                """SELECT * FROM migration_batch_items
+                   WHERE tenant_id=? AND batch_id=? AND
+                         item_role='ROOT' AND result='POSTED'
+                   ORDER BY id""",
+                (TENANT_ID, batch["id"])).fetchall()
+            for root in roots:
+                category = root["object_category"]
+                short = OA_SHORT.get(category)
+                if short is None:
+                    continue
+                payload = _loads(root["source_payload"])
+                if not isinstance(payload, dict):
+                    payload = {}
+                fact_key = f"migration_batch_items:{root['id']}"
+                object_key = fact_key
+                if category == "OPENING_BALANCE":
+                    entry = db.execute(
+                        """SELECT fa.account_code FROM
+                           fund_ledger_entries e JOIN fund_accounts fa
+                             ON fa.tenant_id=e.tenant_id
+                             AND fa.id=e.fund_account_id
+                           WHERE e.tenant_id=? AND
+                                 e.source_type='OPENING_BALANCE' AND
+                                 e.source_id=? LIMIT 1""",
+                        (TENANT_ID, root["id"])).fetchone()
+                    if entry is not None:
+                        object_key = f"account:{entry['account_code']}"
+                amount, extras = oa_effective_amount(db, root)
+                expression = None
+                note = None
+                if category == "UNRESOLVED":
+                    note = "LISTING_ONLY"
+                elif category == "DEPOSIT_HELD" and \
+                        OA_CUSTODIAN.get(
+                            str(payload.get("custodian_type"))) \
+                        != "COMPANY":
+                    note = "NOTE_ONLY"
+                else:
+                    expression = {"nature": OA_NATURE[short]}
+                scope_row = scopes.get(object_key)
+                facts.append({
+                    "root_item_id": int(root["id"]),
+                    "fact_key": fact_key,
+                    "source_identity_key": root["source_identity_key"],
+                    "object_key": object_key,
+                    "object_category": category,
+                    "category": short,
+                    "effective_amount": amount,
+                    "historical_paid_amount":
+                        extras.get("historical_paid_amount"),
+                    "listing_amount":
+                        f11_payload_amount(payload)
+                        if category == "UNRESOLVED" else None,
+                    "expression": expression,
+                    "note": note,
+                    "excluded": bool(scope_row is not None and
+                                     scope_row["entered_flag"]),
+                    "batch_id": int(batch["id"]),
+                    "first_open_month": month,
+                    "source_record_key": root["source_record_key"],
+                })
+        return identity, first_open, facts
+
+    def oa_rule(db, source_kind, category=None):
+        if category is None:
+            rows = db.execute(
+                """SELECT * FROM account_mapping_rules
+                   WHERE tenant_id=? AND source_kind=? AND
+                         fund_category IS NULL AND status='ACTIVE'
+                   ORDER BY version DESC, id DESC""",
+                (TENANT_ID, source_kind)).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT * FROM account_mapping_rules
+                   WHERE tenant_id=? AND source_kind=? AND
+                         fund_category=? AND status='ACTIVE'
+                   ORDER BY version DESC, id DESC""",
+                (TENANT_ID, source_kind, category)).fetchall()
+        return rows[0] if rows else None
+
+    def oa_batch_view(row):
+        out = present(row)
+        out["coverage"] = _loads(row["coverage_json"])
+        out["exclusions"] = _loads(row["exclusions_json"])
+        return out
+
+    @router.get("/opening-accounting/scopes",
+                dependencies=[Depends(g106_read)])
+    def oa_list_scopes(actor=Depends(require_actor)):
+        def operation(db):
+            identity = oa_scope_identity(db, actor)
+            rows = oa_scopes(db, identity)
+            return {
+                "scope_identity": identity,
+                "scopes": [{
+                    "object_key": key,
+                    "entered_flag": bool(row["entered_flag"]),
+                    "evidence_file_id": row["evidence_file_id"],
+                    "version": int(row["version"]),
+                } for key, row in sorted(rows.items())],
+            }
+        return write(operation)
+
+    @router.post("/opening-accounting/scopes",
+                 dependencies=[Depends(g106_write)])
+    def oa_register_scope(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("object_key", "entered_flag",
+                                   "evidence_file_id"),
+                         required=("object_key", "entered_flag"))
+        object_key = _check_str(values["object_key"], "object_key", 191)
+        if object_key == OA_SCOPE_SENTINEL:
+            invalid("object_key が正しくありません")
+        if not isinstance(values["entered_flag"], bool):
+            invalid("entered_flag が正しくありません")
+        evidence = values.get("evidence_file_id")
+        if evidence is not None and not _is_int(evidence):
+            invalid("evidence_file_id が正しくありません")
+
+        def operation(db):
+            identity = oa_scope_identity(db, actor)
+            existing = db.execute(
+                """SELECT * FROM opening_accounting_scopes
+                   WHERE tenant_id=? AND scope_identity=? AND
+                         object_key=?""",
+                (TENANT_ID, identity, object_key)).fetchone()
+            if existing is None:
+                row_id = oa_insert(db, actor,
+                                   "opening_accounting_scopes", {
+                    "scope_identity": identity,
+                    "object_key": object_key,
+                    "entered_flag": 1 if values["entered_flag"] else 0,
+                    "evidence_file_id": evidence, "version": 1,
+                    "updated_by": actor.user_id,
+                    "updated_at": datetime.utcnow()})
+            else:
+                row_id = existing["id"]
+                db.execute(
+                    """UPDATE opening_accounting_scopes
+                       SET entered_flag=?, evidence_file_id=?,
+                           version=version+1, updated_by=?,
+                           updated_at=UTC_TIMESTAMP(6)
+                       WHERE tenant_id=? AND id=?""",
+                    (1 if values["entered_flag"] else 0, evidence,
+                     actor.user_id, TENANT_ID, row_id))
+            row = db.execute(
+                """SELECT * FROM opening_accounting_scopes
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, row_id)).fetchone()
+            audit106(db, actor, "g106.opening_accounting.scope",
+                     "opening_accounting_scopes", row_id,
+                     ref=object_key)
+            return {
+                "scope_identity": identity,
+                "object_key": object_key,
+                "entered_flag": bool(row["entered_flag"]),
+                "evidence_file_id": row["evidence_file_id"],
+                "version": int(row["version"]),
+            }
+        return write(operation)
+
+    @router.get("/opening-accounting/facts",
+                dependencies=[Depends(g106_read)])
+    def oa_list_facts(actor=Depends(require_actor)):
+        def operation(db):
+            identity, first_open, facts = oa_mother_facts(db, actor)
+            return {"scope_identity": identity,
+                    "first_open_month": first_open, "facts": facts}
+        return write(operation)
+
+    @router.post("/opening-accounting/batches",
+                 dependencies=[Depends(g106_write)])
+    def oa_generate_batch(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("format",), required=("format",))
+        fmt = values["format"]
+        if fmt not in OA_FORMATS:
+            invalid("format が正しくありません")
+
+        def operation(db):
+            identity, first_open, facts = oa_mother_facts(db, actor)
+            if not facts:
+                conflict("E-OPENING-EMPTY: RECONCILED 済の期初事実が"
+                         "ありません")
+            expressed = [f for f in facts
+                         if f["expression"] is not None
+                         and f["effective_amount"] > 0]
+            included = [f for f in expressed if not f["excluded"]]
+            if not included:
+                raise HTTPException(
+                    409, "E-OPENING-ALL-ENTERED: 会計ソフト側で範囲"
+                    "全体が入力済みのため期初仕訳の輸出は禁止します。"
+                    "期初残高対照表（帳票 1 / REPORT_1）を出力して"
+                    "ください")
+            counterpart_rule = oa_rule(db, "OPENING_BALANCE")
+            if counterpart_rule is None:
+                conflict("E-OPENING-RULE-MISSING: OPENING_BALANCE")
+            counterpart_code = counterpart_rule["credit_account_code"]
+            rules = {}
+            missing = []
+            for fact in included:
+                if fact["category"] in rules or \
+                        fact["category"] in missing:
+                    continue
+                rule = oa_rule(db, "OPENING_ITEM", fact["category"])
+                if rule is None:
+                    missing.append(fact["category"])
+                else:
+                    rules[fact["category"]] = rule
+            if missing:
+                conflict("E-OPENING-RULE-MISSING: "
+                         + ", ".join(sorted(missing)))
+            for fact in included:
+                rule = rules[fact["category"]]
+                if counterpart_code not in (
+                        rule["debit_account_code"],
+                        rule["credit_account_code"]):
+                    conflict(
+                        "E-OPENING-UNBALANCED: 科目規則 "
+                        f"{rule['rule_code']} が単一の期初衔接相手科目"
+                        "に対して立ちません")
+            coverage_hash = _sha256(_canonical({
+                "scope_identity": identity, "format": fmt,
+                "counterpart_rule": [
+                    int(counterpart_rule["id"]),
+                    int(counterpart_rule["version"])],
+                "facts": [[f["fact_key"], f["effective_amount"],
+                           int(rules[f["category"]]["id"])]
+                          for f in included],
+            }))
+            existing = db.execute(
+                """SELECT * FROM journal_export_batches
+                   WHERE tenant_id=? AND mode='OPENING' AND
+                         scope_identity=? AND status IN
+                         ('DRAFT', 'CONFIRMED', 'EXPORTED')
+                   ORDER BY id""",
+                (TENANT_ID, identity)).fetchall()
+            for row in existing:
+                coverage = _loads(row["coverage_json"])
+                if isinstance(coverage, dict) and \
+                        coverage.get("hash") == coverage_hash:
+                    return oa_batch_view(row)
+            db.execute(
+                """UPDATE journal_export_batches
+                   SET status='SUPERSEDED', updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND mode='OPENING' AND
+                         status='DRAFT'""", (TENANT_ID,))
+            seq = db.execute(
+                """SELECT COUNT(*) AS n FROM journal_export_batches
+                   WHERE tenant_id=? AND mode='OPENING'""",
+                (TENANT_ID,)).fetchone()["n"] + 1
+            total = sum(f["effective_amount"] for f in included)
+            batch_id = oa_insert(db, actor, "journal_export_batches", {
+                "batch_code": f"OPA-{seq:04d}", "mode": "OPENING",
+                "period_month": (first_open or "")[:7] or None,
+                "format": fmt, "status": "DRAFT",
+                "total_debit": total, "total_credit": total,
+                "coverage_json": None, "exclusions_json": None,
+                "file_id": None, "scope_identity": identity,
+                "generated_by": actor.user_id, "confirmed_by": None,
+                "confirmed_at": None, "created_at": datetime.utcnow(),
+                "updated_at": datetime.utcnow()})
+            line_ids = []
+            for fact in included:
+                rule = rules[fact["category"]]
+                canonical = f"{fact['fact_key']}:OPENING"
+                line = db.execute(
+                    """SELECT * FROM journal_lines
+                       WHERE tenant_id=? AND canonical_fact_key=?""",
+                    (TENANT_ID, canonical)).fetchone()
+                if line is None:
+                    line_id = oa_insert(db, actor, "journal_lines", {
+                        "canonical_fact_key": canonical,
+                        "fact_key": fact["fact_key"],
+                        "source_entity": "migration_batch_items",
+                        "source_id": fact["root_item_id"],
+                        "presentation_kind": "OPENING",
+                        "source_kind": "OPENING_BALANCE"
+                            if fact["category"] == "F1"
+                            else "OPENING_ITEM",
+                        "correction_seq": 0,
+                        "correction_event_key": None,
+                        "rule_id": int(rule["id"]),
+                        "rule_version": int(rule["version"]),
+                        "journal_date": fact["first_open_month"],
+                        "debit_account_code":
+                            rule["debit_account_code"],
+                        "debit_account_name":
+                            rule["debit_account_name"],
+                        "debit_sub_name": rule["debit_sub_name"],
+                        "debit_tax_category":
+                            rule["debit_tax_category"]
+                            or rule["tax_category"],
+                        "debit_tax_amount": None,
+                        "credit_account_code":
+                            rule["credit_account_code"],
+                        "credit_account_name":
+                            rule["credit_account_name"],
+                        "credit_sub_name": rule["credit_sub_name"],
+                        "credit_tax_category":
+                            rule["credit_tax_category"]
+                            or rule["tax_category"],
+                        "credit_tax_amount": None,
+                        "amount": fact["effective_amount"],
+                        "summary": "会計期初残高の移転 "
+                            f"{fact['category']} "
+                            f"{fact['source_record_key']}"[:200],
+                        "export_batch_id": None,
+                        "reversal_of_line_id": None,
+                        "created_by": actor.user_id,
+                        "created_at": datetime.utcnow()})
+                else:
+                    line_id = int(line["id"])
+                line_ids.append(line_id)
+            coverage = {
+                "hash": coverage_hash,
+                "fact_keys": [f["fact_key"] for f in included],
+                "line_ids": line_ids,
+                "amounts": {f["fact_key"]: f["effective_amount"]
+                            for f in included},
+            }
+            exclusions = [{
+                "fact_key": f["fact_key"],
+                "object_key": f["object_key"],
+                "root_item_id": f["root_item_id"],
+                "reason": "ENTERED_IN_SOFTWARE",
+            } for f in expressed if f["excluded"]]
+            db.execute(
+                """UPDATE journal_export_batches
+                   SET coverage_json=?, exclusions_json=?,
+                       updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (_canonical(coverage), _canonical(exclusions),
+                 TENANT_ID, batch_id))
+            audit106(db, actor, "g106.opening_accounting.generate",
+                     "journal_export_batches", batch_id,
+                     ref=coverage_hash[:12])
+            row = db.execute(
+                """SELECT * FROM journal_export_batches
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, batch_id)).fetchone()
+            return oa_batch_view(row)
+        return write(operation)
+
+    def oa_batch_lines(db, batch):
+        coverage = _loads(batch["coverage_json"])
+        line_ids = []
+        if isinstance(coverage, dict):
+            line_ids = [int(x) for x in coverage.get("line_ids") or []]
+        rows = []
+        if line_ids:
+            marks = ", ".join("?" for _ in line_ids)
+            rows = db.execute(
+                f"""SELECT * FROM journal_lines
+                    WHERE tenant_id=? AND id IN ({marks})
+                    ORDER BY id""",
+                (TENANT_ID, *line_ids)).fetchall()
+        extra = db.execute(
+            """SELECT * FROM journal_lines
+               WHERE tenant_id=? AND export_batch_id=? ORDER BY id""",
+            (TENANT_ID, batch["id"])).fetchall()
+        seen = {int(r["id"]) for r in rows}
+        rows.extend(r for r in extra if int(r["id"]) not in seen)
+        return rows
+
+    def oa_render(fmt, lines, code_map=None):
+        """Format adapter layer (spec 12.6): converts canonical
+        journal lines to a target format. Byte-level details of the
+        vendor formats (code page, separator) are absorbed here and
+        recorded in the road's version-alignment record; the
+        canonical lines are never affected."""
+        def fields(line):
+            date_text = str(line["journal_date"])[:10]
+            return date_text, line["debit_account_name"], \
+                int(line["amount"]), line["credit_account_name"], \
+                line.get("summary") or ""
+        if fmt == "GENERIC_CSV":
+            out = ["journal_date,debit_account,debit_amount,"
+                   "credit_account,credit_amount,summary"]
+            for line in lines:
+                d, dn, amt, cn, summary = fields(line)
+                out.append(f"{d},{dn},{amt},{cn},{amt},{summary}")
+            return {"format": fmt, "text": "\n".join(out) + "\n",
+                    "rows": [row.split(",") for row in out[1:]]}
+        if fmt == "YAYOI":
+            rows = []
+            for line in lines:
+                d, dn, amt, cn, summary = fields(line)
+                rows.append([d.replace("-", "/"), dn, str(amt), cn,
+                             str(amt), summary])
+            return {"format": fmt, "rows": rows,
+                    "text": "\n".join(",".join(r) for r in rows)}
+        if fmt == "KANTAHO":
+            codes = dict(OA_SAMPLE_CODES)
+            if code_map:
+                codes.update({str(k): str(v)
+                              for k, v in code_map.items()})
+            rows = []
+            for line in lines:
+                d, dn, amt, cn, summary = fields(line)
+                if dn not in codes or cn not in codes:
+                    conflict("E-FORMAT-CODE-MISSING: 科目コード表に"
+                             "無い科目です")
+                rows.append([d.replace("-", "/"), codes[dn],
+                             str(amt), codes[cn], str(amt), summary])
+            return {"format": fmt, "rows": rows,
+                    "text": "\n".join(",".join(r) for r in rows)}
+        invalid("format が正しくありません")
+
+    @router.post("/opening-accounting/format",
+                 dependencies=[Depends(g106_write)])
+    def oa_format(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("format", "lines", "code_map"),
+                         required=("format", "lines"))
+        fmt = values["format"]
+        if fmt not in OA_FORMATS:
+            invalid("format が正しくありません")
+        raw_lines = values["lines"]
+        if not isinstance(raw_lines, list) or not raw_lines:
+            invalid("lines が必要です")
+        lines = []
+        for raw in raw_lines:
+            if not isinstance(raw, dict):
+                invalid("lines の要素が正しくありません")
+            try:
+                amount = int(raw["amount"])
+            except (KeyError, TypeError, ValueError):
+                invalid("lines の金額が正しくありません")
+            lines.append({
+                "journal_date": str(raw.get("journal_date") or ""),
+                "debit_account_name": str(raw.get("debit_account")
+                                          or ""),
+                "credit_account_name": str(raw.get("credit_account")
+                                           or ""),
+                "amount": amount,
+                "summary": str(raw.get("summary") or ""),
+            })
+        return oa_render(fmt, lines, values.get("code_map"))
+
+    @router.post("/opening-accounting/batches/{batch_id}/export",
+                 dependencies=[Depends(g106_write)])
+    def oa_export_batch(batch_id: int, payload: dict,
+                        actor=Depends(require_actor)):
+        body_of(payload, ())
+
+        def operation(db):
+            batch = get(db, "journal_export_batches", batch_id,
+                        lock=True)
+            if batch["mode"] != "OPENING":
+                conflict("E-OPENING-STATE: 期初モードの批次では"
+                         "ありません")
+            if batch["status"] == "EXPORTED":
+                return dict(oa_batch_view(batch),
+                            status="EXPORTED",
+                            file_id=batch["file_id"])
+            if batch["status"] not in ("DRAFT", "CONFIRMED"):
+                conflict("E-OPENING-STATE: 輸出できる状態では"
+                         "ありません")
+            lines = oa_batch_lines(db, batch)
+            counterpart_rule = oa_rule(db, "OPENING_BALANCE")
+            counterpart_code = counterpart_rule[
+                "credit_account_code"] if counterpart_rule else None
+            total_debit = 0
+            total_credit = 0
+            for line in lines:
+                if counterpart_code is not None and \
+                        counterpart_code not in (
+                            line["debit_account_code"],
+                            line["credit_account_code"]):
+                    conflict(
+                        "E-OPENING-UNBALANCED: 批次の仕訳集合が単一"
+                        "の期初衔接相手科目に対して立っていません"
+                        f"（line {line['id']}）")
+                total_debit += int(line["amount"])
+                total_credit += int(line["amount"])
+            if total_debit != total_credit or \
+                    total_debit != int(batch["total_debit"]) or \
+                    total_credit != int(batch["total_credit"]):
+                conflict("E-OPENING-UNBALANCED: 借方・貸方合計が"
+                         "一致しません")
+            rendered = oa_render(batch["format"], lines)
+            content = rendered["text"]
+            data = content.encode("utf-8")
+            storage_key = (f"g106/opening-accounting/"
+                           f"{batch['batch_code']}.csv")
+            file_id = oa_insert(db, actor, "stored_files", {
+                "storage_key": storage_key,
+                "original_name": f"{batch['batch_code']}.csv",
+                "mime_type": "text/csv", "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "uploaded_by": actor.user_id, "status": "ACTIVE",
+                "created_actor_type": "USER"})
+            target = os.path.join(
+                os.environ.get("ATTACHMENT_STORAGE_DIR")
+                or "/app/attachments", storage_key)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as handle:
+                handle.write(data)
+            for line in lines:
+                if line["export_batch_id"] is None:
+                    db.execute(
+                        """UPDATE journal_lines SET export_batch_id=?
+                           WHERE tenant_id=? AND id=?""",
+                        (batch_id, TENANT_ID, line["id"]))
+            db.execute(
+                """UPDATE journal_export_batches
+                   SET status='EXPORTED', file_id=?,
+                       updated_at=UTC_TIMESTAMP(6)
+                   WHERE tenant_id=? AND id=?""",
+                (file_id, TENANT_ID, batch_id))
+            audit106(db, actor, "g106.opening_accounting.export",
+                     "journal_export_batches", batch_id,
+                     ref=batch["batch_code"])
+            return {"id": batch_id, "status": "EXPORTED",
+                    "file_id": int(file_id), "content": content}
+        return write(operation)
+
+    @router.post("/opening-accounting/reclassify",
+                 dependencies=[Depends(g106_write)])
+    def oa_reclassify(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "root_item_id", "correction_event_key",
+            "debit_account_code", "debit_account_name",
+            "credit_account_code", "credit_account_name"),
+            required=("root_item_id", "correction_event_key",
+                      "debit_account_code", "debit_account_name",
+                      "credit_account_code", "credit_account_name"))
+        root_id = values["root_item_id"]
+        if not _is_int(root_id) or root_id <= 0:
+            invalid("root_item_id が正しくありません")
+        event_key = _check_str(values["correction_event_key"],
+                               "correction_event_key", 191)
+
+        def operation(db):
+            fact_key = f"migration_batch_items:{root_id}"
+            # The (fact_key, correction_event_key) unique admits
+            # one row per correction event, so the pair is anchored
+            # on the REV row's event key and the COR row is reached
+            # through its canonical key (same seq).
+            existing = db.execute(
+                """SELECT * FROM journal_lines
+                   WHERE tenant_id=? AND fact_key=? AND
+                         correction_event_key=? ORDER BY id""",
+                (TENANT_ID, fact_key, event_key)).fetchall()
+            if existing:
+                rev = existing[0]
+                seq0 = int(rev["correction_seq"])
+                cor = db.execute(
+                    """SELECT * FROM journal_lines
+                       WHERE tenant_id=? AND canonical_fact_key=?""",
+                    (TENANT_ID,
+                     f"{fact_key}:OPENING:COR:{seq0}")).fetchone()
+                if cor is not None:
+                    return {"rev_line_id": int(rev["id"]),
+                            "cor_line_id": int(cor["id"]),
+                            "correction_seq": seq0}
+            lines = db.execute(
+                """SELECT * FROM journal_lines
+                   WHERE tenant_id=? AND fact_key=? AND
+                         presentation_kind='OPENING'
+                   ORDER BY correction_seq, id""",
+                (TENANT_ID, fact_key)).fetchall()
+            if not lines:
+                conflict("E-OPENING-STATE: 期初仕訳行がありません")
+            current = lines[-1]
+            seq = max(int(r["correction_seq"]) for r in lines) + 1
+            base = f"{fact_key}:OPENING"
+            amount = int(current["amount"])
+            rev_id = oa_insert(db, actor, "journal_lines", {
+                "canonical_fact_key": f"{base}:REV:{seq}",
+                "fact_key": fact_key,
+                "source_entity": "migration_batch_items",
+                "source_id": root_id, "presentation_kind": "OPENING",
+                "source_kind": current["source_kind"],
+                "correction_seq": seq,
+                "correction_event_key": event_key,
+                "rule_id": int(current["rule_id"]),
+                "rule_version": int(current["rule_version"]),
+                "journal_date": current["journal_date"],
+                "debit_account_code": current["credit_account_code"],
+                "debit_account_name": current["credit_account_name"],
+                "debit_sub_name": current["credit_sub_name"],
+                "debit_tax_category": current["credit_tax_category"],
+                "debit_tax_amount": current["credit_tax_amount"],
+                "credit_account_code": current["debit_account_code"],
+                "credit_account_name": current["debit_account_name"],
+                "credit_sub_name": current["debit_sub_name"],
+                "credit_tax_category": current["debit_tax_category"],
+                "credit_tax_amount": current["debit_tax_amount"],
+                "amount": amount,
+                "summary": (current["summary"] or "")[:200],
+                "export_batch_id": current["export_batch_id"],
+                "reversal_of_line_id": int(current["id"]),
+                "created_by": actor.user_id,
+                "created_at": datetime.utcnow()})
+            cor_id = oa_insert(db, actor, "journal_lines", {
+                "canonical_fact_key": f"{base}:COR:{seq}",
+                "fact_key": fact_key,
+                "source_entity": "migration_batch_items",
+                "source_id": root_id, "presentation_kind": "OPENING",
+                "source_kind": current["source_kind"],
+                "correction_seq": seq,
+                "correction_event_key": None,
+                "rule_id": int(current["rule_id"]),
+                "rule_version": int(current["rule_version"]),
+                "journal_date": current["journal_date"],
+                "debit_account_code": values["debit_account_code"],
+                "debit_account_name": values["debit_account_name"],
+                "debit_sub_name": None, "debit_tax_category": None,
+                "debit_tax_amount": None,
+                "credit_account_code": values["credit_account_code"],
+                "credit_account_name": values["credit_account_name"],
+                "credit_sub_name": None, "credit_tax_category": None,
+                "credit_tax_amount": None,
+                "amount": amount,
+                "summary": (current["summary"] or "")[:200],
+                "export_batch_id": current["export_batch_id"],
+                "reversal_of_line_id": None,
+                "created_by": actor.user_id,
+                "created_at": datetime.utcnow()})
+            audit106(db, actor, "g106.opening_accounting.reclassify",
+                     "migration_batch_items", root_id, ref=event_key)
+            return {"rev_line_id": int(rev_id),
+                    "cor_line_id": int(cor_id), "correction_seq": seq}
+        return write(operation)
+
+
+    # -- B7 module D additions (spec section 13: four accounting
+    # reports + transcription boundary) ------------------------------
+    # All four reports are read-only derivations for internal
+    # management / accounting linkage (CF-06-05: NOT 04 statutory
+    # documents). Rendering reuses the 04 document base
+    # (pdf_export.build_pdf_isolated); nothing is registered in
+    # document_templates. Outputs are stored via stored_files
+    # versioning + file_links (B7-C-8, the B6 go-live report form;
+    # no new meta table). Amounts are yen; the sign convention
+    # "balance increase is positive" is stated on every report.
+    # Generation never writes to a normative source or a business
+    # entity (C-B7-13, this road's share: report generation +
+    # opening-fact reading).
+    from backend.pdf_export import build_pdf_isolated as _d_pdf
+
+    D_REPORT_SIGN = "残高増加を正"
+    D_HELD_CATEGORIES = (
+        "OWNER_RENT", "OWNER_OTHER", "DEPOSIT", "UNALLOCATED",
+        "UNIDENTIFIED", "ADVANCE")
+    D_RECLASS_TYPES = ("RECLASSIFICATION", "ADVANCE_MATURITY")
+    D_OWN_CATEGORY = "COMPANY_FUNDS"
+
+    def _d_cell(value):
+        if value is None:
+            return ""
+        if isinstance(value, (dict, list)):
+            return _canonical(value)
+        return value
+
+    def _d_store_report(db, actor, kind, title, columns, labels, rows,
+                        extra):
+        import csv as _csv
+        import io as _io
+        buf = _io.StringIO()
+        buf.write(f"# {title}\n")
+        buf.write(f"# 符号規約: {D_REPORT_SIGN}（残高増加を正）\n")
+        writer = _csv.writer(buf)
+        writer.writerow(labels)
+        for row in rows:
+            writer.writerow([_d_cell(row.get(key)) for key in columns])
+        if extra.get("exclusions"):
+            buf.write("# exclusions\n")
+            for exclusion in extra["exclusions"]:
+                buf.write("# " + _canonical(exclusion) + "\n")
+        csv_text = buf.getvalue()
+        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        pdf_rows = [[str(_d_cell(row.get(key))) for key in columns]
+                    for row in rows]
+        pdf_bytes = _d_pdf(
+            labels, pdf_rows, "management_report", now,
+            str(actor.user_id), 60,
+            context={"title": f"{title}（符号規約：{D_REPORT_SIGN}）"})
+        version = int(db.execute(
+            """SELECT COUNT(*) AS n FROM stored_files
+               WHERE tenant_id=? AND storage_key LIKE ?""",
+            (TENANT_ID, f"g106/accounting-reports/{kind}/%"),
+        ).fetchone()["n"]) + 1
+        entity_id = int(db.execute(
+            """SELECT COALESCE(MAX(entity_id),0) AS m FROM file_links
+               WHERE tenant_id=? AND entity_type='ACCOUNTING_REPORT'""",
+            (TENANT_ID,)).fetchone()["m"]) + 1
+        ids = {}
+        import hashlib as _hl
+        for fmt, data, mime in (
+                ("csv", csv_text.encode("utf-8"), "text/csv"),
+                ("pdf", pdf_bytes, "application/pdf")):
+            digest = _hl.sha256(data).hexdigest()
+            storage_key = (f"g106/accounting-reports/{kind}/"
+                           f"v{version}.{fmt}")
+            file_id = insert(db, actor, "stored_files", {
+                "storage_key": storage_key,
+                "original_name": f"{kind}-report-v{version}.{fmt}",
+                "mime_type": mime, "size_bytes": len(data),
+                "sha256": digest, "uploaded_by": actor.user_id,
+                "status": "ACTIVE", "created_actor_type": "USER",
+            })
+            insert(db, actor, "file_links", {
+                "file_id": file_id, "entity_type": "ACCOUNTING_REPORT",
+                "entity_id": entity_id, "link_role": "REPORT",
+                "visibility_class": "INTERNAL",
+                "linked_by": actor.user_id,
+            })
+            target = os.path.join(
+                os.environ.get("ATTACHMENT_STORAGE_DIR")
+                or "/app/attachments", storage_key)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as handle:
+                handle.write(data)
+            ids[f"{fmt}_file_id"] = file_id
+        audit106(db, actor, "g106.accounting_report.generated",
+                 "stored_files", ids["pdf_file_id"],
+                 ref=f"{kind}:v{version}")
+        return {
+            "report_kind": kind, "title": title,
+            "sign_convention": D_REPORT_SIGN, "version": version,
+            "columns": labels, "rows": rows, "csv": csv_text,
+            "pdf_base64": __import__("base64").b64encode(
+                pdf_bytes).decode("ascii"),
+            **ids, **extra,
+        }
+
+    # Report 1: opening balance list (spec 13-1, C-B7-11(a)).
+    @router.post("/accounting-reports/opening-balances", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def report_opening_balances(payload: dict,
+                                actor=Depends(require_actor)):
+        values = body_of(payload, ("batch_id", "as_of"))
+        batch_id = values.get("batch_id")
+        as_of = values.get("as_of")
+        if batch_id is not None and not _is_int(batch_id):
+            invalid("batch_id が正しくありません")
+
+        def operation(db):
+            if as_of:
+                rows = []
+                found = db.execute(
+                    """SELECT e.fund_account_id AS aid,
+                              COALESCE(SUM(CASE WHEN e.direction='IN'
+                                  THEN e.amount ELSE -e.amount END),0)
+                                  AS amount
+                       FROM fund_ledger_entries e
+                       WHERE e.tenant_id=? AND e.posting_date<=?
+                       GROUP BY e.fund_account_id
+                       ORDER BY e.fund_account_id""",
+                    (TENANT_ID, str(as_of)[:10])).fetchall()
+                for found_row in found:
+                    account = get(db, "fund_accounts",
+                                  int(found_row["aid"]))
+                    rows.append({
+                        "account_code": account["account_code"],
+                        "account_name": account["account_name"],
+                        "account_type": account["account_type"],
+                        "contract_id": None, "contract_code": None,
+                        "purpose": "LEDGER_DERIVED",
+                        "amount": int(found_row["amount"]),
+                        "root_amount": int(found_row["amount"]),
+                        "item_ref": f"fund_accounts:{account['id']}",
+                        "entry_id": None, "segment_id": None,
+                        "allocations": []})
+                return _d_store_report(
+                    db, actor, "opening-balances",
+                    "期初残高一覧表（任意時点版）",
+                    ("account_code", "account_name", "account_type",
+                     "contract_code", "purpose", "amount", "item_ref"),
+                    ("口座コード", "口座名義", "口座種別", "契约",
+                     "帰属種別", "金額", "根拠 item 参照"),
+                    rows, {"as_of": str(as_of)[:10]})
+            batches = db.execute(
+                """SELECT * FROM migration_batches WHERE tenant_id=?
+                   AND status IN ('RECONCILED', 'CLOSED')
+                   AND migration_kind='INITIAL_ONBOARDING'"""
+                + (" AND id=?" if batch_id is not None else "")
+                + " ORDER BY id",
+                (TENANT_ID, batch_id) if batch_id is not None
+                else (TENANT_ID,)).fetchall()
+            if batch_id is not None and not batches:
+                invalid("E-REPORT-BATCH: RECONCILED 済の批次では"
+                        "ありません")
+            rows = []
+            root_total = 0
+            segment_total = 0
+            for batch in batches:
+                entries = db.execute(
+                    """SELECT * FROM fund_ledger_entries
+                       WHERE tenant_id=? AND migration_batch_id=?
+                         AND source_type='OPENING_BALANCE'
+                         AND reversal_of_id IS NULL
+                       ORDER BY id""",
+                    (TENANT_ID, batch["id"])).fetchall()
+                for entry in entries:
+                    account = get(db, "fund_accounts",
+                                  int(entry["fund_account_id"]))
+                    root_item_id = int(entry["source_id"])
+                    correction = db.execute(
+                        """SELECT posted_amount FROM migration_batch_items
+                           WHERE tenant_id=? AND root_item_id=?
+                             AND item_role='CORRECTION'
+                           ORDER BY correction_seq DESC LIMIT 1""",
+                        (TENANT_ID, root_item_id)).fetchone()
+                    # Section 13.4 settled calibre: the effective
+                    # value applies every landed CORRECTION increment
+                    # to the root.
+                    root_amount = int(
+                        correction["posted_amount"]
+                        if correction is not None
+                        and correction["posted_amount"] is not None
+                        else entry["amount"])
+                    root_total += root_amount
+                    segments = db.execute(
+                        """SELECT * FROM opening_fund_segments
+                           WHERE tenant_id=? AND fund_entry_id=?
+                           ORDER BY id""",
+                        (TENANT_ID, entry["id"])).fetchall()
+                    for segment in segments:
+                        segment_total += int(segment["amount"])
+                        allocations = db.execute(
+                            """SELECT * FROM opening_allocations
+                               WHERE tenant_id=? AND segment_id=?
+                               ORDER BY id""",
+                            (TENANT_ID, segment["id"])).fetchall()
+                        contract_code = None
+                        if segment["contract_id"] is not None:
+                            contract = db.execute(
+                                """SELECT contract_code FROM
+                                   management_contracts
+                                   WHERE tenant_id=? AND id=?""",
+                                (TENANT_ID,
+                                 int(segment["contract_id"]))).fetchone()
+                            contract_code = (contract["contract_code"]
+                                             if contract else None)
+                        rows.append({
+                            "account_code": account["account_code"],
+                            "account_name": account["account_name"],
+                            "account_type": account["account_type"],
+                            "contract_id": segment["contract_id"],
+                            "contract_code": contract_code,
+                            "purpose": segment["purpose"],
+                            "amount": int(segment["amount"]),
+                            "root_amount": root_amount,
+                            "item_ref":
+                                f"migration_batch_items:{root_item_id}",
+                            "entry_id": int(entry["id"]),
+                            "segment_id": int(segment["id"]),
+                            "segment_key": segment["segment_key"],
+                            "segment_status": segment["status"],
+                            "basis_ref":
+                                f"{segment['basis_type']}:"
+                                f"{segment['basis_key']}",
+                            "allocations": [{
+                                "id": int(a["id"]),
+                                "ref_object_type": a["ref_object_type"],
+                                "ref_object_id": int(a["ref_object_id"]),
+                                "amount": int(a["amount"]),
+                                "status": a["status"],
+                            } for a in allocations]})
+            return _d_store_report(
+                db, actor, "opening-balances", "期初残高一覧表",
+                ("account_code", "account_name", "account_type",
+                 "contract_code", "purpose", "amount", "root_amount",
+                 "item_ref", "basis_ref"),
+                ("口座コード", "口座名義", "口座種別", "契约",
+                 "帰属種別", "金額", "根金額（実効値）",
+                 "根拠 item 参照", "帰属根拠"),
+                rows, {"root_total": root_total,
+                       "segment_total": segment_total,
+                       "batch_ids": [int(b["id"]) for b in batches]})
+        return write(operation)
+
+    # Report 2: journal listing (spec 13-2, C-B7-11(b)).
+    D_JL_COLUMNS = (
+        "id", "canonical_fact_key", "fact_key", "source_entity",
+        "source_id", "presentation_kind", "source_kind",
+        "correction_seq", "correction_event_key", "rule_id",
+        "rule_version", "journal_date", "debit_account_code",
+        "debit_account_name", "debit_sub_name", "debit_tax_category",
+        "debit_tax_amount", "credit_account_code", "credit_account_name",
+        "credit_sub_name", "credit_tax_category", "credit_tax_amount",
+        "amount", "summary", "export_batch_id", "reversal_of_line_id")
+
+    @router.post("/accounting-reports/journal-listing", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def report_journal_listing(payload: dict,
+                               actor=Depends(require_actor)):
+        values = body_of(payload, ("batch_id", "period_from",
+                                   "period_to"))
+        batch_id = values.get("batch_id")
+        period_from = values.get("period_from")
+        period_to = values.get("period_to")
+        if batch_id is None and not (period_from and period_to):
+            invalid("batch_id 又は期間（period_from/period_to）が"
+                    "必要です")
+
+        def operation(db):
+            landed = db.execute(
+                """SELECT COUNT(*) AS n FROM information_schema.TABLES
+                   WHERE TABLE_SCHEMA=DATABASE()
+                     AND TABLE_NAME='journal_lines'""").fetchone()["n"]
+            if not landed:
+                invalid("E-REPORT-SOURCE: journal_lines は未落位です"
+                        "（迁移 v33）")
+            exclusions = []
+            batch_info = None
+            if batch_id is not None:
+                batch = db.execute(
+                    """SELECT * FROM journal_export_batches
+                       WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, batch_id)).fetchone()
+                if batch is None:
+                    raise HTTPException(404, "対象データが見つかりません")
+                batch_info = {
+                    "batch_id": int(batch["id"]),
+                    "batch_code": batch["batch_code"],
+                    "mode": batch["mode"], "status": batch["status"],
+                    "format": batch["format"],
+                    "period_month": batch["period_month"],
+                    "total_debit": int(batch["total_debit"]),
+                    "total_credit": int(batch["total_credit"])}
+                exclusions = _loads(batch["exclusions_json"]) or []
+                lines = db.execute(
+                    """SELECT * FROM journal_lines
+                       WHERE tenant_id=? AND export_batch_id=?
+                       ORDER BY journal_date, id""",
+                    (TENANT_ID, batch_id)).fetchall()
+            else:
+                lines = db.execute(
+                    """SELECT * FROM journal_lines
+                       WHERE tenant_id=? AND journal_date>=?
+                         AND journal_date<=?
+                       ORDER BY journal_date, id""",
+                    (TENANT_ID, str(period_from)[:10],
+                     str(period_to)[:10])).fetchall()
+                batches = db.execute(
+                    """SELECT exclusions_json FROM journal_export_batches
+                       WHERE tenant_id=? AND period_month>=?
+                         AND period_month<=?""",
+                    (TENANT_ID, str(period_from)[:7],
+                     str(period_to)[:7])).fetchall()
+                for brow in batches:
+                    exclusions.extend(_loads(brow["exclusions_json"])
+                                      or [])
+                batch_info = {"period_from": str(period_from)[:10],
+                              "period_to": str(period_to)[:10]}
+            rows = []
+            for line in lines:
+                row = {key: (str(line[key]) if key == "journal_date"
+                             else line[key]) for key in D_JL_COLUMNS}
+                row.update(batch_info)
+                rows.append(row)
+            columns = D_JL_COLUMNS + ("batch_code",)
+            return _d_store_report(
+                db, actor, "journal-listing", "仕訳一覧表",
+                columns, columns, rows,
+                {"batch": batch_info, "exclusions": exclusions})
+        return write(operation)
+
+    # Report 3: custody (azukari) changes (spec 13-3, C-B7-12(a)).
+    @router.post("/accounting-reports/custody-changes", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def report_custody_changes(payload: dict,
+                               actor=Depends(require_actor)):
+        values = body_of(payload, ("period_from", "period_to"),
+                         required=("period_from", "period_to"))
+        period_from = str(values["period_from"])[:10]
+        period_to = str(values["period_to"])[:10]
+        if not period_from < period_to:
+            invalid("E-REPORT-PERIOD: period_from は period_to より"
+                    "前でなければなりません")
+
+        def operation(db):
+            held = ",".join(f"'{c}'" for c in D_HELD_CATEGORIES)
+            opening_rows = db.execute(
+                f"""SELECT management_contract_id AS cid,
+                       COALESCE(SUM(CASE WHEN direction='IN'
+                           THEN amount ELSE -amount END),0) AS total
+                    FROM fund_ledger_entries
+                    WHERE tenant_id=? AND fund_category<>'COMPANY_FUNDS'
+                      AND ((fund_category IN ({held}) AND posting_date<?)
+                           OR (migration_batch_id IS NOT NULL
+                               AND posting_date<?))
+                    GROUP BY management_contract_id""",
+                (TENANT_ID, period_from, period_to)).fetchall()
+            opening = {r["cid"]: int(r["total"]) for r in opening_rows}
+            movements = db.execute(
+                f"""SELECT * FROM fund_ledger_entries
+                    WHERE tenant_id=? AND posting_date>=?
+                      AND posting_date<? AND migration_batch_id IS NULL
+                      AND fund_category IN ({held}, 'COMPANY_FUNDS')
+                    ORDER BY id""",
+                (TENANT_ID, period_from, period_to)).fetchall()
+            groups = {}
+            for entry in movements:
+                groups.setdefault(entry["transaction_group_id"],
+                                  []).append(entry)
+            bank = {}
+            attribution = {}
+            conversion = {}
+            conversion_refs = {}
+
+            def _add(table, cid, amount):
+                table[cid] = table.get(cid, 0) + amount
+
+            for group_id, legs in groups.items():
+                held_legs = [e for e in legs
+                             if e["fund_category"] != D_OWN_CATEGORY]
+                if not held_legs:
+                    continue
+                is_reclass = any(
+                    e["entry_type"] in D_RECLASS_TYPES for e in legs)
+                crossing = is_reclass and any(
+                    e["fund_category"] == D_OWN_CATEGORY for e in legs)
+                for leg in held_legs:
+                    signed = (int(leg["amount"])
+                              if leg["direction"] == "IN"
+                              else -int(leg["amount"]))
+                    cid = leg["management_contract_id"]
+                    if not is_reclass:
+                        _add(bank, cid, signed)
+                    elif crossing:
+                        _add(conversion, cid, signed)
+                        conversion_refs.setdefault(cid, set()).add(
+                            f"{leg['source_type']}:{leg['source_id']}")
+                    else:
+                        _add(attribution, cid, signed)
+            contract_ids = (set(opening) | set(bank) | set(attribution)
+                            | set(conversion))
+            rows = []
+            for cid in sorted(contract_ids,
+                              key=lambda v: (v is None, v or 0)):
+                bank_net = bank.get(cid, 0)
+                row_opening = opening.get(cid, 0)
+                row_attr = attribution.get(cid, 0)
+                row_conv = conversion.get(cid, 0)
+                contract_code = None
+                if cid is not None:
+                    contract = db.execute(
+                        """SELECT contract_code FROM management_contracts
+                           WHERE tenant_id=? AND id=?""",
+                        (TENANT_ID, cid)).fetchone()
+                    contract_code = (contract["contract_code"]
+                                     if contract else None)
+                rows.append({
+                    "contract_id": cid, "contract_code": contract_code,
+                    "opening_balance": row_opening,
+                    "bank_in": max(bank_net, 0) if bank_net else 0,
+                    "bank_out": max(-bank_net, 0) if bank_net else 0,
+                    "bank_net": bank_net,
+                    "attribution_change": row_attr,
+                    "nature_conversion": row_conv,
+                    "nature_conversion_refs":
+                        sorted(conversion_refs.get(cid, set())),
+                    "closing_balance":
+                        row_opening + bank_net + row_attr + row_conv})
+            # bank_in / bank_out must be gross, not the net split:
+            # recompute gross from the non-reclass held legs.
+            gross = {}
+            for group_id, legs in groups.items():
+                if any(e["entry_type"] in D_RECLASS_TYPES for e in legs):
+                    continue
+                for leg in legs:
+                    if leg["fund_category"] == D_OWN_CATEGORY:
+                        continue
+                    cid = leg["management_contract_id"]
+                    pair = gross.setdefault(cid, [0, 0])
+                    if leg["direction"] == "IN":
+                        pair[0] += int(leg["amount"])
+                    else:
+                        pair[1] += int(leg["amount"])
+            for row in rows:
+                pair = gross.get(row["contract_id"], [0, 0])
+                row["bank_in"], row["bank_out"] = pair
+            return _d_store_report(
+                db, actor, "custody-changes", "預り金増減表",
+                ("contract_code", "opening_balance", "bank_in",
+                 "bank_out", "attribution_change", "nature_conversion",
+                 "nature_conversion_refs", "closing_balance"),
+                ("契约", "期初残高", "当期実銀行増減（入）",
+                 "当期実銀行増減（出）", "帰属変化", "性質転換",
+                 "性質転換根拠事実参照", "期末残高"),
+                rows, {"period_from": period_from,
+                       "period_to": period_to})
+        return write(operation)
+
+    # Report 4: go-live verification summary (spec 13-4, C-B7-12(b)).
+    # The column definition IS the B6 go-live completion report's:
+    # this derivation reuses the same open-case query, case_present
+    # (whose F11 amount comes from f11_payload_amount, the single
+    # payload reader) and impact split -- no second item definition.
+    @router.post("/accounting-reports/go-live-summary", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def report_go_live_summary(payload: dict,
+                               actor=Depends(require_actor)):
+        values = body_of(payload, ("plan_id", "customer_confirmation"),
+                         required=("plan_id",))
+        plan_id = values["plan_id"]
+        if not _is_int(plan_id):
+            invalid("E-REPORT-PLAN: plan_id must be an integer")
+        confirmation = values.get("customer_confirmation")
+        if not isinstance(confirmation, dict) \
+                or not confirmation.get("confirmed_by"):
+            invalid("E-REPORT-CONFIRMATION: customer_confirmation with "
+                    "confirmed_by is mandatory for the go-live report")
+
+        def operation(db):
+            plan = get(db, "onboarding_plans", plan_id)
+            found = db.execute(
+                """SELECT * FROM operation_cases WHERE tenant_id=?
+                   AND status IN ('OPEN', 'IN_PROGRESS', 'ESCALATED')
+                   ORDER BY id""", (TENANT_ID,)).fetchall()
+            open_cases = [case_present(db, row) for row in found]
+            split = {"BLOCKING": 0, "NON_BLOCKING": 0}
+            f11_total = 0
+            for case in open_cases:
+                split[case["go_live_impact"]] = \
+                    split.get(case["go_live_impact"], 0) + 1
+                if case.get("amount"):
+                    f11_total += int(case["amount"])
+            rows = [{
+                "case_code": c.get("case_code"),
+                "case_type": c.get("case_type"),
+                "status": c.get("status"),
+                "go_live_impact": c.get("go_live_impact"),
+                "owner_user_id": c.get("owner_user_id"),
+                "due_date": (str(c["due_date"])[:10]
+                             if c.get("due_date") else None),
+                "amount": c.get("amount"),
+                "ref_object_type": c.get("ref_object_type"),
+                "ref_object_id": c.get("ref_object_id"),
+            } for c in open_cases]
+            return _d_store_report(
+                db, actor, "go-live-summary", "導入検証サマリ",
+                ("case_code", "case_type", "status", "go_live_impact",
+                 "owner_user_id", "due_date", "amount",
+                 "ref_object_type", "ref_object_id"),
+                ("case コード", "case 種別", "状態",
+                 "go_live_impact", "責任者", "処置期限", "金額",
+                 "関聯種別", "関聯 ID"),
+                rows, {
+                    "plan_id": int(plan["id"]),
+                    "plan_code": plan["plan_code"],
+                    "open_cases_total": len(rows),
+                    "go_live_impact_counts": split,
+                    "f11_amount_total": f11_total,
+                    "blocking": d_blocking_count(db),
+                    "customer_confirmation": confirmation})
+        return write(operation)
+
 
 
     app.include_router(router)
