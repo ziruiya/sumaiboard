@@ -9284,10 +9284,86 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "already_linked": already_linked}
         return write(operation)
 
+    # Spec 19-7 threshold: an anchoring failure that is still
+    # outstanding more than this many hours after it occurred is a
+    # long-term anchor-channel failure.
+    ANCHOR_FAILURE_ESCALATION_HOURS = 72
+
+    def _anchor_failure_notice(db, actor, case):
+        """Spec 19-7 customer notice for one long-failed anchor case.
+
+        Generated through the same LOCAL incident_notices path the
+        local-notice endpoint writes (source LOCAL, OPEN,
+        ALL_TENANTS), with a deterministic notice_key per case so a
+        re-run of the sweep never creates a second notice for the
+        same case. The wording states facts only (the anchoring has
+        not completed; retry and recovery work continue) and never
+        speaks of data loss. Returns True when a notice was created.
+        """
+        notice_key = f"ANCHOR-FAIL-CASE-{int(case['id'])}"
+        existing = db.execute(
+            """SELECT id FROM incident_notices WHERE tenant_id=?
+               AND notice_key=?""",
+            (TENANT_ID, notice_key)).fetchone()
+        if existing is not None:
+            return False
+        if case["ref_object_type"] == "audit_anchors":
+            anchor = db.execute(
+                """SELECT anchor_request_id, created_at
+                   FROM audit_anchors WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, case["ref_object_id"])).fetchone()
+            request_id = (anchor["anchor_request_id"]
+                          if anchor is not None else
+                          str(case["ref_object_id"]))
+            failed_at = (anchor["created_at"]
+                         if anchor is not None else None)
+            subject = f"锚定要求 {request_id}"
+            when = (f"（失敗発生：{failed_at}）"
+                    if failed_at is not None else "")
+        else:
+            subject = ("锚定通道の検証異常による锚定停止 "
+                       f"(trigger {int(case['ref_object_id'])})")
+            when = ""
+        title = "锚定通道の長期障害のお知らせ"
+        body = (f"{subject} の外部锚定が失敗したまま72時間を"
+                f"超えて継続しています{when}。外部锚定はまだ"
+                "完了していません。再試行と復旧作業を継続して"
+                "います。")
+        db.execute(
+            """INSERT INTO incident_notices
+               (tenant_id, notice_key, title, body, severity, status,
+                effective_from, effective_to, visible_scope,
+                visible_tenants, source, signature, supersedes_id,
+                created_by, created_at)
+               VALUES (?,?,?,?, 'HIGH', 'OPEN', NULL, NULL,
+                       'ALL_TENANTS', NULL, 'LOCAL', NULL, NULL, ?,
+                       UTC_TIMESTAMP())""",
+            (TENANT_ID, notice_key, title, body, actor.user_id))
+        notice_id = db.execute(
+            "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+        audit106(db, actor, "g106.incident_notice.auto_create",
+                 "incident_notices", notice_id, ref=notice_key,
+                 note=(f"spec 19-7: anchor failure case "
+                       f"{int(case['id'])} outstanding >72h"))
+        return True
+
     @router.post("/operation-cases/escalate-overdue",
                  dependencies=[Depends(g106_write)])
     def escalate_overdue_cases(actor=Depends(require_actor)):
-        """Spec 11.4 / F11: matters past their due date escalate."""
+        """Spec 11.4 / F11: matters past their due date escalate.
+
+        Spec 19-7 (B9 rework): ANCHOR_FAILURE matters carry no
+        due_date, so the due-date branch can never reach them. A
+        second branch therefore escalates an ANCHOR_FAILURE matter
+        whose failure is still outstanding more than 72 hours after
+        it occurred (the referenced audit_anchors row is still
+        FAILED / RETRY_EXHAUSTED, or the referenced SUSPENSION
+        trigger is still PENDING), measured on the same DB clock
+        (UTC_TIMESTAMP) that stamps the failure records and that
+        the due-date branch above already uses (CURRENT_DATE).
+        Each such escalation also generates the factual customer
+        notice of spec 19-7 through the LOCAL notice path.
+        """
         def operation(db):
             rows = db.execute(
                 """SELECT * FROM operation_cases WHERE tenant_id=?
@@ -9304,7 +9380,50 @@ def register_g106_routes(app, connect, require_actor, audit,
                          ref=f"{row['status']}->ESCALATED",
                          note="overdue sweep")
                 escalated.append(int(row["id"]))
-            return {"escalated": escalated, "count": len(escalated)}
+            anchor_rows = db.execute(
+                """SELECT c.* FROM operation_cases c
+                   WHERE c.tenant_id=? AND c.case_type='ANCHOR_FAILURE'
+                     AND c.status IN ('OPEN', 'IN_PROGRESS')
+                     AND (
+                       (c.ref_object_type='audit_anchors' AND EXISTS (
+                           SELECT 1 FROM audit_anchors a
+                           WHERE a.tenant_id=c.tenant_id
+                             AND a.id=c.ref_object_id
+                             AND a.status IN ('FAILED',
+                                              'RETRY_EXHAUSTED')
+                             AND a.created_at < UTC_TIMESTAMP()
+                                 - INTERVAL ? HOUR))
+                       OR
+                       (c.ref_object_type='anchor_triggers' AND EXISTS (
+                           SELECT 1 FROM anchor_triggers t
+                           WHERE t.tenant_id=c.tenant_id
+                             AND t.id=c.ref_object_id
+                             AND t.trigger_kind='SUSPENSION'
+                             AND t.process_status='PENDING'
+                             AND t.created_at < UTC_TIMESTAMP()
+                                 - INTERVAL ? HOUR))
+                     )
+                   ORDER BY c.id""",
+                (TENANT_ID, ANCHOR_FAILURE_ESCALATION_HOURS,
+                 ANCHOR_FAILURE_ESCALATION_HOURS)).fetchall()
+            anchor_escalated = []
+            notices_created = 0
+            for row in anchor_rows:
+                if int(row["id"]) in escalated:
+                    continue
+                update(db, actor, "operation_cases", row,
+                       {"status": "ESCALATED"})
+                audit106(db, actor, "g106.operation_cases.transition",
+                         "operation_cases", row["id"],
+                         ref=f"{row['status']}->ESCALATED",
+                         note="anchor failure >72h sweep (spec 19-7)")
+                escalated.append(int(row["id"]))
+                anchor_escalated.append(int(row["id"]))
+                if _anchor_failure_notice(db, actor, row):
+                    notices_created += 1
+            return {"escalated": escalated, "count": len(escalated),
+                    "anchor_escalated": anchor_escalated,
+                    "notices_created": notices_created}
         return write(operation)
 
     @router.post("/operation-cases", status_code=201,
