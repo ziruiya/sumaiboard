@@ -362,6 +362,12 @@ ERROR_CATALOG = frozenset({
     "E-FORMAT-CODE-MISSING",
     # B7 module D additions (section 13 accounting reports)
     "E-REPORT-PERIOD", "E-REPORT-SOURCE", "E-REPORT-BATCH",
+    # B8 module A additions (section 14 owner portal)
+    "E-PORTAL-EVIDENCE", "E-PORTAL-STATE", "E-PORTAL-SUSPENDED",
+    "E-PORTAL-QUALIFICATION", "E-PORTAL-INVITATION",
+    "E-PORTAL-INVITATION-EXPIRED", "E-PORTAL-SUCCESSION",
+    "E-PORTAL-PARTY", "E-PORTAL-BINDING", "E-PORTAL-DELIVERY-TARGET",
+    "E-PORTAL-PAPER-BULK", "E-PORTAL-PAPER-EVIDENCE",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -12439,5 +12445,828 @@ def register_g106_routes(app, connect, require_actor, audit,
         return write(operation)
 
 
+
+
+    # =================================================================
+    # B8 module A additions (spec section 14 owner portal, build brief
+    # section 4 road A): the section 14.1 enablement decision with
+    # mandatory evidence references and evidence version binding, the
+    # section 14.2 continuing-qualification gate consumed at the head
+    # of every portal request (B8-C-9 single consumption gate: the
+    # three premise digests are recomputed in one read and compared
+    # with the decision row; a mismatch suspends the landlord scope in
+    # a committed side transaction before the request is refused), the
+    # section 14.3 invitation lifecycle (the single active credential
+    # per landlord is structurally guaranteed by the v34 partial
+    # unique uq_portal_invitation_active), and the section 14.4
+    # delivery semantics (a portal download registers a delivery
+    # attempt in domain_g104's document_deliveries; whether the
+    # attempt completes is read from the 04-side evaluation, never
+    # recomputed here; paper-delivery recording stops in bulk at
+    # MAILED and reaches DELIVERED only individually with evidence).
+    # Self-assigned codes: E-PORTAL-EVIDENCE, E-PORTAL-STATE,
+    # E-PORTAL-SUSPENDED, E-PORTAL-QUALIFICATION, E-PORTAL-INVITATION,
+    # E-PORTAL-INVITATION-EXPIRED, E-PORTAL-SUCCESSION, E-PORTAL-PARTY,
+    # E-PORTAL-BINDING, E-PORTAL-DELIVERY-TARGET, E-PORTAL-PAPER-BULK,
+    # E-PORTAL-PAPER-EVIDENCE (registered in ERROR_CATALOG above).
+    # =================================================================
+    import secrets as _b8_secrets
+
+    # Auth configuration key set for the section 14.1 evidence binding
+    # (B8-C-9 inventory, surveyed from main.py SYSTEM_CONFIG_DEFAULTS
+    # and the auth.* writers at build time): every auth.* policy key.
+    # The MFA policy key auth.mfa_required_roles is part of the set.
+    B8_AUTH_CONFIG_KEYS = (
+        "auth.mfa_required_roles",
+        "auth.password_min_length",
+        "auth.password_require_uppercase",
+        "auth.password_require_lowercase",
+        "auth.password_require_number",
+        "auth.password_require_symbol",
+        "auth.password_history_count",
+        "auth.login_max_failed_attempts",
+        "auth.login_lock_duration_minutes",
+        "auth.login_rate_limit_count",
+        "auth.login_rate_limit_window_minutes",
+        "auth.session_idle_timeout_minutes",
+        "auth.session_absolute_timeout_hours",
+        "auth.password_reset_link_ttl_minutes",
+        "auth.policy_epoch",
+        "auth.mfa_key_check",
+    )
+
+    def b8_auth_config_hash(db):
+        placeholders = ", ".join("?" for _ in B8_AUTH_CONFIG_KEYS)
+        rows = db.execute(
+            f"""SELECT config_key, value_json FROM system_configs
+                WHERE config_key IN ({placeholders})""",
+            tuple(B8_AUTH_CONFIG_KEYS)).fetchall()
+        found = {row["config_key"]: _loads(row["value_json"])
+                 for row in rows}
+        material = {key: found.get(key) for key in B8_AUTH_CONFIG_KEYS}
+        return _sha256(_canonical(material))
+
+    def b8_visibility_digest(db):
+        # Digest target (B8-C-9 (ii)): every file_links row's
+        # (entity_type, entity_id, link_role, visibility_class) tuple.
+        rows = db.execute(
+            """SELECT entity_type, entity_id, link_role,
+                      visibility_class FROM file_links
+               WHERE tenant_id=? ORDER BY entity_type, entity_id,
+                      link_role, visibility_class, file_id""",
+            (TENANT_ID,)).fetchall()
+        material = [[row["entity_type"], int(row["entity_id"]),
+                     row["link_role"], row["visibility_class"]]
+                    for row in rows]
+        return _sha256(_canonical(material))
+
+    def b8_destination_digest(db):
+        # Digest target (surveyed at build time): the APPROVED
+        # destination set = remittance_destinations rows in status
+        # 'ACTIVE' (the status a destination reaches only through the
+        # g102 confirm flow: register by hq_finance, confirm by
+        # executive, confirmer != registrar). Identity + bank fields +
+        # effective date + confirmer are digested.
+        rows = db.execute(
+            """SELECT id, payee_party_id, destination_version,
+                      bank_code, branch_code, bank_account_type,
+                      bank_account_number, bank_account_holder,
+                      effective_from, confirmed_by
+               FROM remittance_destinations
+               WHERE tenant_id=? AND status='ACTIVE' ORDER BY id""",
+            (TENANT_ID,)).fetchall()
+        material = [[int(row["id"]), int(row["payee_party_id"]),
+                     int(row["destination_version"]), row["bank_code"],
+                     row["branch_code"], row["bank_account_type"],
+                     row["bank_account_number"],
+                     row["bank_account_holder"],
+                     str(row["effective_from"]), row["confirmed_by"]]
+                    for row in rows]
+        return _sha256(_canonical(material))
+
+    def b8_premises(db):
+        from backend.deployment_context import deployment_id as _dep_id
+        return {
+            "auth_config_hash": b8_auth_config_hash(db),
+            "visibility_digest": b8_visibility_digest(db),
+            "destination_digest": b8_destination_digest(db),
+            "deployment_id": _dep_id(),
+            "app_version": os.environ.get("APP_VERSION", "3.5.0"),
+        }
+
+    def b8_portal_insert(db, values):
+        now = datetime.utcnow()
+        values = dict(values)
+        values.setdefault("created_at", now)
+        values.setdefault("updated_at", now)
+        columns = ", ".join(values.keys())
+        placeholders = ", ".join("?" for _ in values)
+        db.execute(
+            f"""INSERT INTO portal_enablement (tenant_id, {columns})
+                VALUES (?, {placeholders})""",
+            (TENANT_ID, *values.values()))
+        return db.execute(
+            "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+
+    def b8_portal_update(db, row, values):
+        assignments = ", ".join(f"{key}=?" for key in values)
+        db.execute(
+            f"""UPDATE portal_enablement SET {assignments},
+                updated_at=?, version=version+1
+                WHERE tenant_id=? AND id=?""",
+            (*values.values(), datetime.utcnow(), TENANT_ID, row["id"]))
+
+    def b8_enablement_row(db, *, lock=False):
+        return db.execute(
+            """SELECT * FROM portal_enablement WHERE tenant_id=?
+               AND row_kind='ENABLEMENT' ORDER BY id LIMIT 1"""
+            + (" FOR UPDATE" if lock else ""),
+            (TENANT_ID,)).fetchone()
+
+    def b8_validate_checklist(db, checklist):
+        if not isinstance(checklist, list) or not checklist:
+            invalid("E-PORTAL-EVIDENCE: checklist with evidence "
+                    "references is mandatory for an enablement decision")
+        premises = b8_premises(db)
+        bound_items = []
+        for item in checklist:
+            if not isinstance(item, dict):
+                invalid("E-PORTAL-EVIDENCE: checklist items must be "
+                        "objects")
+            file_id = item.get("evidence_file_id")
+            verified_by = item.get("verified_by")
+            verified_at = item.get("verified_at")
+            if not item.get("key") or not _is_int(file_id) \
+                    or not _is_int(verified_by) or not verified_at:
+                invalid("E-PORTAL-EVIDENCE: every checklist item "
+                        "requires an evidence file reference, a "
+                        "verifier and a verification time")
+            evidence = db.execute(
+                """SELECT id FROM stored_files WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, file_id)).fetchone()
+            if evidence is None:
+                invalid("E-PORTAL-EVIDENCE: evidence file "
+                        f"{file_id} does not exist")
+            bound_items.append({
+                "key": item["key"], "evidence_file_id": file_id,
+                "verified_by": verified_by,
+                "verified_at": verified_at,
+                "bound_auth_config_hash": premises["auth_config_hash"],
+                "bound_deployment_id": premises["deployment_id"],
+                "bound_app_version": premises["app_version"],
+            })
+        return bound_items, premises
+
+    @router.get("/portal/enablement",
+                dependencies=[Depends(g106_read)])
+    def b8_get_enablement(actor=Depends(require_actor)):
+        with connect() as db:
+            row = b8_enablement_row(db)
+            if row is None:
+                raise HTTPException(404, "開放判定はまだ行われていません")
+            out = present(row)
+            current = b8_premises(db)
+            stored = _loads(row["premise_digests"]) or {}
+            out["current_premises"] = current
+            out["premises_match"] = all(
+                stored.get(key) == current[key] for key in
+                ("auth_config_hash", "visibility_digest",
+                 "destination_digest", "deployment_id", "app_version"))
+            return out
+
+    @router.post("/portal/enablement/decide",
+                 dependencies=[Depends(executive)])
+    def b8_decide_enablement(payload: dict,
+                             actor=Depends(require_actor)):
+        values = body_of(payload, ("decision", "checklist"),
+                         required=("decision",))
+        if values["decision"] not in ("ENABLED", "DISABLED"):
+            invalid("E-PORTAL-STATE: decision must be ENABLED or "
+                    "DISABLED")
+
+        def operation(db):
+            row = b8_enablement_row(db, lock=True)
+            if row is not None and row["decision"] == "SUSPENDED" \
+                    and values["decision"] == "ENABLED":
+                conflict("E-PORTAL-SUSPENDED: a suspended enablement "
+                         "is restored only through the section 14.1 "
+                         "re-evaluation path")
+            if values["decision"] == "ENABLED":
+                bound_items, premises = b8_validate_checklist(
+                    db, values.get("checklist"))
+                fields = {
+                    "decision": "ENABLED", "decided_by": actor.user_id,
+                    "decided_at": datetime.utcnow(),
+                    "checklist": _canonical(bound_items),
+                    "evidence_file_id": bound_items[0]["evidence_file_id"],
+                    "premise_digests": _canonical(premises),
+                }
+            else:
+                fields = {"decision": "DISABLED",
+                          "decided_by": actor.user_id,
+                          "decided_at": datetime.utcnow()}
+            if row is None:
+                row_id = b8_portal_insert(db, dict(
+                    {"row_kind": "ENABLEMENT",
+                     "enablement_key": TENANT_ID}, **fields))
+            else:
+                b8_portal_update(db, row, fields)
+                row_id = row["id"]
+            audit106(db, actor, "g106.portal.enablement.decided",
+                     "portal_enablement", row_id,
+                     ref=values["decision"])
+            return present(db.execute(
+                """SELECT * FROM portal_enablement
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, row_id)).fetchone())
+        return write(operation)
+
+    @router.post("/portal/enablement/disable",
+                 dependencies=[Depends(executive)])
+    def b8_disable_enablement(payload: dict = None,
+                              actor=Depends(require_actor)):
+        def operation(db):
+            row = b8_enablement_row(db, lock=True)
+            if row is None:
+                invalid("E-PORTAL-STATE: no enablement decision exists")
+            b8_portal_update(db, row, {
+                "decision": "DISABLED", "decided_by": actor.user_id,
+                "decided_at": datetime.utcnow()})
+            audit106(db, actor, "g106.portal.enablement.manual_disabled",
+                     "portal_enablement", row["id"], ref="DISABLED")
+            return present(db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, row["id"])).fetchone())
+        return write(operation)
+
+    @router.post("/portal/enablement/reevaluate",
+                 dependencies=[Depends(executive)])
+    def b8_reevaluate_enablement(payload: dict,
+                                 actor=Depends(require_actor)):
+        values = body_of(payload, ("checklist",),
+                         required=("checklist",))
+
+        def operation(db):
+            row = b8_enablement_row(db, lock=True)
+            if row is None:
+                invalid("E-PORTAL-STATE: no enablement decision exists")
+            bound_items, premises = b8_validate_checklist(
+                db, values["checklist"])
+            b8_portal_update(db, row, {
+                "decision": "ENABLED", "decided_by": actor.user_id,
+                "decided_at": datetime.utcnow(),
+                "checklist": _canonical(bound_items),
+                "evidence_file_id": bound_items[0]["evidence_file_id"],
+                "premise_digests": _canonical(premises)})
+            suspended = db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND row_kind='BINDING' AND decision='SUSPENDED'""",
+                (TENANT_ID,)).fetchall()
+            for binding in suspended:
+                snapshot = dict(premises)
+                snapshot["party_id"] = binding["party_id"]
+                b8_portal_update(db, binding, {
+                    "decision": None, "suspension_reason": None,
+                    "premise_digests": _canonical(snapshot)})
+            audit106(db, actor, "g106.portal.enablement.reevaluated",
+                     "portal_enablement", row["id"],
+                     ref=f"suspended_scopes_cleared={len(suspended)}")
+            return present(db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, row["id"])).fetchone())
+        return write(operation)
+
+    # -- section 14.3 invitation lifecycle ----------------------------
+    def b8_succession_held(db, party_id):
+        row = db.execute(
+            """SELECT COUNT(*) AS n FROM succession_mappings
+               WHERE tenant_id=? AND predecessor_party_id=?
+                 AND status<>'CONFIRMED'""",
+            (TENANT_ID, party_id)).fetchone()
+        return int(row["n"]) > 0
+
+    def b8_eligible_contracts(db, party_id):
+        rows = db.execute(
+            """SELECT * FROM management_contracts WHERE tenant_id=?
+               AND owner_party_id=? AND status='ACTIVE' ORDER BY id""",
+            (TENANT_ID, party_id)).fetchall()
+        eligible = []
+        for contract in rows:
+            gone = db.execute(
+                """SELECT COUNT(*) AS n FROM succession_mappings
+                   WHERE tenant_id=? AND contract_id=?
+                     AND predecessor_party_id=? AND status='CONFIRMED'
+                     AND (effective_from IS NULL
+                          OR effective_from<=CURRENT_DATE)""",
+                (TENANT_ID, contract["id"], party_id)).fetchone()
+            if int(gone["n"]) == 0:
+                eligible.append(contract)
+        return eligible
+
+    def b8_party_eligible(db, party_id, contract_id=None):
+        party = db.execute(
+            """SELECT * FROM parties WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, party_id)).fetchone()
+        if party is None:
+            invalid("E-PORTAL-PARTY: landlord party not found")
+        if party["status"] != "ACTIVE":
+            invalid("E-PORTAL-PARTY: landlord identity is not "
+                    "currently valid")
+        if b8_succession_held(db, party_id):
+            invalid("E-PORTAL-SUCCESSION: issuance is held while a "
+                    "succession for this landlord is unconfirmed")
+        contracts = b8_eligible_contracts(db, party_id)
+        if contract_id is not None:
+            if int(contract_id) not in [int(c["id"]) for c in contracts]:
+                invalid("E-PORTAL-PARTY: the contract is outside the "
+                        "landlord's currently valid contract range")
+        elif not contracts:
+            invalid("E-PORTAL-PARTY: the landlord has no currently "
+                    "valid contract range")
+        return party, contracts
+
+    @router.post("/portal/invitations", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def b8_issue_invitation(payload: dict,
+                            actor=Depends(require_actor)):
+        values = body_of(payload, ("party_id", "contract_id",
+                                   "expires_hours"),
+                         required=("party_id",))
+        if not _is_int(values["party_id"]):
+            invalid("E-PORTAL-PARTY: party_id must be an integer")
+        expires_hours = values.get("expires_hours", 72)
+        if not _is_int(expires_hours) or not 1 <= expires_hours <= 720:
+            invalid("E-PORTAL-INVITATION: expires_hours out of range")
+
+        def operation(db):
+            _party, contracts = b8_party_eligible(
+                db, values["party_id"], values.get("contract_id"))
+            contract_id = values.get("contract_id") \
+                or int(contracts[0]["id"])
+            previous = db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND row_kind='INVITATION' AND party_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, values["party_id"])).fetchone()
+            if previous is not None \
+                    and previous["invitation_status"] == "ISSUED" \
+                    and previous["active_key"] is not None:
+                # Reissue: the old credential is revoked first, in
+                # the same transaction, so two live credentials never
+                # coexist (the partial unique also forbids it).
+                b8_portal_update(db, previous, {
+                    "invitation_status": "REVOKED", "active_key": None})
+            credential = "SB-PORTAL-" + _b8_secrets.token_urlsafe(24)
+            now = datetime.utcnow()
+            row_id = b8_portal_insert(db, {
+                "row_kind": "INVITATION", "party_id": values["party_id"],
+                "contract_id": int(contract_id),
+                "credential_hash": _sha256(credential),
+                "invitation_status": "ISSUED",
+                "issued_by": actor.user_id, "issued_at": now,
+                "expires_at": now + timedelta(hours=expires_hours),
+                "previous_invitation_id": (int(previous["id"])
+                                           if previous is not None
+                                           else None),
+                "active_key": f"ACTIVE:{values['party_id']}",
+            })
+            audit106(db, actor, "g106.portal.invitation.issued",
+                     "portal_enablement", row_id,
+                     ref=f"party:{values['party_id']}")
+            return {
+                "id": row_id, "party_id": values["party_id"],
+                "contract_id": int(contract_id),
+                "invitation_status": "ISSUED",
+                "credential": credential,
+                "expires_at": (now + timedelta(hours=expires_hours)
+                               ).isoformat(),
+                "previous_invitation_id": (int(previous["id"])
+                                           if previous is not None
+                                           else None),
+            }
+        return write(operation)
+
+    @router.post("/portal/invitations/{invitation_id}/revoke",
+                 dependencies=[Depends(g106_write)])
+    def b8_revoke_invitation(invitation_id: int, payload: dict = None,
+                             actor=Depends(require_actor)):
+        def operation(db):
+            row = db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND id=? AND row_kind='INVITATION' FOR UPDATE""",
+                (TENANT_ID, invitation_id)).fetchone()
+            if row is None:
+                raise HTTPException(404, "招待が見つかりません")
+            if row["invitation_status"] != "ISSUED":
+                conflict("E-PORTAL-INVITATION: only an ISSUED "
+                         "invitation can be revoked")
+            b8_portal_update(db, row, {
+                "invitation_status": "REVOKED", "active_key": None})
+            audit106(db, actor, "g106.portal.invitation.revoked",
+                     "portal_enablement", invitation_id)
+            return present(db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, invitation_id)).fetchone())
+        return write(operation)
+
+    def b8_expire_invitation(invitation_id):
+        # The EXPIRED transition must survive the refusal of the bind
+        # request itself, so it commits on its own connection (the
+        # reject_audit pattern), never inside the refused transaction.
+        with connect() as db2:
+            row = db2.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND id=? AND row_kind='INVITATION'""",
+                (TENANT_ID, invitation_id)).fetchone()
+            if row is not None \
+                    and row["invitation_status"] == "ISSUED":
+                b8_portal_update(db2, row, {
+                    "invitation_status": "EXPIRED", "active_key": None})
+
+    @router.post("/portal/invitations/bind", status_code=201)
+    def b8_bind_invitation(payload: dict,
+                           actor=Depends(require_actor)):
+        values = body_of(payload, ("credential",),
+                         required=("credential",))
+        if not isinstance(values["credential"], str) \
+                or not values["credential"]:
+            invalid("E-PORTAL-INVITATION: credential is required")
+        credential_hash = _sha256(values["credential"])
+        with connect() as db:
+            probe = db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND row_kind='INVITATION' AND credential_hash=?""",
+                (TENANT_ID, credential_hash)).fetchone()
+        if probe is not None and probe["expires_at"] is not None \
+                and probe["expires_at"] < datetime.utcnow() \
+                and probe["invitation_status"] == "ISSUED":
+            b8_expire_invitation(int(probe["id"]))
+
+        def operation(db):
+            row = db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND row_kind='INVITATION' AND credential_hash=?
+                   FOR UPDATE""",
+                (TENANT_ID, credential_hash)).fetchone()
+            if row is None:
+                invalid("E-PORTAL-INVITATION: unknown credential")
+            if row["invitation_status"] == "EXPIRED" or (
+                    row["expires_at"] is not None
+                    and row["expires_at"] < datetime.utcnow()):
+                invalid("E-PORTAL-INVITATION-EXPIRED: the credential "
+                        "has expired")
+            if row["invitation_status"] != "ISSUED":
+                invalid("E-PORTAL-INVITATION: the credential is no "
+                        "longer usable (consumed or revoked)")
+            party_id = int(row["party_id"])
+            b8_party_eligible(db, party_id, row["contract_id"])
+            existing = db.execute(
+                """SELECT id FROM portal_enablement WHERE tenant_id=?
+                   AND row_kind='BINDING' AND party_id=?
+                   AND binding_status='ACTIVE'""",
+                (TENANT_ID, party_id)).fetchone()
+            if existing is not None:
+                conflict("E-PORTAL-BINDING: an ACTIVE binding already "
+                         "exists for this landlord")
+            account = db.execute(
+                """SELECT * FROM owner_accounts WHERE tenant_id=?
+                   AND user_id=?""",
+                (TENANT_ID, actor.user_id)).fetchone()
+            if account is not None \
+                    and int(account["party_id"]) != party_id:
+                invalid("E-PORTAL-BINDING: this user is already bound "
+                        "to another landlord party")
+            if account is None:
+                insert(db, actor, "owner_accounts", {
+                    "user_id": actor.user_id, "party_id": party_id})
+            snapshot = dict(b8_premises(db))
+            snapshot["party_id"] = party_id
+            binding_id = b8_portal_insert(db, {
+                "row_kind": "BINDING", "party_id": party_id,
+                "contract_id": row["contract_id"],
+                "bound_user_id": actor.user_id,
+                "invitation_id": int(row["id"]),
+                "binding_status": "ACTIVE",
+                "bound_at": datetime.utcnow(),
+                "premise_digests": _canonical(snapshot),
+            })
+            b8_portal_update(db, row, {
+                "invitation_status": "BOUND", "active_key": None})
+            audit106(db, actor, "g106.portal.invitation.bound",
+                     "portal_enablement", binding_id,
+                     ref=f"invitation:{row['id']}")
+            return present(db.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, binding_id)).fetchone())
+        return write(operation)
+
+    # -- section 14.2 continuing qualification (single gate) ----------
+    def b8_persist_scope_change(binding_id, fields, actor, action, note):
+        # Suspension / revocation must be committed even though the
+        # portal request that detected the collapse is refused; the
+        # change therefore commits on its own connection (the
+        # reject_audit pattern) before the refusal is raised.
+        with connect() as db2:
+            row = db2.execute(
+                """SELECT * FROM portal_enablement WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, binding_id)).fetchone()
+            if row is not None:
+                b8_portal_update(db2, row, fields)
+                audit106(db2, actor, action, "portal_enablement",
+                         binding_id, note=note)
+
+    def b8_portal_gate(db, actor, party_id):
+        """The section 14.2 qualification evaluation, consumed at the
+        head of every portal request. Returns the ACTIVE binding row
+        for (party, actor) or raises 403; premise collapse suspends
+        the landlord scope (committed side transaction) and a stale
+        landlord identity revokes the binding, in both cases before
+        the refusal."""
+        enablement = b8_enablement_row(db)
+        if enablement is None or enablement["decision"] != "ENABLED":
+            raise HTTPException(
+                403, "E-PORTAL-QUALIFICATION: the portal is not "
+                     "currently enabled for this tenant")
+        binding = db.execute(
+            """SELECT * FROM portal_enablement WHERE tenant_id=?
+               AND row_kind='BINDING' AND party_id=?
+               AND bound_user_id=? AND binding_status='ACTIVE'
+               ORDER BY id DESC LIMIT 1""",
+            (TENANT_ID, party_id, actor.user_id)).fetchone()
+        if binding is None:
+            raise HTTPException(
+                403, "E-PORTAL-BINDING: no ACTIVE portal binding for "
+                     "this landlord and user")
+        if binding["decision"] == "SUSPENDED":
+            raise HTTPException(
+                403, "E-PORTAL-SUSPENDED: this landlord scope is "
+                     "suspended pending re-evaluation")
+        party = db.execute(
+            """SELECT * FROM parties WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, party_id)).fetchone()
+        if party is None or party["status"] != "ACTIVE" \
+                or not b8_eligible_contracts(db, party_id):
+            b8_persist_scope_change(
+                int(binding["id"]), {"binding_status": "REVOKED"},
+                actor, "g106.portal.binding.revoked_stale_identity",
+                "landlord identity no longer current at evaluation")
+            raise HTTPException(
+                403, "E-PORTAL-BINDING: the bound landlord identity "
+                     "is no longer current; the binding was revoked")
+        stored = _loads(enablement["premise_digests"]) or {}
+        current = b8_premises(db)
+        mismatched = [key for key in ("auth_config_hash",
+                                      "visibility_digest",
+                                      "destination_digest")
+                      if stored.get(key) != current[key]]
+        if mismatched:
+            reason = "premise mismatch: " + ",".join(mismatched)
+            b8_persist_scope_change(
+                int(binding["id"]),
+                {"decision": "SUSPENDED", "suspension_reason": reason},
+                actor, "g106.portal.scope.suspended", reason)
+            raise HTTPException(
+                403, "E-PORTAL-SUSPENDED: " + reason +
+                     "; the landlord scope was suspended")
+        return binding
+
+    def b8_file_party(db, link):
+        entity_type, entity_id = link["entity_type"], int(link["entity_id"])
+        if entity_type == "MANAGEMENT_CONTRACT":
+            row = db.execute(
+                """SELECT owner_party_id FROM management_contracts
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, entity_id)).fetchone()
+            return int(row["owner_party_id"]) if row else None
+        if entity_type == "UNIT":
+            row = db.execute(
+                """SELECT owner_party_id FROM units WHERE tenant_id=?
+                   AND id=?""", (TENANT_ID, entity_id)).fetchone()
+            return int(row["owner_party_id"]) if row else None
+        if entity_type == "LEASE":
+            row = db.execute(
+                """SELECT u.owner_party_id AS p FROM leases l
+                   JOIN units u ON u.tenant_id=l.tenant_id
+                     AND u.id=l.unit_id
+                   WHERE l.tenant_id=? AND l.id=?""",
+                (TENANT_ID, entity_id)).fetchone()
+            return int(row["p"]) if row else None
+        # BUILDING and every other entity type: a building's units
+        # may span several landlords, so no single landlord scope can
+        # be derived; such links are not portal-deliverable.
+        return None
+
+    @router.get("/portal/parties/{party_id}")
+    def b8_portal_view(party_id: int, actor=Depends(require_actor)):
+        with connect() as db:
+            b8_portal_gate(db, actor, party_id)
+            party = get(db, "parties", party_id)
+            contracts = db.execute(
+                """SELECT id, contract_code, status, start_date,
+                          end_date FROM management_contracts
+                   WHERE tenant_id=? AND owner_party_id=?
+                   ORDER BY id""", (TENANT_ID, party_id)).fetchall()
+            files = db.execute(
+                """SELECT l.id AS link_id, l.file_id,
+                          l.entity_type, l.entity_id, l.link_role,
+                          f.original_name, f.sha256
+                   FROM file_links l JOIN stored_files f
+                     ON f.tenant_id=l.tenant_id AND f.id=l.file_id
+                   WHERE l.tenant_id=?
+                     AND l.visibility_class='OWNER_VISIBLE'
+                     AND l.entity_type='MANAGEMENT_CONTRACT'
+                     AND l.entity_id IN (SELECT id FROM
+                         management_contracts WHERE tenant_id=?
+                         AND owner_party_id=?) ORDER BY l.id""",
+                (TENANT_ID, TENANT_ID, party_id)).fetchall()
+            return {
+                "party_id": party_id,
+                "party": present(party),
+                "contracts": [present(c) for c in contracts],
+                "visible_files": [present(f) for f in files],
+            }
+
+    @router.get("/portal/files/{link_id}/download")
+    def b8_portal_download(link_id: int, actor=Depends(require_actor)):
+        with connect() as db:
+            link = db.execute(
+                """SELECT * FROM file_links WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, link_id)).fetchone()
+            if link is None:
+                raise HTTPException(404, "ファイルリンクが見つかりません")
+            party_id = b8_file_party(db, link)
+            if party_id is None:
+                raise HTTPException(
+                    403, "E-PORTAL-BINDING: the file does not belong "
+                         "to a landlord scope")
+            b8_portal_gate(db, actor, party_id)
+            if link["visibility_class"] != "OWNER_VISIBLE":
+                raise HTTPException(
+                    403, "E-PORTAL-QUALIFICATION: the file is not "
+                         "OWNER_VISIBLE")
+
+        def operation(db):
+            link = db.execute(
+                """SELECT * FROM file_links WHERE tenant_id=? AND id=?
+                   FOR UPDATE""", (TENANT_ID, link_id)).fetchone()
+            stored = get(db, "stored_files", int(link["file_id"]))
+            instance = db.execute(
+                """SELECT * FROM document_instances WHERE tenant_id=?
+                   AND file_id=? AND recipient_party_id=?
+                   ORDER BY id DESC LIMIT 1""",
+                (TENANT_ID, int(link["file_id"]), party_id)).fetchone()
+            if instance is None:
+                invalid("E-PORTAL-DELIVERY-TARGET: the file is not "
+                        "bound to a deliverable document instance for "
+                        "this landlord, so no delivery attempt can be "
+                        "registered")
+            attempt = db.execute(
+                """SELECT COALESCE(MAX(attempt_no), 0) AS m
+                   FROM document_deliveries WHERE tenant_id=?
+                   AND instance_id=? FOR UPDATE""",
+                (TENANT_ID, instance["id"])).fetchone()["m"]
+            now = datetime.utcnow()
+            delivery_id = insert(db, actor, "document_deliveries", {
+                "instance_id": int(instance["id"]),
+                "attempt_no": int(attempt) + 1,
+                "method": "PORTAL_VIEW",
+                "destination_snapshot": _canonical(
+                    {"party_id": party_id, "via": "OWNER_PORTAL"}),
+                "package_hash": instance["package_hash"],
+                "consent_id": None, "authorized_at": now,
+                "method_type": "PORTAL_VIEW", "record_format": None,
+                "qualification_check": "FAILED",
+                "initiated_by": actor.user_id, "initiated_at": now,
+                "channel": "SYSTEM_EXECUTED",
+                "execution_idempotency_key":
+                    f"portal-{uuid.uuid4().hex}",
+                "request_hash": _sha256(_canonical({
+                    "channel": "SYSTEM_EXECUTED", "method": "PORTAL_VIEW",
+                    "instance_id": int(instance["id"]),
+                    "party_id": party_id,
+                    "attempt_no": int(attempt) + 1})),
+                "status": "INITIATED",
+            })
+            audit106(db, actor, "g106.portal.download",
+                     "document_deliveries", delivery_id,
+                     ref=f"file:{link['file_id']}")
+            return {
+                "link_id": link_id, "file_id": int(link["file_id"]),
+                "original_name": stored["original_name"],
+                "sha256": stored["sha256"],
+                "size_bytes": int(stored["size_bytes"]),
+                "delivery_id": delivery_id,
+                "delivery_registered": True,
+            }
+        return write(operation)
+
+    # -- section 14.4 paper delivery recording -------------------------
+    def b8_paper_record(db, actor, instance, target_status,
+                        evidence_file_id):
+        attempt = db.execute(
+            """SELECT COALESCE(MAX(attempt_no), 0) AS m
+               FROM document_deliveries WHERE tenant_id=?
+               AND instance_id=? FOR UPDATE""",
+            (TENANT_ID, instance["id"])).fetchone()["m"]
+        now = datetime.utcnow()
+        event_type = ("DISPATCHED" if target_status == "MAILED"
+                      else "DELIVERED_BASIS")
+        delivery_id = insert(db, actor, "document_deliveries", {
+            "instance_id": int(instance["id"]),
+            "attempt_no": int(attempt) + 1,
+            "method": "PAPER_MAIL",
+            "destination_snapshot": _canonical(
+                {"party_id": int(instance["recipient_party_id"]),
+                 "via": "PAPER"}),
+            "package_hash": instance["package_hash"],
+            "method_type": "PAPER_MAIL", "record_format": None,
+            "initiated_by": actor.user_id, "initiated_at": now,
+            "manual_occurred_at": now,
+            "channel": "MANUAL_REGISTERED",
+            "execution_idempotency_key": f"paper-{uuid.uuid4().hex}",
+            "request_hash": _sha256(_canonical({
+                "channel": "MANUAL_REGISTERED", "method": "PAPER_MAIL",
+                "instance_id": int(instance["id"]),
+                "target_status": target_status,
+                "attempt_no": int(attempt) + 1})),
+            "legality_assessment": "UNVERIFIED",
+            "status": "INITIATED",
+        })
+        insert(db, actor, "delivery_events", {
+            "delivery_id": delivery_id, "event_type": event_type,
+            "occurred_at": now, "recorded_by": actor.user_id,
+            "evidence_file_id": evidence_file_id,
+            "note": f"portal paper recording: {target_status}",
+        })
+        return delivery_id
+
+    @router.post("/portal/paper-deliveries/bulk", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def b8_paper_bulk(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("instance_ids", "target_status"),
+                         required=("instance_ids", "target_status"))
+        if values["target_status"] == "DELIVERED":
+            invalid("E-PORTAL-PAPER-BULK: bulk recording stops at "
+                    "MAILED; DELIVERED requires an individual record "
+                    "with evidence")
+        if values["target_status"] != "MAILED":
+            invalid("E-PORTAL-PAPER-BULK: bulk target_status must be "
+                    "MAILED")
+        if not isinstance(values["instance_ids"], list) \
+                or not values["instance_ids"] \
+                or any(not _is_int(i) for i in values["instance_ids"]):
+            invalid("E-PORTAL-PAPER-BULK: instance_ids must be a "
+                    "non-empty list of integers")
+
+        def operation(db):
+            delivery_ids = []
+            for instance_id in values["instance_ids"]:
+                instance = get(db, "document_instances", instance_id,
+                               lock=True)
+                if not instance["package_hash"]:
+                    invalid("E-PORTAL-DELIVERY-TARGET: the instance "
+                            "has no issued package")
+                delivery_ids.append(b8_paper_record(
+                    db, actor, instance, "MAILED", None))
+            audit106(db, actor, "g106.portal.paper.bulk",
+                     "document_deliveries", delivery_ids[0],
+                     ref=f"count={len(delivery_ids)}")
+            return {"recorded": len(delivery_ids),
+                    "delivery_ids": delivery_ids,
+                    "target_status": "MAILED"}
+        return write(operation)
+
+    @router.post("/portal/paper-deliveries/individual", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def b8_paper_individual(payload: dict,
+                            actor=Depends(require_actor)):
+        values = body_of(payload, ("instance_id", "target_status",
+                                   "evidence_file_id"),
+                         required=("instance_id", "target_status"))
+        if values["target_status"] not in ("MAILED", "DELIVERED"):
+            invalid("E-PORTAL-PAPER-EVIDENCE: target_status must be "
+                    "MAILED or DELIVERED")
+        if values["target_status"] == "DELIVERED" \
+                and not _is_int(values.get("evidence_file_id")):
+            invalid("E-PORTAL-PAPER-EVIDENCE: DELIVERED requires an "
+                    "individual evidence file")
+
+        def operation(db):
+            instance = get(db, "document_instances",
+                           values["instance_id"], lock=True)
+            if not instance["package_hash"]:
+                invalid("E-PORTAL-DELIVERY-TARGET: the instance has "
+                        "no issued package")
+            if values.get("evidence_file_id") is not None:
+                get(db, "stored_files", values["evidence_file_id"])
+            delivery_id = b8_paper_record(
+                db, actor, instance, values["target_status"],
+                values.get("evidence_file_id"))
+            audit106(db, actor, "g106.portal.paper.individual",
+                     "document_deliveries", delivery_id,
+                     ref=values["target_status"])
+            return {"delivery_id": delivery_id,
+                    "target_status": values["target_status"]}
+        return write(operation)
 
     app.include_router(router)

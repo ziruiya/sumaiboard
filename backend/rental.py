@@ -6846,6 +6846,384 @@ def verify_g106_b7_schema(db):
 
 
 
+
+# ---- G1-06 B8 (spec section 14) migration v34 objects ----------------
+# Module A owns this migration for the whole batch (build brief
+# section 3): portal_enablement (14, with the B8-C-2 row-kind form:
+# ENABLEMENT / INVITATION / BINDING rows in one table),
+# data_classification_registry (15.1), export_packages (15.3),
+# support_tickets / support_ticket_replies (16.2), incident_notices
+# (16.3), audit_anchors / anchor_triggers (17). Purely additive,
+# guarded. The DDL below is the build brief section 3 canonical text.
+
+G106_B8_NEW_TABLES = (
+    "portal_enablement", "data_classification_registry",
+    "export_packages", "support_tickets", "support_ticket_replies",
+    "incident_notices", "audit_anchors", "anchor_triggers",
+)
+
+PORTAL_ENABLEMENT_DDL = """
+CREATE TABLE IF NOT EXISTS portal_enablement (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  row_kind VARCHAR(24) NOT NULL,
+  enablement_key INT NULL,
+  decision VARCHAR(16) NULL,
+  decided_by INT NULL,
+  decided_at DATETIME NULL,
+  checklist JSON NULL,
+  evidence_file_id INT NULL,
+  premise_digests JSON NULL,
+  suspension_reason VARCHAR(300) NULL,
+  party_id INT NULL,
+  contract_id INT NULL,
+  credential_hash CHAR(64) NULL,
+  invitation_status VARCHAR(16) NULL,
+  issued_by INT NULL,
+  issued_at DATETIME NULL,
+  expires_at DATETIME NULL,
+  previous_invitation_id BIGINT NULL,
+  active_key VARCHAR(80) NULL,
+  bound_user_id INT NULL,
+  invitation_id BIGINT NULL,
+  binding_status VARCHAR(16) NULL,
+  bound_at DATETIME NULL,
+  version INT NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_portal_enablement_row (enablement_key),
+  UNIQUE KEY uq_portal_invitation_active (tenant_id, party_id, active_key),
+  INDEX idx_portal_party (tenant_id, party_id, row_kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+DATA_CLASSIFICATION_REGISTRY_DDL = """
+CREATE TABLE IF NOT EXISTS data_classification_registry (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  table_name VARCHAR(120) NOT NULL,
+  classification VARCHAR(24) NOT NULL,
+  excluded_fields JSON NULL,
+  basis VARCHAR(500) NOT NULL,
+  registered_by INT NOT NULL,
+  approved_by INT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+  version INT NOT NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_classification_version (tenant_id, table_name, version),
+  INDEX idx_classification_table (tenant_id, table_name, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+EXPORT_PACKAGES_DDL = """
+CREATE TABLE IF NOT EXISTS export_packages (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  package_code VARCHAR(32) NOT NULL,
+  requested_by INT NOT NULL,
+  approved_by INT NULL,
+  reason VARCHAR(500) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'REQUESTED',
+  designated_downloader_id INT NULL,
+  manifest_file_id INT NULL,
+  archive_file_id INT NULL,
+  snapshot_at DATETIME NULL,
+  pinned_file_ids JSON NULL,
+  expires_at DATETIME NULL,
+  delivered_by INT NULL,
+  delivered_at DATETIME NULL,
+  execution_key VARCHAR(200) NULL,
+  version INT NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_export_package_code (tenant_id, package_code),
+  INDEX idx_export_status (tenant_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+SUPPORT_TICKETS_DDL = """
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  ticket_code VARCHAR(32) NOT NULL,
+  category VARCHAR(24) NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  body TEXT NOT NULL,
+  related_refs JSON NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+  assignee INT NULL,
+  customer_visibility VARCHAR(16) NOT NULL DEFAULT 'ALL',
+  internal_note TEXT NULL,
+  created_by INT NOT NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_ticket_code (tenant_id, ticket_code),
+  INDEX idx_ticket_status (tenant_id, status, assignee)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+SUPPORT_TICKET_REPLIES_DDL = """
+CREATE TABLE IF NOT EXISTS support_ticket_replies (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  ticket_id BIGINT NOT NULL,
+  speaker_user_id INT NOT NULL,
+  speaker_role VARCHAR(40) NOT NULL,
+  body TEXT NOT NULL,
+  attachment_file_id INT NULL,
+  created_at DATETIME NOT NULL,
+  INDEX idx_reply_ticket (ticket_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+INCIDENT_NOTICES_DDL = """
+CREATE TABLE IF NOT EXISTS incident_notices (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  notice_key VARCHAR(64) NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  body TEXT NOT NULL,
+  severity VARCHAR(16) NOT NULL,
+  status VARCHAR(16) NOT NULL,
+  effective_from DATETIME NULL,
+  effective_to DATETIME NULL,
+  visible_scope VARCHAR(24) NOT NULL,
+  visible_tenants JSON NULL,
+  source VARCHAR(16) NOT NULL,
+  signature VARCHAR(512) NULL,
+  supersedes_id BIGINT NULL,
+  created_by INT NULL,
+  created_at DATETIME NOT NULL,
+  INDEX idx_notice_key (tenant_id, notice_key, id),
+  INDEX idx_notice_display (tenant_id, source, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+AUDIT_ANCHORS_DDL = """
+CREATE TABLE IF NOT EXISTS audit_anchors (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  chain_id VARCHAR(120) NOT NULL,
+  anchor_request_id VARCHAR(120) NOT NULL,
+  last_event_seq BIGINT NOT NULL,
+  chain_head_hash CHAR(64) NOT NULL,
+  snapshot_at DATETIME NOT NULL,
+  anchored_at DATETIME NULL,
+  environment_id VARCHAR(120) NOT NULL,
+  anchor_storage_ref VARCHAR(300) NULL,
+  trigger_kind VARCHAR(24) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+  failure_reason TEXT NULL,
+  attempt_no INT NOT NULL DEFAULT 1,
+  next_retry_at DATETIME NULL,
+  channel VARCHAR(64) NOT NULL DEFAULT 'main',
+  version INT NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_anchor_request (tenant_id, anchor_request_id),
+  INDEX idx_anchor_chain (tenant_id, chain_id, last_event_seq)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+ANCHOR_TRIGGERS_DDL = """
+CREATE TABLE IF NOT EXISTS anchor_triggers (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  trigger_kind VARCHAR(24) NOT NULL,
+  target_ref VARCHAR(300) NULL,
+  idempotency_key VARCHAR(200) NOT NULL,
+  process_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+  result_summary JSON NULL,
+  created_at DATETIME NOT NULL,
+  processed_at DATETIME NULL,
+  UNIQUE KEY uq_anchor_trigger_key (tenant_id, idempotency_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+G106_B8_CUSTOM_DDLS = (
+    PORTAL_ENABLEMENT_DDL, DATA_CLASSIFICATION_REGISTRY_DDL,
+    EXPORT_PACKAGES_DDL, SUPPORT_TICKETS_DDL, SUPPORT_TICKET_REPLIES_DDL,
+    INCIDENT_NOTICES_DDL, AUDIT_ANCHORS_DDL, ANCHOR_TRIGGERS_DDL,
+)
+
+G106_B8_COLUMN_SPECS = (
+    ("portal_enablement", "tenant_id", "int", "NO"),
+    ("portal_enablement", "row_kind", "varchar(24)", "NO"),
+    ("portal_enablement", "enablement_key", "int", "YES"),
+    ("portal_enablement", "decision", "varchar(16)", "YES"),
+    ("portal_enablement", "decided_by", "int", "YES"),
+    ("portal_enablement", "decided_at", "datetime", "YES"),
+    ("portal_enablement", "checklist", "json", "YES"),
+    ("portal_enablement", "evidence_file_id", "int", "YES"),
+    ("portal_enablement", "premise_digests", "json", "YES"),
+    ("portal_enablement", "suspension_reason", "varchar(300)", "YES"),
+    ("portal_enablement", "party_id", "int", "YES"),
+    ("portal_enablement", "contract_id", "int", "YES"),
+    ("portal_enablement", "credential_hash", "char(64)", "YES"),
+    ("portal_enablement", "invitation_status", "varchar(16)", "YES"),
+    ("portal_enablement", "issued_by", "int", "YES"),
+    ("portal_enablement", "issued_at", "datetime", "YES"),
+    ("portal_enablement", "expires_at", "datetime", "YES"),
+    ("portal_enablement", "previous_invitation_id", "bigint", "YES"),
+    ("portal_enablement", "active_key", "varchar(80)", "YES"),
+    ("portal_enablement", "bound_user_id", "int", "YES"),
+    ("portal_enablement", "invitation_id", "bigint", "YES"),
+    ("portal_enablement", "binding_status", "varchar(16)", "YES"),
+    ("portal_enablement", "bound_at", "datetime", "YES"),
+    ("portal_enablement", "version", "int", "NO"),
+    ("portal_enablement", "created_at", "datetime", "NO"),
+    ("portal_enablement", "updated_at", "datetime", "NO"),
+    ("data_classification_registry", "tenant_id", "int", "NO"),
+    ("data_classification_registry", "table_name", "varchar(120)", "NO"),
+    ("data_classification_registry", "classification", "varchar(24)",
+     "NO"),
+    ("data_classification_registry", "excluded_fields", "json", "YES"),
+    ("data_classification_registry", "basis", "varchar(500)", "NO"),
+    ("data_classification_registry", "registered_by", "int", "NO"),
+    ("data_classification_registry", "approved_by", "int", "YES"),
+    ("data_classification_registry", "status", "varchar(20)", "NO"),
+    ("data_classification_registry", "version", "int", "NO"),
+    ("data_classification_registry", "created_at", "datetime", "NO"),
+    ("data_classification_registry", "updated_at", "datetime", "NO"),
+    ("export_packages", "tenant_id", "int", "NO"),
+    ("export_packages", "package_code", "varchar(32)", "NO"),
+    ("export_packages", "requested_by", "int", "NO"),
+    ("export_packages", "approved_by", "int", "YES"),
+    ("export_packages", "reason", "varchar(500)", "NO"),
+    ("export_packages", "status", "varchar(16)", "NO"),
+    ("export_packages", "designated_downloader_id", "int", "YES"),
+    ("export_packages", "manifest_file_id", "int", "YES"),
+    ("export_packages", "archive_file_id", "int", "YES"),
+    ("export_packages", "snapshot_at", "datetime", "YES"),
+    ("export_packages", "pinned_file_ids", "json", "YES"),
+    ("export_packages", "expires_at", "datetime", "YES"),
+    ("export_packages", "delivered_by", "int", "YES"),
+    ("export_packages", "delivered_at", "datetime", "YES"),
+    ("export_packages", "execution_key", "varchar(200)", "YES"),
+    ("export_packages", "version", "int", "NO"),
+    ("export_packages", "created_at", "datetime", "NO"),
+    ("export_packages", "updated_at", "datetime", "NO"),
+    ("support_tickets", "tenant_id", "int", "NO"),
+    ("support_tickets", "ticket_code", "varchar(32)", "NO"),
+    ("support_tickets", "category", "varchar(24)", "NO"),
+    ("support_tickets", "title", "varchar(200)", "NO"),
+    ("support_tickets", "body", "text", "NO"),
+    ("support_tickets", "related_refs", "json", "YES"),
+    ("support_tickets", "status", "varchar(16)", "NO"),
+    ("support_tickets", "assignee", "int", "YES"),
+    ("support_tickets", "customer_visibility", "varchar(16)", "NO"),
+    ("support_tickets", "internal_note", "text", "YES"),
+    ("support_tickets", "created_by", "int", "NO"),
+    ("support_tickets", "created_at", "datetime", "NO"),
+    ("support_tickets", "updated_at", "datetime", "NO"),
+    ("support_ticket_replies", "tenant_id", "int", "NO"),
+    ("support_ticket_replies", "ticket_id", "bigint", "NO"),
+    ("support_ticket_replies", "speaker_user_id", "int", "NO"),
+    ("support_ticket_replies", "speaker_role", "varchar(40)", "NO"),
+    ("support_ticket_replies", "body", "text", "NO"),
+    ("support_ticket_replies", "attachment_file_id", "int", "YES"),
+    ("support_ticket_replies", "created_at", "datetime", "NO"),
+    ("incident_notices", "tenant_id", "int", "NO"),
+    ("incident_notices", "notice_key", "varchar(64)", "NO"),
+    ("incident_notices", "title", "varchar(200)", "NO"),
+    ("incident_notices", "body", "text", "NO"),
+    ("incident_notices", "severity", "varchar(16)", "NO"),
+    ("incident_notices", "status", "varchar(16)", "NO"),
+    ("incident_notices", "effective_from", "datetime", "YES"),
+    ("incident_notices", "effective_to", "datetime", "YES"),
+    ("incident_notices", "visible_scope", "varchar(24)", "NO"),
+    ("incident_notices", "visible_tenants", "json", "YES"),
+    ("incident_notices", "source", "varchar(16)", "NO"),
+    ("incident_notices", "signature", "varchar(512)", "YES"),
+    ("incident_notices", "supersedes_id", "bigint", "YES"),
+    ("incident_notices", "created_by", "int", "YES"),
+    ("incident_notices", "created_at", "datetime", "NO"),
+    ("audit_anchors", "tenant_id", "int", "NO"),
+    ("audit_anchors", "chain_id", "varchar(120)", "NO"),
+    ("audit_anchors", "anchor_request_id", "varchar(120)", "NO"),
+    ("audit_anchors", "last_event_seq", "bigint", "NO"),
+    ("audit_anchors", "chain_head_hash", "char(64)", "NO"),
+    ("audit_anchors", "snapshot_at", "datetime", "NO"),
+    ("audit_anchors", "anchored_at", "datetime", "YES"),
+    ("audit_anchors", "environment_id", "varchar(120)", "NO"),
+    ("audit_anchors", "anchor_storage_ref", "varchar(300)", "YES"),
+    ("audit_anchors", "trigger_kind", "varchar(24)", "NO"),
+    ("audit_anchors", "status", "varchar(20)", "NO"),
+    ("audit_anchors", "failure_reason", "text", "YES"),
+    ("audit_anchors", "attempt_no", "int", "NO"),
+    ("audit_anchors", "next_retry_at", "datetime", "YES"),
+    ("audit_anchors", "channel", "varchar(64)", "NO"),
+    ("audit_anchors", "version", "int", "NO"),
+    ("audit_anchors", "created_at", "datetime", "NO"),
+    ("audit_anchors", "updated_at", "datetime", "NO"),
+    ("anchor_triggers", "tenant_id", "int", "NO"),
+    ("anchor_triggers", "trigger_kind", "varchar(24)", "NO"),
+    ("anchor_triggers", "target_ref", "varchar(300)", "YES"),
+    ("anchor_triggers", "idempotency_key", "varchar(200)", "NO"),
+    ("anchor_triggers", "process_status", "varchar(16)", "NO"),
+    ("anchor_triggers", "result_summary", "json", "YES"),
+    ("anchor_triggers", "created_at", "datetime", "NO"),
+    ("anchor_triggers", "processed_at", "datetime", "YES"),
+)
+
+G106_B8_UNIQUES = (
+    ("portal_enablement", ("enablement_key",)),
+    ("portal_enablement", ("tenant_id", "party_id", "active_key")),
+    ("data_classification_registry",
+     ("tenant_id", "table_name", "version")),
+    ("export_packages", ("tenant_id", "package_code")),
+    ("support_tickets", ("tenant_id", "ticket_code")),
+    ("audit_anchors", ("tenant_id", "anchor_request_id")),
+    ("anchor_triggers", ("tenant_id", "idempotency_key")),
+)
+
+G106_B8_INDEXES = (
+    ("portal_enablement", "idx_portal_party"),
+    ("data_classification_registry", "idx_classification_table"),
+    ("export_packages", "idx_export_status"),
+    ("support_tickets", "idx_ticket_status"),
+    ("support_ticket_replies", "idx_reply_ticket"),
+    ("incident_notices", "idx_notice_key"),
+    ("incident_notices", "idx_notice_display"),
+    ("audit_anchors", "idx_anchor_chain"),
+)
+
+
+def add_g106_b8_schema(db):
+    """G1-06 B8 migration v34 (module A ownership, build brief
+    section 3): the eight section 14-17 tables. Additive only,
+    guarded, no backfill."""
+    for ddl in G106_B8_CUSTOM_DDLS:
+        db.execute(ddl)
+
+
+def verify_g106_b8_schema(db):
+    """Startup gate for the G1-06 B8 v34 objects."""
+    prefix = "G1-06 B8 migration v34 blocked: "
+    missing = []
+    for table in G106_B8_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B8_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B8_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, index_name in G106_B8_INDEXES:
+        if not _g102_index_exists(db, table, index_name):
+            raise RuntimeError(prefix + f"missing INDEX {index_name} "
+                               f"on {table}")
+    return True
+
+
 def add_g106_b5_schema(db):
     """G1-06 B5 migration v31 (module A ownership, build brief
     section 3): the disposition record columns on import_staging_rows
@@ -6949,7 +7327,8 @@ def ensure_rental_schema(db):
                              (30, add_g106_b4_schema),
                              (31, add_g106_b5_schema),
                              (32, add_g106_b6_schema),
-                             (33, add_g106_b7_schema)):
+                             (33, add_g106_b7_schema),
+                             (34, add_g106_b8_schema)):
         if version in applied:
             continue
         if migrate:
@@ -6994,6 +7373,7 @@ def ensure_rental_schema(db):
     verify_g106_b5_schema(db)
     verify_g106_b6_schema(db)
     verify_g106_b7_schema(db)
+    verify_g106_b8_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
