@@ -6595,6 +6595,257 @@ def verify_g106_b6_schema(db):
     return True
 
 
+# ---- G1-06 B7 (spec section 12) migration v33 objects ----------------
+# Module A owns this migration for the whole batch (build brief
+# section 3.1): account_mapping_rules (12.3), journal_lines (12.2),
+# journal_export_batches (12.4) and opening_accounting_scopes
+# (12.5 / 21.3 M-120). Purely additive, guarded.
+
+G106_B7_NEW_TABLES = (
+    "account_mapping_rules", "journal_lines", "journal_export_batches",
+    "opening_accounting_scopes",
+)
+
+ACCOUNT_MAPPING_RULES_DDL = """
+CREATE TABLE IF NOT EXISTS account_mapping_rules (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT NOT NULL, updated_by INT,
+    rule_code VARCHAR(32) NOT NULL,
+    version INT NOT NULL DEFAULT 1,
+    source_kind VARCHAR(32) NOT NULL,
+    fund_category VARCHAR(32) NULL,
+    applies_to_all_fund_categories TINYINT NOT NULL DEFAULT 0,
+    debit_account_code VARCHAR(16) NOT NULL,
+    debit_account_name VARCHAR(120) NOT NULL,
+    debit_sub_name VARCHAR(120) NULL,
+    credit_account_code VARCHAR(16) NOT NULL,
+    credit_account_name VARCHAR(120) NOT NULL,
+    credit_sub_name VARCHAR(120) NULL,
+    tax_category VARCHAR(32) NULL,
+    debit_tax_category VARCHAR(32) NULL,
+    credit_tax_category VARCHAR(32) NULL,
+    summary_template VARCHAR(200) NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    effective_from DATE NOT NULL,
+    effective_to DATE NULL,
+    UNIQUE (tenant_id, rule_code, version),
+    CONSTRAINT ck_amr_status CHECK (status IN ('ACTIVE', 'INACTIVE'))
+) ENGINE=InnoDB;
+"""
+
+JOURNAL_LINES_DDL = """
+CREATE TABLE IF NOT EXISTS journal_lines (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT NOT NULL,
+    canonical_fact_key VARCHAR(191) NOT NULL,
+    fact_key VARCHAR(191) NOT NULL,
+    source_entity VARCHAR(64) NOT NULL,
+    source_id BIGINT NOT NULL,
+    presentation_kind VARCHAR(32) NOT NULL,
+    source_kind VARCHAR(32) NOT NULL,
+    correction_seq INT NOT NULL DEFAULT 0,
+    correction_event_key VARCHAR(191) NULL,
+    rule_id BIGINT NOT NULL,
+    rule_version INT NOT NULL,
+    journal_date DATE NOT NULL,
+    debit_account_code VARCHAR(16) NOT NULL,
+    debit_account_name VARCHAR(120) NOT NULL,
+    debit_sub_name VARCHAR(120) NULL,
+    debit_tax_category VARCHAR(32) NULL,
+    debit_tax_amount BIGINT NULL,
+    credit_account_code VARCHAR(16) NOT NULL,
+    credit_account_name VARCHAR(120) NOT NULL,
+    credit_sub_name VARCHAR(120) NULL,
+    credit_tax_category VARCHAR(32) NULL,
+    credit_tax_amount BIGINT NULL,
+    amount BIGINT NOT NULL,
+    summary VARCHAR(200) NULL,
+    export_batch_id BIGINT NULL,
+    reversal_of_line_id BIGINT NULL,
+    UNIQUE (tenant_id, canonical_fact_key),
+    UNIQUE (tenant_id, fact_key, correction_event_key),
+    KEY idx_jl_batch (tenant_id, export_batch_id),
+    KEY idx_jl_kind_date (tenant_id, source_kind, journal_date)
+) ENGINE=InnoDB;
+"""
+
+JOURNAL_EXPORT_BATCHES_DDL = """
+CREATE TABLE IF NOT EXISTS journal_export_batches (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    batch_code VARCHAR(32) NOT NULL,
+    mode VARCHAR(16) NOT NULL DEFAULT 'NORMAL',
+    period_month VARCHAR(7) NULL,
+    format VARCHAR(16) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+    total_debit BIGINT NOT NULL DEFAULT 0,
+    total_credit BIGINT NOT NULL DEFAULT 0,
+    coverage_json JSON NULL,
+    exclusions_json JSON NULL,
+    file_id BIGINT NULL,
+    scope_identity VARCHAR(64) NULL,
+    generated_by INT NOT NULL,
+    confirmed_by INT NULL,
+    confirmed_at DATETIME(6) NULL,
+    UNIQUE (tenant_id, batch_code),
+    CONSTRAINT ck_jeb_status CHECK
+        (status IN ('DRAFT', 'CONFIRMED', 'EXPORTED', 'SUPERSEDED',
+                    'FAILED')),
+    CONSTRAINT ck_jeb_mode CHECK (mode IN ('NORMAL', 'OPENING'))
+) ENGINE=InnoDB;
+"""
+
+OPENING_ACCOUNTING_SCOPES_DDL = """
+CREATE TABLE IF NOT EXISTS opening_accounting_scopes (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_by INT NOT NULL,
+    scope_identity VARCHAR(64) NOT NULL,
+    object_key VARCHAR(191) NOT NULL,
+    entered_flag TINYINT NOT NULL DEFAULT 0,
+    evidence_file_id BIGINT NULL,
+    version INT NOT NULL DEFAULT 1,
+    UNIQUE (scope_identity, object_key)
+) ENGINE=InnoDB;
+"""
+
+G106_B7_CUSTOM_DDLS = (
+    ACCOUNT_MAPPING_RULES_DDL, JOURNAL_LINES_DDL,
+    JOURNAL_EXPORT_BATCHES_DDL, OPENING_ACCOUNTING_SCOPES_DDL,
+)
+
+G106_B7_COLUMN_SPECS = (
+    ("account_mapping_rules", "rule_code", "varchar(32)", "NO"),
+    ("account_mapping_rules", "version", "int", "NO"),
+    ("account_mapping_rules", "source_kind", "varchar(32)", "NO"),
+    ("account_mapping_rules", "fund_category", "varchar(32)", "YES"),
+    ("account_mapping_rules", "applies_to_all_fund_categories",
+     "tinyint", "NO"),
+    ("account_mapping_rules", "debit_account_code", "varchar(16)", "NO"),
+    ("account_mapping_rules", "debit_account_name", "varchar(120)", "NO"),
+    ("account_mapping_rules", "debit_sub_name", "varchar(120)", "YES"),
+    ("account_mapping_rules", "credit_account_code", "varchar(16)", "NO"),
+    ("account_mapping_rules", "credit_account_name", "varchar(120)",
+     "NO"),
+    ("account_mapping_rules", "credit_sub_name", "varchar(120)", "YES"),
+    ("account_mapping_rules", "tax_category", "varchar(32)", "YES"),
+    ("account_mapping_rules", "debit_tax_category", "varchar(32)", "YES"),
+    ("account_mapping_rules", "credit_tax_category", "varchar(32)",
+     "YES"),
+    ("account_mapping_rules", "summary_template", "varchar(200)", "YES"),
+    ("account_mapping_rules", "status", "varchar(16)", "NO"),
+    ("account_mapping_rules", "effective_from", "date", "NO"),
+    ("account_mapping_rules", "effective_to", "date", "YES"),
+    ("account_mapping_rules", "created_by", "int", "NO"),
+    ("journal_lines", "canonical_fact_key", "varchar(191)", "NO"),
+    ("journal_lines", "fact_key", "varchar(191)", "NO"),
+    ("journal_lines", "source_entity", "varchar(64)", "NO"),
+    ("journal_lines", "source_id", "bigint", "NO"),
+    ("journal_lines", "presentation_kind", "varchar(32)", "NO"),
+    ("journal_lines", "source_kind", "varchar(32)", "NO"),
+    ("journal_lines", "correction_seq", "int", "NO"),
+    ("journal_lines", "correction_event_key", "varchar(191)", "YES"),
+    ("journal_lines", "rule_id", "bigint", "NO"),
+    ("journal_lines", "rule_version", "int", "NO"),
+    ("journal_lines", "journal_date", "date", "NO"),
+    ("journal_lines", "debit_account_code", "varchar(16)", "NO"),
+    ("journal_lines", "debit_account_name", "varchar(120)", "NO"),
+    ("journal_lines", "debit_sub_name", "varchar(120)", "YES"),
+    ("journal_lines", "debit_tax_category", "varchar(32)", "YES"),
+    ("journal_lines", "debit_tax_amount", "bigint", "YES"),
+    ("journal_lines", "credit_account_code", "varchar(16)", "NO"),
+    ("journal_lines", "credit_account_name", "varchar(120)", "NO"),
+    ("journal_lines", "credit_sub_name", "varchar(120)", "YES"),
+    ("journal_lines", "credit_tax_category", "varchar(32)", "YES"),
+    ("journal_lines", "credit_tax_amount", "bigint", "YES"),
+    ("journal_lines", "amount", "bigint", "NO"),
+    ("journal_lines", "summary", "varchar(200)", "YES"),
+    ("journal_lines", "export_batch_id", "bigint", "YES"),
+    ("journal_lines", "reversal_of_line_id", "bigint", "YES"),
+    ("journal_lines", "created_by", "int", "NO"),
+    ("journal_export_batches", "batch_code", "varchar(32)", "NO"),
+    ("journal_export_batches", "mode", "varchar(16)", "NO"),
+    ("journal_export_batches", "period_month", "varchar(7)", "YES"),
+    ("journal_export_batches", "format", "varchar(16)", "NO"),
+    ("journal_export_batches", "status", "varchar(16)", "NO"),
+    ("journal_export_batches", "total_debit", "bigint", "NO"),
+    ("journal_export_batches", "total_credit", "bigint", "NO"),
+    ("journal_export_batches", "coverage_json", "json", "YES"),
+    ("journal_export_batches", "exclusions_json", "json", "YES"),
+    ("journal_export_batches", "file_id", "bigint", "YES"),
+    ("journal_export_batches", "scope_identity", "varchar(64)", "YES"),
+    ("journal_export_batches", "generated_by", "int", "NO"),
+    ("journal_export_batches", "confirmed_by", "int", "YES"),
+    ("journal_export_batches", "confirmed_at", "datetime(6)", "YES"),
+    ("opening_accounting_scopes", "tenant_id", "int", "NO"),
+    ("opening_accounting_scopes", "scope_identity", "varchar(64)", "NO"),
+    ("opening_accounting_scopes", "object_key", "varchar(191)", "NO"),
+    ("opening_accounting_scopes", "entered_flag", "tinyint", "NO"),
+    ("opening_accounting_scopes", "evidence_file_id", "bigint", "YES"),
+    ("opening_accounting_scopes", "version", "int", "NO"),
+    ("opening_accounting_scopes", "updated_by", "int", "NO"),
+    ("opening_accounting_scopes", "updated_at", "datetime(6)", "NO"),
+)
+
+G106_B7_UNIQUES = (
+    ("account_mapping_rules", ("tenant_id", "rule_code", "version")),
+    ("journal_lines", ("tenant_id", "canonical_fact_key")),
+    ("journal_lines", ("tenant_id", "fact_key", "correction_event_key")),
+    ("journal_export_batches", ("tenant_id", "batch_code")),
+    ("opening_accounting_scopes", ("scope_identity", "object_key")),
+)
+
+G106_B7_NAMED_CHECKS = (
+    ("account_mapping_rules", "ck_amr_status"),
+    ("journal_export_batches", "ck_jeb_status"),
+    ("journal_export_batches", "ck_jeb_mode"),
+)
+
+
+def add_g106_b7_schema(db):
+    """G1-06 B7 migration v33 (module A ownership, build brief
+    section 3.1): the four section 12 tables. Additive only, guarded,
+    no backfill."""
+    for ddl in G106_B7_CUSTOM_DDLS:
+        db.execute(ddl)
+
+
+def verify_g106_b7_schema(db):
+    """Startup gate for the G1-06 B7 v33 objects."""
+    prefix = "G1-06 B7 migration v33 blocked: "
+    missing = []
+    for table in G106_B7_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B7_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B7_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B7_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+
 def add_g106_b5_schema(db):
     """G1-06 B5 migration v31 (module A ownership, build brief
     section 3): the disposition record columns on import_staging_rows
@@ -6697,7 +6948,8 @@ def ensure_rental_schema(db):
                              (29, add_g106_b3_schema),
                              (30, add_g106_b4_schema),
                              (31, add_g106_b5_schema),
-                             (32, add_g106_b6_schema)):
+                             (32, add_g106_b6_schema),
+                             (33, add_g106_b7_schema)):
         if version in applied:
             continue
         if migrate:
@@ -6741,6 +6993,7 @@ def ensure_rental_schema(db):
     verify_g106_b4_schema(db)
     verify_g106_b5_schema(db)
     verify_g106_b6_schema(db)
+    verify_g106_b7_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)

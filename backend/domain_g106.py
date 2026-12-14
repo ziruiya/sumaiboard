@@ -349,6 +349,9 @@ ERROR_CATALOG = frozenset({
     "E-REVOCATION-REFERENCED", "E-REVOKED-ENTITY", "E-UNRESOLVED",
     # B6 module C additions (section 11.2 shadow calculation)
     "E-SHADOW-TABLE", "E-SHADOW-ENGINE", "E-SHADOW-LEAK",
+    # B7 module A additions (section 12.3 mapping rules)
+    "E-MAP-CONFLICT", "E-MAP-MISSING", "E-MAP-INPUT",
+    "E-JOURNAL-INPUT",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -10064,5 +10067,525 @@ def register_g106_routes(app, connect, require_actor, audit,
                    WHERE tenant_id=? AND id=?""",
                 (TENANT_ID, decision_id)).fetchone())
         return write(operation)
+
+    # =================================================================
+    # B7 module A additions (spec sections 12.1-12.3, build brief
+    # section 3): the single normative-fact enumeration entry, the
+    # account_mapping_rules registry with activation-time
+    # E-MAP-CONFLICT validation and deterministic selection, and the
+    # synchronous idempotent journal generation (12.2 / 12.4
+    # generation side). Corrections / export / coverage live in
+    # module B; the opening mode lives in module C.
+    # =================================================================
+
+    # Closed source_kind value set (acceptance 13.3 ruling O-3) with
+    # its economic_event_kind and presentation role (build brief
+    # section 3.2 table is the authority).
+    JOURNAL_SOURCE_KINDS = {
+        "RENT_RECEIPT": ("RENT", "RECOGNITION"),
+        "MGMT_FEE_ACCRUAL": ("MGMT_FEE", "RECOGNITION"),
+        "MGMT_FEE_DEDUCTION": ("MGMT_FEE", "OFFSET"),
+        "REPAIR_RESERVE": ("REPAIR", "RESERVE"),
+        "REPAIR_PAYMENT": ("REPAIR", "RECOGNITION"),
+        "ADVANCE_PAYMENT": ("ADVANCE", "RECOGNITION"),
+        "ADVANCE_RECOVERY": ("ADVANCE", "OFFSET"),
+        "DEPOSIT_RECEIPT": ("DEPOSIT", "RECOGNITION"),
+        "DEPOSIT_REFUND": ("DEPOSIT", "OFFSET"),
+        "SETTLEMENT_REMITTANCE": ("SETTLEMENT", "OFFSET"),
+        "BANK_CHARGE": ("BANK_CHARGE", "RECOGNITION"),
+        "OPENING_BALANCE": ("OPENING", "TRANSFER"),
+        "OPENING_ITEM": ("OPENING", "TRANSFER"),
+        "OTHER_ADJUSTMENT": (None, None),
+    }
+
+    SUMMARY_PLACEHOLDERS = {"{契約名}", "{対象月}", "{部屋番号}",
+                            "{金額}", "{費目}"}
+
+    def _journal_fact(entity, source_id, journal_date, amount,
+                      fund_category, source_kind, tax_amount=None):
+        if isinstance(journal_date, datetime):
+            journal_date = journal_date.date()
+        return {
+            "source_entity": entity, "source_id": int(source_id),
+            "journal_date": journal_date, "amount": int(amount),
+            "fund_category": fund_category, "source_kind": source_kind,
+            "tax_amount": (None if tax_amount is None
+                           else int(tax_amount)),
+        }
+
+    def enumerate_journal_facts(db, tenant_id, source_kind,
+                                period_month):
+        """The single enumeration entry for normative journal facts
+        (B7-C-3): generation (module A) and coverage comparison
+        (module B) both pass through here. Each source_kind reads
+        exactly its one normative source (spec 12.1); excluded
+        carriers (payments / rent_charges / settlement aggregates /
+        fund_ledger deductions / liabilities / expense_items /
+        deposits rows / obligations) are never referenced.
+        period_month is 'YYYY-MM'; journal_date follows the frozen
+        1.6 calibre (funds date, else determination date)."""
+        month = period_month
+        if source_kind == "RENT_RECEIPT":
+            rows = db.execute(
+                """SELECT id, posting_date, amount, fund_category
+                   FROM fund_ledger_entries WHERE tenant_id=?
+                     AND entry_type='RECEIPT' AND direction='IN'
+                     AND fund_category<>'DEPOSIT'
+                     AND reversal_of_id IS NULL
+                     AND DATE_FORMAT(posting_date, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("fund_ledger_entries", r["id"],
+                                  r["posting_date"], r["amount"],
+                                  r["fund_category"], source_kind)
+                    for r in rows]
+        if source_kind == "DEPOSIT_RECEIPT":
+            rows = db.execute(
+                """SELECT id, posting_date, amount, fund_category
+                   FROM fund_ledger_entries WHERE tenant_id=?
+                     AND entry_type='RECEIPT' AND direction='IN'
+                     AND fund_category='DEPOSIT'
+                     AND reversal_of_id IS NULL
+                     AND DATE_FORMAT(posting_date, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("fund_ledger_entries", r["id"],
+                                  r["posting_date"], r["amount"],
+                                  r["fund_category"], source_kind)
+                    for r in rows]
+        if source_kind == "DEPOSIT_REFUND":
+            rows = db.execute(
+                """SELECT id, posting_date, amount, fund_category
+                   FROM fund_ledger_entries WHERE tenant_id=?
+                     AND entry_type='TENANT_REFUND' AND direction='OUT'
+                     AND fund_category='DEPOSIT'
+                     AND reversal_of_id IS NULL
+                     AND DATE_FORMAT(posting_date, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("fund_ledger_entries", r["id"],
+                                  r["posting_date"], r["amount"],
+                                  r["fund_category"], source_kind)
+                    for r in rows]
+        if source_kind == "BANK_CHARGE":
+            rows = db.execute(
+                """SELECT id, posting_date, amount, fund_category
+                   FROM fund_ledger_entries WHERE tenant_id=?
+                     AND entry_type='BANK_CHARGE'
+                     AND reversal_of_id IS NULL
+                     AND DATE_FORMAT(posting_date, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("fund_ledger_entries", r["id"],
+                                  r["posting_date"], r["amount"],
+                                  r["fund_category"], source_kind)
+                    for r in rows]
+        if source_kind == "MGMT_FEE_ACCRUAL":
+            rows = db.execute(
+                """SELECT id, period_month, accrued_amount, tax_amount
+                   FROM management_fee_accruals WHERE tenant_id=?
+                     AND accrual_kind='ORIGINAL' AND status='ACCRUED'
+                     AND DATE_FORMAT(period_month, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("management_fee_accruals", r["id"],
+                                  r["period_month"],
+                                  r["accrued_amount"], None, source_kind,
+                                  tax_amount=r["tax_amount"])
+                    for r in rows]
+        if source_kind == "MGMT_FEE_DEDUCTION":
+            rows = db.execute(
+                """SELECT id, created_at, amount
+                   FROM management_fee_deductions WHERE tenant_id=?
+                     AND effective_status='EFFECTIVE'
+                     AND reversal_of_id IS NULL
+                     AND DATE_FORMAT(created_at, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("management_fee_deductions", r["id"],
+                                  r["created_at"], r["amount"], None,
+                                  source_kind)
+                    for r in rows]
+        if source_kind == "REPAIR_RESERVE":
+            # The occupation fact itself is the reservation row (its
+            # movements carry only CONSUME / RELEASE / REVERSAL, no
+            # reserve-creation type exists in the live tree); the
+            # occupation is not a recognition (spec 12.1 role table).
+            rows = db.execute(
+                """SELECT id, created_at, reserved_amount
+                   FROM expense_reservations WHERE tenant_id=?
+                     AND status IN ('ACTIVE', 'EXHAUSTED')
+                     AND DATE_FORMAT(created_at, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("expense_reservations", r["id"],
+                                  r["created_at"],
+                                  r["reserved_amount"], None,
+                                  source_kind)
+                    for r in rows]
+        if source_kind in ("REPAIR_PAYMENT", "ADVANCE_PAYMENT"):
+            advance = "EXISTS" if source_kind == "ADVANCE_PAYMENT" \
+                else "NOT EXISTS"
+            rows = db.execute(
+                f"""SELECT id, paid_date, paid_amount
+                    FROM expense_payments WHERE tenant_id=?
+                      AND entry_kind='ACTUAL'
+                      AND reversal_of_id IS NULL
+                      AND {advance} (SELECT 1 FROM
+                          advance_refund_obligations aro
+                          WHERE aro.tenant_id=expense_payments.tenant_id
+                            AND aro.origin_payment_id=
+                                expense_payments.id)
+                      AND DATE_FORMAT(paid_date, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("expense_payments", r["id"],
+                                  r["paid_date"], r["paid_amount"],
+                                  None, source_kind)
+                    for r in rows]
+        if source_kind == "ADVANCE_RECOVERY":
+            rows = db.execute(
+                """SELECT id, accounting_month, amount
+                   FROM liability_fulfillments WHERE tenant_id=?
+                     AND fulfillment_type='ADVANCE_RECOVERY'
+                     AND reversal_of_id IS NULL
+                     AND DATE_FORMAT(accounting_month, '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("liability_fulfillments", r["id"],
+                                  r["accounting_month"], r["amount"],
+                                  None, source_kind)
+                    for r in rows]
+        if source_kind == "SETTLEMENT_REMITTANCE":
+            rows = db.execute(
+                """SELECT a.id AS id,
+                          COALESCE(a.bank_debit_date,
+                                   a.accounting_month,
+                                   DATE(a.submitted_at)) AS fact_date,
+                          o.amount AS amount
+                   FROM remittance_attempts a
+                   JOIN remittance_obligations o
+                     ON o.tenant_id=a.tenant_id AND o.id=a.obligation_id
+                   WHERE a.tenant_id=? AND a.result='SUCCEEDED'
+                     AND DATE_FORMAT(COALESCE(a.bank_debit_date,
+                             a.accounting_month, DATE(a.submitted_at)),
+                             '%%Y-%%m')=?""",
+                (tenant_id, month)).fetchall()
+            return [_journal_fact("remittance_attempts", r["id"],
+                                  r["fact_date"], r["amount"], None,
+                                  source_kind)
+                    for r in rows]
+        # OPENING_BALANCE / OPENING_ITEM belong to the opening mode
+        # (module C); OTHER_ADJUSTMENT has no normative source in
+        # this batch. The normal-mode enumeration is empty for both.
+        return []
+
+    def enumerate_period_facts(db, tenant_id, period_month):
+        facts = []
+        for kind in JOURNAL_SOURCE_KINDS:
+            if kind in ("OPENING_BALANCE", "OPENING_ITEM",
+                        "OTHER_ADJUSTMENT"):
+                continue
+            facts.extend(enumerate_journal_facts(
+                db, tenant_id, kind, period_month))
+        facts.sort(key=lambda f: (f["source_kind"], f["source_entity"],
+                                  f["source_id"]))
+        return facts
+
+    # -- mapping rules (spec 12.3) ------------------------------------
+    def _active_rules(db, source_kind=None):
+        sql = ("SELECT * FROM account_mapping_rules WHERE tenant_id=? "
+               "AND status='ACTIVE'")
+        args = [TENANT_ID]
+        if source_kind is not None:
+            sql += " AND source_kind=?"
+            args.append(source_kind)
+        return db.execute(sql, tuple(args)).fetchall()
+
+    def _validate_rule_activation(db, candidate):
+        """E-MAP-CONFLICT activation gate (spec 12.1 M-080, brief
+        3.3): (1) an offset rule must not credit the account the
+        recognition rule of the same economic event credits (the
+        MGMT_FEE_DEDUCTION revenue-account combination is the frozen
+        instance); (2) two recognition-role source_kinds of one
+        economic_event_kind may not be active together."""
+        kind = candidate["source_kind"]
+        event, role = JOURNAL_SOURCE_KINDS[kind]
+        if event is None:
+            return
+        for other in _active_rules(db):
+            if other["rule_code"] == candidate["rule_code"]:
+                continue
+            o_event, o_role = JOURNAL_SOURCE_KINDS[other["source_kind"]]
+            if o_event != event:
+                continue
+            if role == "RECOGNITION" and o_role == "RECOGNITION" \
+                    and other["source_kind"] != kind:
+                conflict(
+                    "E-MAP-CONFLICT: 同一の経済事実種別 "
+                    f"({event}) に対して認識役割の source_kind が "
+                    "複数有効になります")
+            if {role, o_role} == {"RECOGNITION", "OFFSET"} \
+                    and other["credit_account_code"] == \
+                    candidate["credit_account_code"]:
+                conflict(
+                    "E-MAP-CONFLICT: 消込規則の貸方科目が認識規則の "
+                    f"収益認識科目と同一です ({event})")
+
+    def _select_rule(db, fact):
+        """Deterministic selection (M-082): exact fund_category
+        match beats the explicitly-marked all-categories rule; a
+        NULL-category rule without the explicit mark never matches.
+        Returns (rule, conflict_flag)."""
+        rows = [r for r in _active_rules(db, fact["source_kind"])
+                if r["effective_from"] <= fact["journal_date"]
+                and (r["effective_to"] is None
+                     or r["effective_to"] >= fact["journal_date"])]
+        exact = [r for r in rows
+                 if r["fund_category"] is not None
+                 and fact["fund_category"] is not None
+                 and r["fund_category"] == fact["fund_category"]]
+        general = [r for r in rows
+                   if r["fund_category"] is None
+                   and int(r["applies_to_all_fund_categories"]) == 1]
+        for tier in (exact, general):
+            if len(tier) == 1:
+                return tier[0], False
+            if len(tier) > 1:
+                return None, True
+        return None, False
+
+    def _expand_summary(template, fact):
+        if not template:
+            return None
+        out = template
+        out = out.replace("{対象月}",
+                          fact["journal_date"].strftime("%Y-%m"))
+        out = out.replace("{金額}", str(fact["amount"]))
+        out = out.replace("{契約名}", "")
+        out = out.replace("{部屋番号}", "")
+        out = out.replace("{費目}", fact["source_kind"])
+        return out[:200]
+
+    @router.post("/mapping-rules", status_code=201,
+                 dependencies=[Depends(executive)])
+    def create_mapping_rule(payload: dict,
+                            actor=Depends(require_actor)):
+        values = body_of(payload, (
+            "rule_code", "source_kind", "fund_category",
+            "applies_to_all_fund_categories", "debit_account_code",
+            "debit_account_name", "debit_sub_name",
+            "credit_account_code", "credit_account_name",
+            "credit_sub_name", "tax_category", "debit_tax_category",
+            "credit_tax_category", "summary_template", "status",
+            "effective_from", "effective_to"),
+            required=("rule_code", "source_kind", "debit_account_code",
+                      "debit_account_name", "credit_account_code",
+                      "credit_account_name", "effective_from"))
+        _check_str(values["rule_code"], "rule_code", 32)
+        if values["source_kind"] not in JOURNAL_SOURCE_KINDS:
+            invalid("E-MAP-INPUT: source_kind が閉値域外です")
+        _check_str(values["debit_account_code"], "debit_account_code",
+                   16)
+        _check_str(values["credit_account_code"],
+                   "credit_account_code", 16)
+        status = values.get("status", "ACTIVE")
+        if status not in ("ACTIVE", "INACTIVE"):
+            invalid("E-MAP-INPUT: status が正しくありません")
+        template = values.get("summary_template")
+        if template:
+            for token in re.findall(r"\{[^}]*\}", template):
+                if token not in SUMMARY_PLACEHOLDERS:
+                    invalid("E-MAP-INPUT: summary_template の占位符が "
+                            f"閉集合外です ({token})")
+
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM account_mapping_rules
+                   WHERE tenant_id=? AND rule_code=?
+                   ORDER BY version""",
+                (TENANT_ID, values["rule_code"])).fetchall()
+            if rows and rows[-1]["source_kind"] != values["source_kind"]:
+                invalid("E-MAP-INPUT: rule_code の source_kind は "
+                        "版本を通じて不変です")
+            version = (rows[-1]["version"] + 1) if rows else 1
+            candidate = dict(values)
+            candidate.setdefault("fund_category", None)
+            candidate.setdefault("applies_to_all_fund_categories", 0)
+            if status == "ACTIVE":
+                _validate_rule_activation(db, candidate)
+                for row in rows:
+                    if row["status"] == "ACTIVE":
+                        db.execute(
+                            """UPDATE account_mapping_rules
+                               SET status='INACTIVE',
+                                   updated_by=?,
+                                   updated_at=UTC_TIMESTAMP(6)
+                               WHERE tenant_id=? AND id=?""",
+                            (actor.user_id, TENANT_ID, row["id"]))
+            rule_id = insert(db, actor, "account_mapping_rules", {
+                "rule_code": values["rule_code"],
+                "version": version,
+                "source_kind": values["source_kind"],
+                "fund_category": values.get("fund_category"),
+                "applies_to_all_fund_categories": 1 if values.get(
+                    "applies_to_all_fund_categories") else 0,
+                "debit_account_code": values["debit_account_code"],
+                "debit_account_name": values["debit_account_name"],
+                "debit_sub_name": values.get("debit_sub_name"),
+                "credit_account_code": values["credit_account_code"],
+                "credit_account_name": values["credit_account_name"],
+                "credit_sub_name": values.get("credit_sub_name"),
+                "tax_category": values.get("tax_category"),
+                "debit_tax_category": values.get("debit_tax_category"),
+                "credit_tax_category": values.get(
+                    "credit_tax_category"),
+                "summary_template": template,
+                "status": status,
+                "effective_from": values["effective_from"],
+                "effective_to": values.get("effective_to"),
+            })
+            audit106(db, actor, "g106.mapping_rules.create",
+                     "account_mapping_rules", rule_id,
+                     ref=values["rule_code"])
+            return present(get(db, "account_mapping_rules", rule_id))
+        return write(operation)
+
+    @router.get("/mapping-rules", dependencies=[Depends(g106_read)])
+    def list_mapping_rules(rule_code: str = None,
+                           actor=Depends(require_actor)):
+        def operation(db):
+            sql = ("SELECT * FROM account_mapping_rules "
+                   "WHERE tenant_id=?")
+            args = [TENANT_ID]
+            if rule_code:
+                sql += " AND rule_code=?"
+                args.append(rule_code)
+            rows = db.execute(sql + " ORDER BY rule_code, version",
+                              tuple(args)).fetchall()
+            return [present(r) for r in rows]
+        return write(operation)
+
+    # -- journal generation (spec 12.2 / 12.4 generation side) --------
+    @router.post("/journal-generations",
+                 dependencies=[Depends(g106_write)])
+    def generate_journal(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("period_month", "idempotency_key"),
+                         required=("period_month",))
+        period = values["period_month"]
+        if not isinstance(period, str) \
+                or not re.fullmatch(r"\d{4}-\d{2}", period):
+            invalid("E-JOURNAL-INPUT: period_month は YYYY-MM です")
+        key = values.get("idempotency_key") \
+            or f"journal-gen:{TENANT_ID}:{period}"
+
+        def plan(db):
+            attempts = attempts_of(db, key)
+            done = [a for a in attempts if a["status"] == "SUCCEEDED"]
+            if done:
+                return {"done": True,
+                        "summary": _loads(done[-1]["result_summary"])}
+            facts = enumerate_period_facts(db, TENANT_ID, period)
+            chosen = {}
+            conflicts = []
+            missing = []
+            for fact in facts:
+                rule, is_conflict = _select_rule(db, fact)
+                if is_conflict:
+                    conflicts.append(fact["source_kind"])
+                elif rule is None:
+                    missing.append(
+                        f"{fact['source_kind']}"
+                        f"({fact['source_entity']}:{fact['source_id']})")
+                else:
+                    chosen[(fact["source_entity"],
+                            fact["source_id"])] = (fact, rule)
+            return {"done": False, "chosen": chosen,
+                    "conflicts": sorted(set(conflicts)),
+                    "missing": missing}
+        planned = write(plan)
+        if planned["done"]:
+            summary = dict(planned["summary"] or {})
+            summary["created"] = 0
+            summary["reused"] = True
+            return summary
+        if planned["conflicts"] or planned["missing"]:
+            def mark_failed(db):
+                attempt = create_attempt(
+                    db, actor, job_kind="JOURNAL_GENERATION",
+                    job_ref=period, idempotency_key=key)
+                row = get(db, "job_executions", attempt["id"])
+                update(db, actor, "job_executions", row, {
+                    "status": "FAILED",
+                    "finished_at": datetime.utcnow().strftime(
+                        "%Y-%m-%d %H:%M:%S.%f"),
+                    "error_detail": _canonical({
+                        "conflicts": planned["conflicts"],
+                        "missing": planned["missing"]}),
+                })
+                return attempt["id"]
+            write(mark_failed)
+            if planned["conflicts"]:
+                conflict("E-MAP-CONFLICT: 同具体性の規則が競合して "
+                         "いるため整批を阻断しました ("
+                         + ", ".join(planned["conflicts"]) + ")")
+            conflict("E-MAP-MISSING: 一致する映射規則がありません ("
+                     + ", ".join(planned["missing"]) + ")")
+
+        def execute(db):
+            attempt = create_attempt(
+                db, actor, job_kind="JOURNAL_GENERATION",
+                job_ref=period, idempotency_key=key)
+            created = 0
+            for fact, rule in planned["chosen"].values():
+                fact_key = (f"{fact['source_entity']}:"
+                            f"{fact['source_id']}")
+                canonical = f"{fact_key}:STANDARD"
+                existing = db.execute(
+                    """SELECT id FROM journal_lines WHERE tenant_id=?
+                       AND canonical_fact_key=?""",
+                    (TENANT_ID, canonical)).fetchone()
+                if existing:
+                    continue
+                debit_tax_category = rule["debit_tax_category"] \
+                    or rule["tax_category"]
+                credit_tax_category = rule["credit_tax_category"] \
+                    or rule["tax_category"]
+                insert_append(db, actor, "journal_lines", {
+                    "canonical_fact_key": canonical,
+                    "fact_key": fact_key,
+                    "source_entity": fact["source_entity"],
+                    "source_id": fact["source_id"],
+                    "presentation_kind": "STANDARD",
+                    "source_kind": fact["source_kind"],
+                    "correction_seq": 0,
+                    "correction_event_key": None,
+                    "rule_id": rule["id"],
+                    "rule_version": rule["version"],
+                    "journal_date": fact["journal_date"],
+                    "debit_account_code": rule["debit_account_code"],
+                    "debit_account_name": rule["debit_account_name"],
+                    "debit_sub_name": rule["debit_sub_name"],
+                    "debit_tax_category": debit_tax_category,
+                    "debit_tax_amount": None,
+                    "credit_account_code": rule["credit_account_code"],
+                    "credit_account_name": rule["credit_account_name"],
+                    "credit_sub_name": rule["credit_sub_name"],
+                    "credit_tax_category": credit_tax_category,
+                    "credit_tax_amount": fact["tax_amount"],
+                    "amount": fact["amount"],
+                    "summary": _expand_summary(
+                        rule["summary_template"], fact),
+                    "export_batch_id": None,
+                    "reversal_of_line_id": None,
+                })
+                created += 1
+            summary = {"period_month": period, "created": created,
+                       "execution_id": attempt["execution_id"]}
+            row = get(db, "job_executions", attempt["id"])
+            update(db, actor, "job_executions", row, {
+                "status": "SUCCEEDED",
+                "finished_at": datetime.utcnow().strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"),
+                "progress_done": created,
+                "progress_total": created,
+                "result_summary": _canonical(summary),
+            })
+            audit106(db, actor, "g106.journal.generate",
+                     "job_executions", attempt["id"], ref=period)
+            return summary
+        return write(execute)
+
 
     app.include_router(router)
