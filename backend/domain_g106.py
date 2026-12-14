@@ -380,6 +380,9 @@ ERROR_CATALOG = frozenset({
     "E-TICKET-REF", "E-TICKET-TRANSITION", "E-TICKET-STATE",
     "E-NOTICE-INPUT", "E-NOTICE-SIGNATURE", "E-NOTICE-SCOPE",
     "E-NOTICE-CHAIN", "E-NOTICE-KEY",
+    # B8 module D additions (section 17 audit anchoring)
+    "E-ANCHOR-REQUEST", "E-ANCHOR-SUSPENDED", "E-ANCHOR-STATE",
+    "E-ANCHOR-EXHAUSTED", "E-ANCHOR-STORE", "E-ANCHOR-CHANNEL",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -14708,5 +14711,952 @@ def register_g106_routes(app, connect, require_actor, audit,
             headers={"Content-Disposition":
                      f'attachment; filename="export-{pkg_id}.zip"'})
 
+
+    # -- B8 module D: section 17 external audit anchoring --------------
+    # Anchoring of the audit_events chain (seq = audit_events.id, head
+    # = the event_hash of the maximum-id row; coordinator ruling
+    # B8-C-4) to a create-only external anchor store (B8-C-3). Design
+    # points fixed by this road:
+    # - Retry policy (spec 17.4): exponential backoff with base
+    #   ANCHOR_RETRY_BASE_SECONDS=60s, factor 2, cap
+    #   ANCHOR_RETRY_MAX_SECONDS=3600s; at most ANCHOR_MAX_ATTEMPTS=5
+    #   attempts per anchor_request_id, after which the row is
+    #   RETRY_EXHAUSTED and next_retry_at is NULL.
+    # - Channel form (spec 17.5): a channel is a key prefix in the
+    #   anchor store ("<channel>/<chain_id>/<key>"); the active
+    #   channel is the channel of the latest STORED anchor, default
+    #   "main". Verification always judges the highest checkpoint
+    #   across ALL channels.
+    # - Alert linkage (spec 17.4): a failed anchor write raises an
+    #   operation_cases companion case (case_type ANCHOR_FAILURE,
+    #   BLOCKING) through the B6 ensure_case linkage; the alert
+    #   clears only when BOTH a new anchor has succeeded AND a
+    #   section 17.2 verification has returned OK after that success
+    #   (_anchor_evaluate_alert).
+    # - The recompute below replicates main.py verify_audit_chain's
+    #   event dict construction exactly (hash_version 1 and 2); the
+    #   suite cross-checks agreement against main.py's own verifier
+    #   through /api/operations/status.
+    import urllib.error as _anchor_uerr
+    import urllib.request as _anchor_ureq
+    from backend.deployment_context import deployment_id as _deployment_id
+
+    ANCHOR_RUN_KINDS = ("SCHEDULED", "MONTH_CLOSE", "REVERSAL",
+                        "MANUAL", "RECOVERY")
+    ANCHOR_RETRY_BASE_SECONDS = 60
+    ANCHOR_RETRY_MAX_SECONDS = 3600
+    ANCHOR_MAX_ATTEMPTS = 5
+    ANCHOR_STORE_TIMEOUT = 4
+    _ANCHOR_REQUEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+    _ANCHOR_CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+    def _anchor_chain_id():
+        return f"{_deployment_id()}-t{TENANT_ID}"
+
+    def _anchor_retry_delay(attempt_no):
+        return min(
+            ANCHOR_RETRY_BASE_SECONDS * (2 ** (attempt_no - 1)),
+            ANCHOR_RETRY_MAX_SECONDS)
+
+    def _anchor_http(method, path, token, body=None):
+        base = os.environ.get("ANCHOR_STORE_URL", "").rstrip("/")
+        if not base or not token:
+            return 0, b""
+        req = _anchor_ureq.Request(base + path, data=body, method=method)
+        req.add_header("Authorization", "Bearer " + token)
+        try:
+            with _anchor_ureq.urlopen(
+                    req, timeout=ANCHOR_STORE_TIMEOUT) as resp:
+                return resp.status, resp.read()
+        except _anchor_uerr.HTTPError as error:
+            return error.code, error.read()
+        except Exception:  # noqa: BLE001 - store unreachable == status 0
+            return 0, b""
+
+    def _anchor_read_token():
+        return os.environ.get("ANCHOR_READ_TOKEN", "")
+
+    def _anchor_write_token():
+        return os.environ.get("ANCHOR_WRITE_TOKEN", "")
+
+    def _anchor_put(key, body):
+        return _anchor_http("PUT", "/objects/" + key,
+                            _anchor_write_token(), body)
+
+    def _anchor_get(key):
+        return _anchor_http("GET", "/objects/" + key,
+                            _anchor_read_token())
+
+    def _anchor_candidates():
+        """Every checkpoint claim in the store, across all channels.
+
+        CHANNEL_GENESIS objects contribute the checkpoint they embed
+        (the previous channel's last trusted checkpoint). Raises
+        RuntimeError when the store cannot be listed."""
+        status, raw = _anchor_http("GET", "/objects",
+                                   _anchor_read_token())
+        if status != 200:
+            raise RuntimeError(f"anchor store list returned {status}")
+        candidates = []
+        for item in _loads(raw.decode("utf-8")).get("objects", []):
+            key = item["key"]
+            got_status, got = _anchor_get(key)
+            if got_status != 200:
+                continue
+            try:
+                obj = json.loads(got.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            channel = key.split("/", 1)[0]
+            if obj.get("kind") == "CHANNEL_GENESIS":
+                embedded = obj.get("checkpoint") or {}
+                if embedded.get("seq") is not None:
+                    candidates.append({
+                        "seq": int(embedded["seq"]),
+                        "hash": embedded["hash"],
+                        "channel": embedded.get("channel") or channel,
+                        "key": key, "via": "CHANNEL_GENESIS"})
+            elif obj.get("seq") is not None \
+                    and obj.get("hash") is not None:
+                candidates.append({
+                    "seq": int(obj["seq"]), "hash": obj["hash"],
+                    "channel": obj.get("channel") or channel,
+                    "key": key, "via": "CHECKPOINT"})
+        return candidates
+
+    def _anchor_recompute_to(db, upto_seq):
+        """Recompute the chain hash at upto_seq with the exact event
+        dict construction of main.py verify_audit_chain. Returns
+        (ok, computed_hash, anomaly_code)."""
+        if upto_seq == 0:
+            return True, "0" * 64, None
+        rows = db.execute(
+            "SELECT * FROM audit_events WHERE id<=? ORDER BY id",
+            (upto_seq,)).fetchall()
+        if not rows or int(rows[-1]["id"]) != upto_seq:
+            return False, None, "MISSING_EVENT"
+        previous_hash = "0" * 64
+        for row in rows:
+            event_at = row["event_at"]
+            if isinstance(event_at, datetime):
+                event_at = event_at.isoformat(timespec="seconds")
+            event = {
+                "actor_id": row["actor_id"],
+                "actor_role": row["actor_role"],
+                "action": row["action"],
+                "object_type": row["object_type"],
+                "object_id": row["object_id"],
+                "reason": row["reason"],
+                "event_at": event_at,
+                "previous_hash": previous_hash,
+            }
+            if row["object_id_text"] is not None:
+                event["object_id_text"] = row["object_id_text"]
+            hash_version = row["hash_version"] \
+                if "hash_version" in row.keys() else 1
+            if hash_version == 2:
+                event.update(
+                    event_type=row["event_type"], result=row["result"],
+                    error_code=row["error_code"],
+                    request_id=row["request_id"],
+                    before_hash=row["before_hash"],
+                    after_hash=row["after_hash"], hash_version=2)
+            elif hash_version != 1:
+                return False, None, "UNSUPPORTED_HASH_VERSION"
+            expected = hashlib.sha256(
+                (previous_hash + json.dumps(
+                    event, ensure_ascii=False, sort_keys=True)
+                 ).encode("utf-8")).hexdigest()
+            if row["previous_hash"] != previous_hash:
+                return False, None, "CHAIN_BREAK"
+            if row["event_hash"] != expected:
+                return False, None, "HASH_MISMATCH"
+            previous_hash = expected
+        return True, previous_hash, None
+
+    def _anchor_tail_linkage(db, seq_n, hash_n):
+        rows = db.execute(
+            "SELECT id, previous_hash, event_hash FROM audit_events "
+            "WHERE id>? ORDER BY id", (seq_n,)).fetchall()
+        previous = hash_n
+        checked = 0
+        for row in rows:
+            if row["previous_hash"] != previous:
+                return False, checked
+            previous = row["event_hash"]
+            checked += 1
+        return True, checked
+
+    def _anchor_verify_core(db):
+        """Section 17.2 verification against the store as truth; the
+        business DB's anchor_storage_ref is never consulted."""
+        current_max = int(db.execute(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM audit_events"
+        ).fetchone()["m"])
+        try:
+            candidates = _anchor_candidates()
+        except Exception:  # noqa: BLE001
+            return {"result": "STORE_UNREACHABLE",
+                    "current_max_seq": current_max,
+                    "external_highest_seq": None,
+                    "external_highest_hash": None,
+                    "external_highest_channel": None,
+                    "tail_events_checked": 0, "anomaly_code": None,
+                    "checkpoints": []}
+        base = {"current_max_seq": current_max,
+                "checkpoints": [
+                    {"seq": c["seq"], "channel": c["channel"],
+                     "key": c["key"], "via": c["via"]}
+                    for c in candidates]}
+        if not candidates:
+            return {"result": "NO_CHECKPOINT",
+                    "external_highest_seq": None,
+                    "external_highest_hash": None,
+                    "external_highest_channel": None,
+                    "tail_events_checked": 0, "anomaly_code": None,
+                    **base}
+        highest = max(candidates, key=lambda c: c["seq"])
+        base.update({
+            "external_highest_seq": highest["seq"],
+            "external_highest_hash": highest["hash"],
+            "external_highest_channel": highest["channel"]})
+        if current_max < highest["seq"]:
+            return {"result": "ANOMALY", "anomaly_code": "REGRESSION",
+                    "tail_events_checked": 0, **base}
+        ok, computed, code = _anchor_recompute_to(db, highest["seq"])
+        if not ok:
+            return {"result": "ANOMALY", "anomaly_code": code,
+                    "tail_events_checked": 0, **base}
+        if computed != highest["hash"]:
+            return {"result": "ANOMALY",
+                    "anomaly_code": "HASH_MISMATCH",
+                    "tail_events_checked": 0, **base}
+        tail_ok, tail_count = _anchor_tail_linkage(
+            db, highest["seq"], highest["hash"])
+        if not tail_ok:
+            return {"result": "ANOMALY",
+                    "anomaly_code": "TAIL_LINKAGE",
+                    "tail_events_checked": tail_count, **base}
+        return {"result": "OK", "anomaly_code": None,
+                "tail_events_checked": tail_count, **base}
+
+    def _anchor_pending_suspension(db):
+        return db.execute(
+            """SELECT * FROM anchor_triggers WHERE tenant_id=?
+               AND trigger_kind='SUSPENSION' AND process_status='PENDING'
+               ORDER BY id LIMIT 1""", (TENANT_ID,)).fetchone()
+
+    def _anchor_insert_trigger(db, *, kind, target_ref, key, status,
+                               summary=None):
+        db.execute(
+            """INSERT INTO anchor_triggers
+               (tenant_id, trigger_kind, target_ref, idempotency_key,
+                process_status, result_summary, created_at, processed_at)
+               VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(), ?)""",
+            (TENANT_ID, kind, target_ref, key, status,
+             _canonical(summary) if summary is not None else None,
+             datetime.utcnow() if status != "PENDING" else None))
+        return int(db.execute(
+            "SELECT LAST_INSERT_ID() AS id").fetchone()["id"])
+
+    def _anchor_suspend(db, actor, core):
+        """Record ANCHORING_SUSPENDED for a verification anomaly
+        (idempotent per anomaly fingerprint) and link the operations
+        case. Returns the suspension trigger id."""
+        key = (f"susp:{core.get('anomaly_code')}:"
+               f"{core.get('external_highest_seq')}:"
+               f"{core.get('current_max_seq')}")
+        existing = db.execute(
+            """SELECT id FROM anchor_triggers WHERE tenant_id=?
+               AND idempotency_key=?""", (TENANT_ID, key)).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+        trigger_id = _anchor_insert_trigger(
+            db, kind="SUSPENSION", target_ref=_anchor_chain_id(),
+            key=key, status="PENDING",
+            summary={"state": "ANCHORING_SUSPENDED",
+                     "anomaly_code": core.get("anomaly_code"),
+                     "external_highest_seq":
+                         core.get("external_highest_seq"),
+                     "current_max_seq": core.get("current_max_seq")})
+        ensure_case(
+            db, actor, code_base=f"AF-SUSP-{trigger_id}",
+            case_type="ANCHOR_FAILURE", ref_type="anchor_triggers",
+            ref_id=trigger_id, owner=actor.user_id, due=None,
+            impact=case_default_impact("ANCHOR_FAILURE"))
+        audit106(db, actor, "g106.anchors.suspended", "anchor_triggers",
+                 trigger_id, ref=core.get("anomaly_code"))
+        return trigger_id
+
+    def _anchor_open_cases(db):
+        return db.execute(
+            """SELECT * FROM operation_cases WHERE tenant_id=?
+               AND case_type='ANCHOR_FAILURE'
+               AND status IN ('OPEN', 'IN_PROGRESS', 'ESCALATED')
+               ORDER BY id""", (TENANT_ID,)).fetchall()
+
+    def _anchor_alert_state(db):
+        cases = _anchor_open_cases(db)
+        return {"alert_active": bool(cases),
+                "open_case_ids": [int(c["id"]) for c in cases]}
+
+    def _anchor_evaluate_alert(db, actor):
+        """Dual-condition alert clearing (spec 17.4): the alert
+        clears only when a new anchor has succeeded after the failure
+        AND a section 17.2 verification recorded OK after that
+        success. Resolves the linked ANCHOR_FAILURE cases when both
+        hold; otherwise leaves them untouched."""
+        cases = _anchor_open_cases(db)
+        if not cases:
+            return {"alert_active": False, "cleared_case_ids": []}
+        failed_refs = []
+        stored_ref = None
+        suspension_ids = []
+        for case in cases:
+            if case["ref_object_type"] == "audit_anchors":
+                row = db.execute(
+                    "SELECT status FROM audit_anchors "
+                    "WHERE tenant_id=? AND id=?",
+                    (TENANT_ID, case["ref_object_id"])).fetchone()
+                if row is None:
+                    continue
+                if row["status"] in ("FAILED", "RETRY_EXHAUSTED"):
+                    failed_refs.append(int(case["ref_object_id"]))
+                elif row["status"] == "STORED":
+                    stored_ref = max(stored_ref or 0,
+                                     int(case["ref_object_id"]))
+            elif case["ref_object_type"] == "anchor_triggers":
+                suspension_ids.append(int(case["ref_object_id"]))
+        if failed_refs:
+            base = max(failed_refs)
+            success = db.execute(
+                """SELECT id FROM audit_anchors WHERE tenant_id=?
+                   AND status='STORED' AND id>? ORDER BY id LIMIT 1""",
+                (TENANT_ID, base)).fetchone()
+            success_id = int(success["id"]) if success else None
+        elif stored_ref is not None:
+            success_id = stored_ref
+        else:
+            success_id = None
+        if success_id is None:
+            return {"alert_active": True, "cleared_case_ids": []}
+        verify_trigger_id = None
+        triggers = db.execute(
+            """SELECT * FROM anchor_triggers WHERE tenant_id=?
+               AND trigger_kind='VERIFICATION'
+               AND process_status='PROCESSED' ORDER BY id DESC
+               LIMIT 50""", (TENANT_ID,)).fetchall()
+        for trigger in triggers:
+            summary = _loads(trigger["result_summary"]) or {}
+            if summary.get("result") != "OK":
+                continue
+            if int(summary.get("verified_stored_anchor_id") or 0) \
+                    < success_id:
+                continue
+            if suspension_ids and int(trigger["id"]) <= max(
+                    suspension_ids):
+                continue
+            verify_trigger_id = int(trigger["id"])
+            break
+        if verify_trigger_id is None:
+            return {"alert_active": True, "cleared_case_ids": []}
+        basis = (f"anchor success #{success_id} + section 17.2 "
+                 f"verification OK (trigger #{verify_trigger_id})")
+        cleared = []
+        for case in cases:
+            row = get(db, "operation_cases", int(case["id"]), lock=True)
+            if row["status"] == "OPEN":
+                update(db, actor, "operation_cases", row,
+                       {"status": "IN_PROGRESS"})
+                row = get(db, "operation_cases", int(case["id"]),
+                          lock=True)
+            update(db, actor, "operation_cases", row,
+                   {"status": "RESOLVED", "closure_basis": basis})
+            audit106(db, actor, "g106.anchors.alert_cleared",
+                     "operation_cases", int(case["id"]),
+                     ref="ANCHOR_FAILURE", note=basis)
+            cleared.append(int(case["id"]))
+        return {"alert_active": False, "cleared_case_ids": cleared}
+
+    def _anchor_snapshot(db):
+        """(last_event_seq, chain_head_hash) from ONE statement over
+        ONE row, so the pair can never mix two chain states."""
+        row = db.execute(
+            "SELECT id, event_hash FROM audit_events "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            return 0, "0" * 64
+        return int(row["id"]), row["event_hash"]
+
+    def _anchor_active_channel(db):
+        row = db.execute(
+            """SELECT channel FROM audit_anchors WHERE tenant_id=?
+               AND status='STORED' ORDER BY id DESC LIMIT 1""",
+            (TENANT_ID,)).fetchone()
+        return row["channel"] if row else "main"
+
+    def _anchor_checkpoint_object(*, seq, head_hash, snapshot_at,
+                                  request_id, trigger_kind, channel):
+        return {
+            "kind": "CHECKPOINT", "chain_id": _anchor_chain_id(),
+            "seq": seq, "hash": head_hash,
+            "snapshot_at": snapshot_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "request_id": request_id, "trigger_kind": trigger_kind,
+            "environment_id": _deployment_id(), "channel": channel}
+
+    def _anchor_key(channel, seq, request_id):
+        return (f"{channel}/{_anchor_chain_id()}/{seq:012d}-"
+                f"{request_id}.json")
+
+    def _anchor_finish_attempt(db, actor, attempt, status, error=None):
+        row = get(db, "job_executions", int(attempt["id"]), lock=True)
+        changes = {"status": status,
+                   "finished_at": datetime.utcnow().strftime(
+                       "%Y-%m-%d %H:%M:%S.%f")}
+        if error:
+            changes["error_detail"] = error[:500]
+        update(db, actor, "job_executions", row, changes)
+
+    def _anchor_store_body(key, body):
+        """PUT a checkpoint body; a 409 whose existing bytes equal
+        ours is an earlier success whose response was lost."""
+        status, _raw = _anchor_put(key, body)
+        if status == 201:
+            return True, status
+        if status == 409:
+            got_status, got = _anchor_get(key)
+            if got_status == 200 and got == body:
+                return True, status
+        return False, status
+
+    def _anchor_finalize(db, actor, anchor_id, attempt, *, stored,
+                         put_status, key):
+        row = get(db, "audit_anchors", anchor_id, lock=True)
+        if stored:
+            db.execute(
+                """UPDATE audit_anchors SET status='STORED',
+                   anchor_storage_ref=?, anchored_at=UTC_TIMESTAMP(),
+                   next_retry_at=NULL, version=version+1,
+                   updated_at=UTC_TIMESTAMP()
+                   WHERE tenant_id=? AND id=?""",
+                (key, TENANT_ID, anchor_id))
+            _anchor_finish_attempt(db, actor, attempt, "SUCCEEDED")
+            audit106(db, actor, "g106.anchors.stored", "audit_anchors",
+                     anchor_id, ref=row["anchor_request_id"])
+            _anchor_evaluate_alert(db, actor)
+        else:
+            reason = (f"anchor store write failed "
+                      f"(PUT status {put_status})")
+            attempt_no = int(row["attempt_no"])
+            if attempt_no >= ANCHOR_MAX_ATTEMPTS:
+                db.execute(
+                    """UPDATE audit_anchors SET
+                       status='RETRY_EXHAUSTED', failure_reason=?,
+                       next_retry_at=NULL, version=version+1,
+                       updated_at=UTC_TIMESTAMP()
+                       WHERE tenant_id=? AND id=?""",
+                    (reason, TENANT_ID, anchor_id))
+            else:
+                db.execute(
+                    """UPDATE audit_anchors SET status='FAILED',
+                       failure_reason=?,
+                       next_retry_at=UTC_TIMESTAMP() + INTERVAL ?
+                       SECOND, version=version+1,
+                       updated_at=UTC_TIMESTAMP()
+                       WHERE tenant_id=? AND id=?""",
+                    (reason, _anchor_retry_delay(attempt_no),
+                     TENANT_ID, anchor_id))
+            _anchor_finish_attempt(db, actor, attempt, "FAILED",
+                                   error=reason)
+            audit106(db, actor, "g106.anchors.failed", "audit_anchors",
+                     anchor_id, ref=row["anchor_request_id"],
+                     note=reason)
+            ensure_case(
+                db, actor, code_base=f"AF-{anchor_id}",
+                case_type="ANCHOR_FAILURE", ref_type="audit_anchors",
+                ref_id=anchor_id, owner=actor.user_id, due=None,
+                impact=case_default_impact("ANCHOR_FAILURE"))
+        return present(get(db, "audit_anchors", anchor_id))
+
+    def _anchor_execute(actor, *, anchor_request_id, trigger_kind,
+                        channel):
+        """One anchoring run: idempotency, suspension gate, mandatory
+        pre-anchor verification, single-statement snapshot, create-
+        only store write, outcome recording. Returns the presented
+        anchor row."""
+        def phase1(db):
+            existing = db.execute(
+                """SELECT * FROM audit_anchors WHERE tenant_id=?
+                   AND anchor_request_id=?""",
+                (TENANT_ID, anchor_request_id)).fetchone()
+            if existing is not None:
+                return ("existing", present(existing))
+            if _anchor_pending_suspension(db) is not None:
+                conflict("E-ANCHOR-SUSPENDED: anchoring is suspended "
+                         "pending operational handling and executive "
+                         "confirmation")
+            core = _anchor_verify_core(db)
+            if core["result"] == "ANOMALY":
+                # The suspension record must COMMIT before the 409
+                # is raised (write() rolls back on exception), so it
+                # is returned as an outcome and raised by the caller.
+                trigger_id = _anchor_suspend(db, actor, core)
+                return ("anomaly", trigger_id, core)
+            seq, head_hash = _anchor_snapshot(db)
+            snapshot_at = datetime.utcnow()
+            db.execute(
+                """INSERT INTO audit_anchors
+                   (tenant_id, chain_id, anchor_request_id,
+                    last_event_seq, chain_head_hash, snapshot_at,
+                    anchored_at, environment_id, anchor_storage_ref,
+                    trigger_kind, status, failure_reason, attempt_no,
+                    next_retry_at, channel, version, created_at,
+                    updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?,
+                           'PENDING', NULL, 1, NULL, ?, 1,
+                           UTC_TIMESTAMP(), UTC_TIMESTAMP())""",
+                (TENANT_ID, _anchor_chain_id(), anchor_request_id,
+                 seq, head_hash, snapshot_at, _deployment_id(),
+                 trigger_kind, channel))
+            anchor_id = int(db.execute(
+                "SELECT LAST_INSERT_ID() AS id").fetchone()["id"])
+            attempt = create_attempt(
+                db, actor, job_kind="ANCHOR", job_ref=str(anchor_id),
+                idempotency_key=f"anchor:{anchor_request_id}")
+            audit106(db, actor, "g106.anchors.run", "audit_anchors",
+                     anchor_id, ref=anchor_request_id,
+                     note={"pre_anchor_verification": core["result"],
+                           "trigger_kind": trigger_kind,
+                           "channel": channel})
+            return ("created", anchor_id, seq, head_hash, snapshot_at,
+                    attempt)
+
+        outcome = write(phase1)
+        if outcome[0] == "existing":
+            return outcome[1]
+        if outcome[0] == "anomaly":
+            conflict("E-ANCHOR-SUSPENDED: pre-anchor verification "
+                     f"found {outcome[2]['anomaly_code']}; suspension "
+                     f"trigger {outcome[1]}")
+        _, anchor_id, seq, head_hash, snapshot_at, attempt = outcome
+        obj = _anchor_checkpoint_object(
+            seq=seq, head_hash=head_hash, snapshot_at=snapshot_at,
+            request_id=anchor_request_id, trigger_kind=trigger_kind,
+            channel=channel)
+        key = _anchor_key(channel, seq, anchor_request_id)
+        body = json.dumps(obj, ensure_ascii=False,
+                          sort_keys=True).encode("utf-8")
+        stored, put_status = _anchor_store_body(key, body)
+
+        def phase3(db):
+            return _anchor_finalize(
+                db, actor, anchor_id, attempt, stored=stored,
+                put_status=put_status, key=key)
+        return write(phase3)
+
+    def _anchor_resend(actor, anchor_id):
+        """Retry = resend of the SAME request: same (seq, hash)
+        target, same store key, attempt_no advanced. A supplementary
+        anchor at the current head is a different record (new
+        request), never this path."""
+        def phase1(db):
+            row = get(db, "audit_anchors", anchor_id, lock=True)
+            if row["status"] == "RETRY_EXHAUSTED":
+                conflict("E-ANCHOR-EXHAUSTED: this anchor request "
+                         "has exhausted its retry budget")
+            if row["status"] != "FAILED":
+                conflict("E-ANCHOR-STATE: only a FAILED anchor can "
+                         "be resent")
+            if _anchor_pending_suspension(db) is not None:
+                conflict("E-ANCHOR-SUSPENDED: anchoring is suspended "
+                         "pending operational handling and executive "
+                         "confirmation")
+            db.execute(
+                """UPDATE audit_anchors SET attempt_no=attempt_no+1,
+                   status='PENDING', version=version+1,
+                   updated_at=UTC_TIMESTAMP()
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, anchor_id))
+            attempt = create_attempt(
+                db, actor, job_kind="ANCHOR", job_ref=str(anchor_id),
+                idempotency_key=f"anchor:{row['anchor_request_id']}")
+            audit106(db, actor, "g106.anchors.retry", "audit_anchors",
+                     anchor_id, ref=row["anchor_request_id"])
+            return row, attempt
+
+        row, attempt = write(phase1)
+        obj = _anchor_checkpoint_object(
+            seq=int(row["last_event_seq"]),
+            head_hash=row["chain_head_hash"],
+            snapshot_at=row["snapshot_at"],
+            request_id=row["anchor_request_id"],
+            trigger_kind=row["trigger_kind"], channel=row["channel"])
+        key = _anchor_key(row["channel"], int(row["last_event_seq"]),
+                          row["anchor_request_id"])
+        body = json.dumps(obj, ensure_ascii=False,
+                          sort_keys=True).encode("utf-8")
+        stored, put_status = _anchor_store_body(key, body)
+
+        def phase3(db):
+            return _anchor_finalize(
+                db, actor, anchor_id, attempt, stored=stored,
+                put_status=put_status, key=key)
+        return write(phase3)
+
+    def _anchor_record_verification(actor):
+        """Run section 17.2 verification, persist it as a VERIFICATION
+        trigger, suspend on anomaly, evaluate alert clearing on OK."""
+        def operation(db):
+            core = _anchor_verify_core(db)
+            stored_max = db.execute(
+                """SELECT COALESCE(MAX(id), 0) AS m FROM audit_anchors
+                   WHERE tenant_id=? AND status='STORED'""",
+                (TENANT_ID,)).fetchone()["m"]
+            core["verified_stored_anchor_id"] = int(stored_max)
+            trigger_id = _anchor_insert_trigger(
+                db, kind="VERIFICATION", target_ref=_anchor_chain_id(),
+                key=f"verify:{uuid.uuid4().hex}", status="PROCESSED",
+                summary=core)
+            audit106(db, actor, "g106.anchors.verify",
+                     "anchor_triggers", trigger_id, ref=core["result"])
+            if core["result"] == "ANOMALY":
+                core["suspension_trigger_id"] = _anchor_suspend(
+                    db, actor, core)
+            core["alert"] = (
+                _anchor_evaluate_alert(db, actor)
+                if core["result"] == "OK"
+                else _anchor_alert_state(db))
+            core["verification_trigger_id"] = trigger_id
+            return core
+        return write(operation)
+
+    @router.post("/anchors/run", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def anchor_run(payload: dict, actor=Depends(require_actor)):
+        values = body_of(payload, ("anchor_request_id", "trigger_kind",
+                                   "channel"),
+                         required=("anchor_request_id", "trigger_kind"))
+        request_id = values["anchor_request_id"]
+        if not isinstance(request_id, str) \
+                or not _ANCHOR_REQUEST_RE.match(request_id):
+            invalid("E-ANCHOR-REQUEST: anchor_request_id must be "
+                    "1-120 chars of [A-Za-z0-9._-]")
+        if values["trigger_kind"] not in ANCHOR_RUN_KINDS:
+            invalid("E-ANCHOR-REQUEST: trigger_kind must be one of "
+                    + ", ".join(ANCHOR_RUN_KINDS))
+        channel = values.get("channel")
+        if channel is not None and (
+                not isinstance(channel, str)
+                or not _ANCHOR_CHANNEL_RE.match(channel)):
+            invalid("E-ANCHOR-REQUEST: channel name is invalid")
+
+        def resolve_channel(db):
+            return channel or _anchor_active_channel(db)
+        chosen = write(resolve_channel)
+        return _anchor_execute(
+            actor, anchor_request_id=request_id,
+            trigger_kind=values["trigger_kind"], channel=chosen)
+
+    @router.post("/anchors/process-due",
+                 dependencies=[Depends(g106_write)])
+    def anchor_process_due(actor=Depends(require_actor)):
+        def due(db):
+            return db.execute(
+                """SELECT id FROM audit_anchors WHERE tenant_id=?
+                   AND status='FAILED' AND next_retry_at IS NOT NULL
+                   AND next_retry_at <= UTC_TIMESTAMP() ORDER BY id""",
+                (TENANT_ID,)).fetchall()
+        processed = []
+        for row in write(due):
+            try:
+                _anchor_resend(actor, int(row["id"]))
+                processed.append(int(row["id"]))
+            except HTTPException:
+                continue
+        return {"processed": len(processed), "anchor_ids": processed}
+
+    @router.post("/anchors/verify", dependencies=[Depends(g106_write)])
+    def anchor_verify(actor=Depends(require_actor)):
+        return _anchor_record_verification(actor)
+
+    @router.get("/anchors/status", dependencies=[Depends(g106_read)])
+    def anchor_status(actor=Depends(require_actor)):
+        def operation(db):
+            core = _anchor_verify_core(db)
+            last_seq = core.get("external_highest_seq")
+            current_max = int(core.get("current_max_seq") or 0)
+            return {
+                "chain_id": _anchor_chain_id(),
+                "active_channel": _anchor_active_channel(db),
+                "last_checkpoint_seq": last_seq,
+                "last_checkpoint_hash":
+                    core.get("external_highest_hash"),
+                "last_checkpoint_channel":
+                    core.get("external_highest_channel"),
+                "current_max_seq": current_max,
+                "unanchored_tail_events": (
+                    current_max - last_seq
+                    if last_seq is not None else current_max),
+                "verification_result": core["result"],
+                "alert": _anchor_alert_state(db),
+                "suspended": _anchor_pending_suspension(db)
+                is not None,
+                "detection_limit": {
+                    "guaranteed_range": (
+                        "events up to the last external checkpoint "
+                        "(the anchored range)"),
+                    "unanchored_tail_guaranteed": False,
+                    "exposure_window": (
+                        "锚定間隔＝露出窓: events after the last "
+                        "checkpoint (the unanchored tail) are outside "
+                        "the detection guarantee"),
+                },
+            }
+        return write(operation)
+
+    @router.post("/anchors/triggers", status_code=201,
+                 dependencies=[Depends(g106_write)])
+    def anchor_trigger_create(payload: dict,
+                              actor=Depends(require_actor)):
+        values = body_of(payload, ("trigger_kind", "target_ref",
+                                   "idempotency_key"),
+                         required=("trigger_kind", "idempotency_key"))
+        kind = values["trigger_kind"]
+        if kind not in ANCHOR_RUN_KINDS + ("VERIFICATION",):
+            invalid("E-ANCHOR-REQUEST: trigger_kind cannot be "
+                    "registered manually")
+        key = _check_str(values["idempotency_key"],
+                         "idempotency_key", 200)
+
+        def operation(db):
+            existing = db.execute(
+                """SELECT * FROM anchor_triggers WHERE tenant_id=?
+                   AND idempotency_key=?""",
+                (TENANT_ID, key)).fetchone()
+            if existing is not None:
+                return present(existing)
+            trigger_id = _anchor_insert_trigger(
+                db, kind=kind, target_ref=values.get("target_ref"),
+                key=key, status="PENDING")
+            audit106(db, actor, "g106.anchors.trigger_created",
+                     "anchor_triggers", trigger_id, ref=kind)
+            return present(get(db, "anchor_triggers", trigger_id))
+        return write(operation)
+
+    @router.get("/anchors/triggers", dependencies=[Depends(g106_read)])
+    def anchor_trigger_list(kind: str = None, status: str = None,
+                            actor=Depends(require_actor)):
+        def operation(db):
+            sql = "SELECT * FROM anchor_triggers WHERE tenant_id=?"
+            args = [TENANT_ID]
+            if kind is not None:
+                sql += " AND trigger_kind=?"
+                args.append(kind)
+            if status is not None:
+                sql += " AND process_status=?"
+                args.append(status)
+            rows = db.execute(sql + " ORDER BY id",
+                              tuple(args)).fetchall()
+            return [present(row) for row in rows]
+        return write(operation)
+
+    @router.post("/anchors/triggers/{trigger_id}/process",
+                 dependencies=[Depends(g106_write)])
+    def anchor_trigger_process(trigger_id: int,
+                               actor=Depends(require_actor)):
+        def claim(db):
+            row = get(db, "anchor_triggers", trigger_id, lock=True)
+            if row["process_status"] != "PENDING":
+                conflict("E-ANCHOR-STATE: trigger already processed")
+            return row
+        row = write(claim)
+        if row["trigger_kind"] == "VERIFICATION":
+            core = _anchor_record_verification(actor)
+            summary = {"status": core["result"],
+                       "verification_trigger_id":
+                           core["verification_trigger_id"]}
+        else:
+            request_id = "trig-" + _sha256(
+                row["idempotency_key"])[:24]
+
+            def active(db):
+                return _anchor_active_channel(db)
+            result = _anchor_execute(
+                actor, anchor_request_id=request_id,
+                trigger_kind=row["trigger_kind"],
+                channel=write(active))
+            summary = {"status": result["status"],
+                       "anchor_id": result["id"],
+                       "anchor_request_id": request_id}
+
+        def finish(db):
+            db.execute(
+                """UPDATE anchor_triggers SET
+                   process_status='PROCESSED', result_summary=?,
+                   processed_at=UTC_TIMESTAMP() WHERE tenant_id=?
+                   AND id=?""",
+                (_canonical(summary), TENANT_ID, trigger_id))
+            audit106(db, actor, "g106.anchors.trigger_processed",
+                     "anchor_triggers", trigger_id,
+                     ref=row["trigger_kind"])
+            return present(get(db, "anchor_triggers", trigger_id))
+        return write(finish)
+
+    @router.post("/anchors/suspensions/{trigger_id}/confirm",
+                 dependencies=[Depends(executive)])
+    def anchor_suspension_confirm(trigger_id: int, payload: dict,
+                                  actor=Depends(require_actor)):
+        values = body_of(payload, ("note",), required=())
+        note = values.get("note")
+        if note is not None:
+            _check_str(note, "note", 300)
+
+        def operation(db):
+            row = get(db, "anchor_triggers", trigger_id, lock=True)
+            if row["trigger_kind"] != "SUSPENSION":
+                conflict("E-ANCHOR-STATE: not a suspension record")
+            if row["process_status"] != "PENDING":
+                conflict("E-ANCHOR-STATE: suspension already handled")
+            db.execute(
+                """UPDATE anchor_triggers SET
+                   process_status='PROCESSED', result_summary=?,
+                   processed_at=UTC_TIMESTAMP() WHERE tenant_id=?
+                   AND id=?""",
+                (_canonical({"confirmed_by": actor.user_id,
+                             "note": note}), TENANT_ID, trigger_id))
+            audit106(db, actor, "g106.anchors.suspension_confirmed",
+                     "anchor_triggers", trigger_id, note=note)
+            return present(get(db, "anchor_triggers", trigger_id))
+        return write(operation)
+
+    @router.post("/anchors/channel-switch",
+                 dependencies=[Depends(executive)])
+    def anchor_channel_switch(payload: dict,
+                              actor=Depends(require_actor)):
+        values = body_of(payload, ("new_channel", "anchor_request_id"),
+                         required=("new_channel",
+                                   "anchor_request_id"))
+        new_channel = values["new_channel"]
+        request_id = values["anchor_request_id"]
+        if not isinstance(new_channel, str) \
+                or not _ANCHOR_CHANNEL_RE.match(new_channel):
+            invalid("E-ANCHOR-REQUEST: new_channel name is invalid")
+        if not isinstance(request_id, str) \
+                or not _ANCHOR_REQUEST_RE.match(request_id):
+            invalid("E-ANCHOR-REQUEST: anchor_request_id must be "
+                    "1-120 chars of [A-Za-z0-9._-]")
+
+        def phase1(db):
+            if _anchor_pending_suspension(db) is not None:
+                conflict("E-ANCHOR-SUSPENDED: anchoring is suspended "
+                         "pending operational handling and executive "
+                         "confirmation")
+            core = _anchor_verify_core(db)
+            if core["result"] == "ANOMALY":
+                trigger_id = _anchor_suspend(db, actor, core)
+                return ("anomaly", trigger_id, core)
+            if core["result"] != "OK":
+                invalid("E-ANCHOR-CHANNEL: no trusted checkpoint "
+                        "exists to carry into the new channel")
+            old_channel = _anchor_active_channel(db)
+            if new_channel == old_channel:
+                invalid("E-ANCHOR-CHANNEL: new_channel is already "
+                        "the active channel")
+            on_old = [c for c in core["checkpoints"]
+                      if c["channel"] == old_channel]
+            if not on_old:
+                invalid("E-ANCHOR-CHANNEL: the active channel holds "
+                        "no checkpoint to carry over")
+            highest_old = max(on_old, key=lambda c: c["seq"])
+            full = [c for c in _anchor_candidates()
+                    if c["key"] == highest_old["key"]]
+            return ("ok", old_channel, full[0] if full else highest_old)
+        switch_outcome = write(phase1)
+        if switch_outcome[0] == "anomaly":
+            conflict("E-ANCHOR-SUSPENDED: pre-switch verification "
+                     f"found {switch_outcome[2]['anomaly_code']}; "
+                     f"suspension trigger {switch_outcome[1]}")
+        _, old_channel, old_cp = switch_outcome
+
+        genesis = {
+            "kind": "CHANNEL_GENESIS", "chain_id": _anchor_chain_id(),
+            "channel": new_channel, "previous_channel": old_channel,
+            "checkpoint": {"seq": old_cp["seq"], "hash": old_cp["hash"],
+                           "channel": old_channel},
+            "request_id": request_id,
+            "environment_id": _deployment_id(),
+            "snapshot_at": datetime.utcnow().strftime(
+                "%Y-%m-%d %H:%M:%S")}
+        genesis_key = (f"{new_channel}/{_anchor_chain_id()}/"
+                       f"genesis-{old_cp['seq']:012d}-"
+                       f"{request_id}.json")
+        genesis_body = json.dumps(genesis, ensure_ascii=False,
+                                  sort_keys=True).encode("utf-8")
+        stored, put_status = _anchor_store_body(genesis_key,
+                                                genesis_body)
+        if not stored:
+            raise HTTPException(
+                502, f"E-ANCHOR-STORE: genesis write to the new "
+                     f"channel failed (PUT status {put_status})")
+        first = _anchor_execute(
+            actor, anchor_request_id=request_id,
+            trigger_kind="MANUAL", channel=new_channel)
+
+        def phase4(db):
+            core = _anchor_verify_core(db)
+            if core["result"] != "OK" \
+                    or core.get("external_highest_channel") \
+                    != new_channel:
+                _anchor_insert_trigger(
+                    db, kind="CHANNEL_SWITCH",
+                    target_ref=_anchor_chain_id(),
+                    key=f"switch:{request_id}", status="FAILED",
+                    summary={"from_channel": old_channel,
+                             "to_channel": new_channel,
+                             "genesis_key": genesis_key,
+                             "verification": core["result"]})
+                conflict("E-ANCHOR-CHANNEL: first checkpoint on the "
+                         "new channel did not verify; switch not "
+                         "confirmed")
+            trigger_id = _anchor_insert_trigger(
+                db, kind="CHANNEL_SWITCH",
+                target_ref=_anchor_chain_id(),
+                key=f"switch:{request_id}", status="PROCESSED",
+                summary={"from_channel": old_channel,
+                         "to_channel": new_channel,
+                         "genesis_key": genesis_key,
+                         "first_anchor_id": first["id"]})
+            audit106(db, actor, "g106.anchors.channel_switch",
+                     "anchor_triggers", trigger_id,
+                     ref=f"{old_channel}->{new_channel}")
+            return {"genesis_key": genesis_key,
+                    "from_channel": old_channel,
+                    "to_channel": new_channel,
+                    "first_checkpoint": first,
+                    "verification": core["result"]}
+        return write(phase4)
+
+    @router.get("/anchors", dependencies=[Depends(g106_read)])
+    def anchor_list(actor=Depends(require_actor)):
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM audit_anchors WHERE tenant_id=?
+                   ORDER BY id""", (TENANT_ID,)).fetchall()
+            return [present(row) for row in rows]
+        return write(operation)
+
+    @router.get("/anchors/{anchor_id}",
+                dependencies=[Depends(g106_read)])
+    def anchor_get(anchor_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            return present(get(db, "audit_anchors", anchor_id))
+        return write(operation)
+
+    @router.post("/anchors/{anchor_id}/retry",
+                 dependencies=[Depends(g106_write)])
+    def anchor_retry(anchor_id: int, actor=Depends(require_actor)):
+        return _anchor_resend(actor, anchor_id)
 
     app.include_router(router)
