@@ -5,7 +5,7 @@ ownership) against information_schema: account_mapping_rules
 (spec 12.3), journal_lines (spec 12.2), journal_export_batches
 (spec 12.4) and opening_accounting_scopes (spec 12.5 / 21.3 M-120).
 Also pins the product shape after v33: 259 tables and the migration
-registry exactly {1..34}. The expectations below are stated
+registry exactly {1..35}. The expectations below are stated
 independently of the migration code.
 """
 import os
@@ -155,8 +155,8 @@ expect("ck_jeb_status covers SUPERSEDED and FAILED", domain_probe == "1",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..34}",
-       versions == ",".join(str(i) for i in range(1, 35)), versions)
+expect("migrations registry is exactly {1..35}",
+       versions == ",".join(str(i) for i in range(1, 36)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "

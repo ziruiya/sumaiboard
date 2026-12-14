@@ -726,10 +726,10 @@ check("schema: table count is 259 after v32",
       sql1("SELECT COUNT(*) FROM information_schema.TABLES WHERE "
            "TABLE_SCHEMA=DATABASE() AND TABLE_NAME<>'sc_m05_probe'")
       == "259")
-check("schema: migration registry is exactly {1..34}",
+check("schema: migration registry is exactly {1..35}",
       sql1("SELECT GROUP_CONCAT(version ORDER BY version) FROM "
            "rental_schema_migrations")
-      == ",".join(str(i) for i in range(1, 35)))
+      == ",".join(str(i) for i in range(1, 36)))
 
 print(f"SUMMARY pass={h.PASS_COUNT} fail={len(h.FAILURES)}")
 if h.FAILURES:

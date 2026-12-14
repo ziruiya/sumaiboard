@@ -6,7 +6,7 @@ ownership) against information_schema: portal_enablement
 (15.3), support_tickets / support_ticket_replies (16.2),
 incident_notices (16.3), audit_anchors / anchor_triggers (17).
 Also pins the product shape after v34: 259 tables and the
-migration registry exactly {1..34}, plus the portal unique
+migration registry exactly {1..35}, plus the portal unique
 pair (decision-row key and the single-active-credential key).
 The expectations below are stated independently of the
 migration code.
@@ -193,8 +193,8 @@ for table in NEW_TABLES:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..34}",
-       versions == ",".join(str(i) for i in range(1, 35)), versions)
+expect("migrations registry is exactly {1..35}",
+       versions == ",".join(str(i) for i in range(1, 36)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "

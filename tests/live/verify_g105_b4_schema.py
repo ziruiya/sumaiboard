@@ -126,8 +126,8 @@ for code in ("USAGE_DAMAGES", "GUARANTEE_FEE"):
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..34}",
-       versions == ",".join(str(i) for i in range(1, 35)), versions)
+expect("migrations registry is exactly {1..35}",
+       versions == ",".join(str(i) for i in range(1, 36)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "

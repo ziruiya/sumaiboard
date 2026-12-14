@@ -6,7 +6,7 @@ business-key UNIQUE and the named CHECKs, plus the guarded-add
 columns: management_contracts.remittance_destination_id (coordinator
 pre-ruling 1) and migration_obligation_note_id on the three M-032
 domain record tables (pre-ruling 2). Also pins the product shape
-after v31: 259 tables and the migration registry exactly {1..34}.
+after v31: 259 tables and the migration registry exactly {1..35}.
 The expectations below are stated independently of the migration
 code.
 """
@@ -89,8 +89,8 @@ for table, check_name in CHECKS:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..34}",
-       versions == ",".join(str(i) for i in range(1, 35)), versions)
+expect("migrations registry is exactly {1..35}",
+       versions == ",".join(str(i) for i in range(1, 36)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "

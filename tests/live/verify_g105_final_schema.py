@@ -6,7 +6,7 @@ stage columns (existing rows read CONFIRMED), the business-key
 UNIQUEs of the touched tables and the named status CHECK against
 information_schema -- the T-2 lesson: existence-only checks are not
 accepted. Also pins the product shape after v31: 259 tables and the
-migration registry exactly {1..34}.
+migration registry exactly {1..35}.
 """
 import os
 import sys
@@ -87,8 +87,8 @@ for table, cols in (
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..34}",
-       versions == ",".join(str(i) for i in range(1, 35)), versions)
+expect("migrations registry is exactly {1..35}",
+       versions == ",".join(str(i) for i in range(1, 36)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "

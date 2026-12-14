@@ -9,7 +9,7 @@ import_control_snapshots (C-7), the procedure completion records
 registration-revocation fields on the five master entity tables
 (buildings / units / parties / management_contracts / leases, spec
 9.5). Also pins the product shape after v31: 259 tables and the
-migration registry exactly {1..34}. The expectations below are
+migration registry exactly {1..35}. The expectations below are
 stated independently of the migration code.
 """
 import os
@@ -133,8 +133,8 @@ expect("index procedure_completion_records.idx_pcr_lookup exists",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..34}",
-       versions == ",".join(str(i) for i in range(1, 35)), versions)
+expect("migrations registry is exactly {1..35}",
+       versions == ",".join(str(i) for i in range(1, 36)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "

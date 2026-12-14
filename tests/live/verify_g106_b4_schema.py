@@ -9,7 +9,7 @@ migration_batch_items (21.3), the completeness declaration column on
 onboarding_import_jobs (7.6) and the generated opening identity on
 expense_items (cross-batch F5/F7/F8 uniqueness). Also pins the
 product shape after v31: 259 tables and the migration registry
-exactly {1..34}. The expectations below are stated independently of
+exactly {1..35}. The expectations below are stated independently of
 the migration code.
 """
 import os
@@ -101,8 +101,8 @@ for table, check_name in CHECKS:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations registry is exactly {1..34}",
-       versions == ",".join(str(i) for i in range(1, 35)), versions)
+expect("migrations registry is exactly {1..35}",
+       versions == ",".join(str(i) for i in range(1, 36)), versions)
 
 tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES "
