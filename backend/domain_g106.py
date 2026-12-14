@@ -368,6 +368,13 @@ ERROR_CATALOG = frozenset({
     "E-PORTAL-INVITATION-EXPIRED", "E-PORTAL-SUCCESSION",
     "E-PORTAL-PARTY", "E-PORTAL-BINDING", "E-PORTAL-DELIVERY-TARGET",
     "E-PORTAL-PAPER-BULK", "E-PORTAL-PAPER-EVIDENCE",
+    # B8 module B additions (section 15 data-return export)
+    "E-UNCLASSIFIED", "E-CLASS-INPUT", "E-CLASS-BASIS",
+    "E-CLASS-APPROVER", "E-CLASS-STATE", "E-EXPORT-INPUT",
+    "E-EXPORT-APPROVER", "E-EXPORT-TRANSITION",
+    "E-EXPORT-DOWNLOADER", "E-EXPORT-STEPUP", "E-EXPORT-EXPIRED",
+    "E-EXPORT-QUALIFICATION", "E-EXPORT-INTEGRITY",
+    "E-EXPORT-FILE-INTEGRITY",
 })
 
 # Codes whose presence makes a row HELD (non-candidate) until a
@@ -13268,5 +13275,894 @@ def register_g106_routes(app, connect, require_actor, audit,
             return {"delivery_id": delivery_id,
                     "target_status": values["target_status"]}
         return write(operation)
+    # B8 module B additions (spec section 15: data-return export --
+    # classification registry with reverse check, three-layer
+    # integrity, export state machine and designated-downloader
+    # authorisation). Tables data_classification_registry /
+    # export_packages arrive with migration v34 (road A); this block
+    # only consumes them. Step-up: register_g106_routes receives no
+    # step_up_check from main.py, so the download path reads and
+    # consumes auth_sessions.step_up_at directly -- the same store,
+    # 10-minute TTL and single-use consumption semantics as the
+    # domain_g103 injected check (spec 15.3 connection point).
+    # =================================================================
+
+    finance_dep = require_roles("hq_finance")
+    export_exec_dep = require_roles("hq_finance", "executive")
+
+    CLASSIFICATIONS = ("RETURNABLE", "EXCLUDED_SECURITY", "INTERNAL_ONLY")
+    EXPORT_STATUSES = (
+        "REQUESTED", "APPROVED", "GENERATING", "GENERATED", "DELIVERED",
+        "EXPIRED", "FAILED", "INVALIDATED", "CANCELLED")
+    EXPORT_EDGES = {
+        "REQUESTED": {"APPROVED", "CANCELLED"},
+        "APPROVED": {"GENERATING", "CANCELLED"},
+        "GENERATING": {"GENERATED", "FAILED"},
+        "GENERATED": {"DELIVERED", "EXPIRED", "INVALIDATED"},
+        "FAILED": {"GENERATING"},
+        "DELIVERED": set(),
+        "EXPIRED": set(),
+        "INVALIDATED": set(),
+        "CANCELLED": set(),
+    }
+    # Business-evidence tables (spec 15.1): business evidence, bank
+    # information, contract history and financial facts may not be
+    # classified away on a generic basis.
+    BUSINESS_EVIDENCE_TABLES = frozenset({
+        "buildings", "units", "parties", "ownership_shares",
+        "management_contracts", "contract_units", "leases",
+        "lease_parties", "fund_accounts", "fund_ledger_entries",
+        "bank_transactions", "bank_evidences", "settlements",
+        "settlement_lines", "payment_instructions",
+        "remittance_instructions", "remittance_attempts", "invoices",
+        "charges", "payments", "migration_batches",
+        "migration_batch_items", "journal_lines",
+        "journal_export_batches", "contracts", "introductions",
+        "negotiations", "fee_entitlements", "owner_accounts",
+        "document_deliveries", "delivery_attempts",
+    })
+    GENERIC_BASES = {"security", "internal", "secret", "excluded",
+                     "安全", "内部", "秘密", "除外", "security reasons"}
+    # Section 21.2 FILE_ID columns (file-reference registry): the
+    # returnable tables' direct stored_files references.
+    EXPORT_FILE_ID_COLUMNS = {
+        "journal_export_batches": ("file_id",),
+        "export_packages": ("manifest_file_id", "archive_file_id"),
+        "support_ticket_replies": ("attachment_file_id",),
+        "onboarding_plans": ("completion_report_file_id",),
+        "migration_obligation_notes": ("evidence_file_id",),
+        "portal_enablement": ("evidence_file_id",),
+        "parallel_runs": ("decision_snapshot_file_id",),
+        "operation_cases": ("closure_evidence_file_id",),
+        "migration_batch_items": ("evidence_file_id",),
+    }
+    # file_links RECORD_REF references: entity_type -> owning table.
+    # Only entity types whose owning table is RETURNABLE contribute
+    # their linked files to the return set (spec 15.2 / 21.2).
+    EXPORT_FILE_LINK_ENTITIES = {
+        "IMPORT_JOB": "onboarding_import_jobs",
+        "MIGRATION_BATCH": "migration_batches",
+    }
+    # Seed override map (spec 15.1): secret-bearing tables are
+    # EXCLUDED_SECURITY as whole tables; internal bookkeeping tables
+    # are INTERNAL_ONLY. Everything else defaults to RETURNABLE
+    # (basis: business data). Field-level overrides live in
+    # EXPORT_SEED_FIELD_OVERRIDES plus the secret-column scan in the
+    # seed operation.
+    EXPORT_SEED_TABLE_OVERRIDES = {
+        "auth_sessions": (
+            "EXCLUDED_SECURITY",
+            "認証セッション識別子と token_hash を含むため業務返還対象外"),
+        "auth_mfa_challenges": (
+            "EXCLUDED_SECURITY",
+            "MFA チャレンジの秘密情報を含むため業務返還対象外"),
+        "auth_login_attempts": (
+            "EXCLUDED_SECURITY",
+            "認証試行の識別情報を含むため業務返還対象外"),
+        "mfa_enrollments": (
+            "EXCLUDED_SECURITY",
+            "MFA 秘钥の登録情報を含むため業務返還対象外"),
+        "user_recovery_codes": (
+            "EXCLUDED_SECURITY",
+            "回復コードを含むため業務返還対象外"),
+        "mfa_recovery_grants": (
+            "EXCLUDED_SECURITY",
+            "MFA 回復の認可情報を含むため業務返還対象外"),
+        "password_reset_tokens": (
+            "EXCLUDED_SECURITY",
+            "パスワード再設定トークンを含むため業務返還対象外"),
+        "password_history": (
+            "EXCLUDED_SECURITY",
+            "過去のパスワードハッシュを含むため業務返還対象外"),
+        "system_configs": (
+            "INTERNAL_ONLY",
+            "認証設定を含む内部設定値のため業務返還対象外"),
+        "data_classification_registry": (
+            "INTERNAL_ONLY",
+            "分類登记そのもの（内部実装）のため業務返還対象外"),
+        "export_packages": (
+            "INTERNAL_ONLY",
+            "導出包の内部管理記録のため業務返還対象外"),
+        "job_executions": (
+            "INTERNAL_ONLY",
+            "内部実行記録のため業務返還対象外"),
+    }
+    EXPORT_SEED_FIELD_OVERRIDES = {
+        "users": (
+            {"field": "password_hash",
+             "basis": "パスワードハッシュ（認証秘密）"},
+            {"field": "totp_secret_enc",
+             "basis": "MFA 秘钥（認証秘密）"},
+        ),
+    }
+    EXPORT_SECRET_COLUMN_RE = re.compile(
+        r"(password|secret|token_hash|api_key|private_key)")
+
+    class _ExportIntegrity(Exception):
+        def __init__(self, code, http_status, message):
+            super().__init__(message)
+            self.code = code
+            self.http_status = http_status
+            self.message = message
+
+    def b8_now():
+        return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+    def b8_insert(db, table, values):
+        columns = ", ".join(values.keys())
+        placeholders = ", ".join("?" for _ in values)
+        now = b8_now()
+        db.execute(
+            f"INSERT INTO {table} (tenant_id, {columns}, created_at, "
+            f"updated_at) VALUES (?, {placeholders}, ?, ?)",
+            (TENANT_ID, *values.values(), now, now))
+        return db.execute(
+            "SELECT LAST_INSERT_ID() AS id").fetchone()["id"]
+
+    def b8_touch(db, table, row, values):
+        assignments = ", ".join(f"{key}=?" for key in values)
+        db.execute(
+            f"UPDATE {table} SET {assignments}, updated_at=? "
+            "WHERE tenant_id=? AND id=?",
+            (*values.values(), b8_now(), TENANT_ID, row["id"]))
+
+    def b8_pkg_update(db, row, values):
+        assignments = ", ".join(f"{key}=?" for key in values)
+        result = db.execute(
+            f"UPDATE export_packages SET {assignments}, updated_at=?, "
+            "version=version+1 WHERE tenant_id=? AND id=? AND version=?",
+            (*values.values(), b8_now(), TENANT_ID, row["id"],
+             row["version"]))
+        if result.rowcount != 1:
+            conflict("他の操作で更新されました。"
+                     "最新のデータを読み込んでください")
+
+    def b8_db_tables(db):
+        rows = db.execute(
+            """SELECT table_name AS table_name FROM information_schema.tables
+               WHERE table_schema=DATABASE() AND table_type='BASE TABLE'
+               ORDER BY table_name""").fetchall()
+        return [r["table_name"] for r in rows]
+
+    def b8_table_columns(db, table):
+        rows = db.execute(
+            """SELECT column_name AS column_name FROM information_schema.columns
+               WHERE table_schema=DATABASE() AND table_name=?
+               ORDER BY ordinal_position""", (table,)).fetchall()
+        return [r["column_name"] for r in rows]
+
+    def b8_pk_columns(db, table):
+        rows = db.execute(
+            """SELECT column_name AS column_name FROM information_schema.key_column_usage
+               WHERE table_schema=DATABASE() AND table_name=?
+                 AND constraint_name='PRIMARY'
+               ORDER BY ordinal_position""", (table,)).fetchall()
+        return [r["column_name"] for r in rows]
+
+    def b8_latest_classifications(db):
+        """Latest APPROVED registry row per table (highest version)."""
+        rows = db.execute(
+            """SELECT * FROM data_classification_registry
+               WHERE tenant_id=? AND status='APPROVED'
+               ORDER BY table_name, version""", (TENANT_ID,)).fetchall()
+        latest = {}
+        for row in rows:
+            latest[row["table_name"]] = row
+        return latest
+
+    def b8_unclassified_tables(db):
+        latest = b8_latest_classifications(db)
+        return [t for t in b8_db_tables(db) if t not in latest]
+
+    def b8_invalidate_packages(db, actor, reason):
+        rows = db.execute(
+            """SELECT * FROM export_packages WHERE tenant_id=?
+               AND status IN ('REQUESTED', 'APPROVED', 'GENERATING',
+                              'GENERATED')
+               FOR UPDATE""", (TENANT_ID,)).fetchall()
+        invalidated = []
+        for pkg in rows:
+            b8_pkg_update(db, pkg, {
+                "status": "INVALIDATED", "pinned_file_ids": "[]"})
+            audit106(db, actor, "g106.exports.invalidated",
+                     "export_packages", pkg["id"], ref=reason)
+            invalidated.append(pkg["id"])
+        return invalidated
+
+    def b8_approve_classification(db, actor, row):
+        previous = db.execute(
+            """SELECT * FROM data_classification_registry
+               WHERE tenant_id=? AND table_name=? AND status='APPROVED'
+                 AND version<? ORDER BY version DESC LIMIT 1""",
+            (TENANT_ID, row["table_name"], row["version"])).fetchone()
+        b8_touch(db, "data_classification_registry", row, {
+            "status": "APPROVED", "approved_by": actor.user_id})
+        # Only a change to an already-effective classification
+        # invalidates live packages (spec 15.1); a first registration
+        # for a previously unclassified table changes nothing that
+        # any package was generated from.
+        changed = (
+            previous is not None
+            and (previous["classification"] != row["classification"]
+                 or _canonical(_loads(previous["excluded_fields"]) or [])
+                 != _canonical(_loads(row["excluded_fields"]) or [])))
+        invalidated = []
+        if changed:
+            invalidated = b8_invalidate_packages(
+                db, actor, f"classification:{row['table_name']}")
+        return invalidated
+
+    def b8_validate_classification(values):
+        table = values.get("table_name")
+        classification = values.get("classification")
+        basis = values.get("basis")
+        if not isinstance(table, str) or not table.strip() \
+                or len(table) > 120:
+            invalid("E-CLASS-INPUT: table_name が正しくありません")
+        if classification not in CLASSIFICATIONS:
+            invalid("E-CLASS-INPUT: classification が正しくありません")
+        if not isinstance(basis, str) or not basis.strip():
+            invalid("E-CLASS-BASIS: 分類根拠（basis）が必須です")
+        excluded = values.get("excluded_fields") or []
+        if not isinstance(excluded, list):
+            invalid("E-CLASS-INPUT: excluded_fields が正しくありません")
+        for entry in excluded:
+            if not isinstance(entry, dict) \
+                    or not isinstance(entry.get("field"), str) \
+                    or not entry.get("field"):
+                invalid("E-CLASS-INPUT: excluded_fields の field が"
+                        "正しくありません")
+            if not isinstance(entry.get("basis"), str) \
+                    or not entry["basis"].strip():
+                invalid("E-CLASS-BASIS: 字段級除外には個別根拠が必須です")
+        if classification != "RETURNABLE" \
+                and table in BUSINESS_EVIDENCE_TABLES \
+                and (len(basis.strip()) < 10
+                     or basis.strip().lower() in GENERIC_BASES):
+            invalid("E-CLASS-BASIS: 業務証拠・銀行情報・契約履歴・"
+                    "財務事実の表を除外するには個別根拠が必要です")
+        return table, classification, basis, excluded
+
+    # -- classification registry (spec 15.1) ---------------------------
+    @router.post("/export-classifications/seed", status_code=201,
+                 dependencies=[Depends(finance_dep)])
+    def seed_classifications(actor=Depends(require_actor)):
+        def operation(db):
+            tables = b8_db_tables(db)
+            existing = {
+                r["table_name"] for r in db.execute(
+                    """SELECT DISTINCT table_name
+                       FROM data_classification_registry
+                       WHERE tenant_id=?""", (TENANT_ID,)).fetchall()}
+            registered = []
+            for table in tables:
+                if table in existing:
+                    continue
+                override = EXPORT_SEED_TABLE_OVERRIDES.get(table)
+                if override is not None:
+                    classification, basis = override
+                    excluded = []
+                else:
+                    classification = "RETURNABLE"
+                    basis = "業務データ"
+                    excluded = [dict(e) for e in
+                                EXPORT_SEED_FIELD_OVERRIDES.get(table, ())]
+                    seen = {e["field"] for e in excluded}
+                    for column in b8_table_columns(db, table):
+                        if column not in seen \
+                                and EXPORT_SECRET_COLUMN_RE.search(column):
+                            excluded.append({
+                                "field": column,
+                                "basis": "認証秘密字段（字段級安全除外）"})
+                row_id = b8_insert(db, "data_classification_registry", {
+                    "table_name": table,
+                    "classification": classification,
+                    "excluded_fields": _canonical(excluded) if excluded
+                    else None,
+                    "basis": basis,
+                    "registered_by": actor.user_id,
+                    "approved_by": None,
+                    "status": "PENDING",
+                    "version": 1,
+                })
+                registered.append(row_id)
+            audit106(db, actor, "g106.exports.classifications.seed",
+                     "data_classification_registry", None,
+                     ref=f"tables:{len(tables)}",
+                     note={"registered": len(registered)})
+            return {"registered": len(registered),
+                    "total_tables": len(tables),
+                    "already_registered": len(existing)}
+        return write(operation)
+
+    @router.post("/export-classifications", status_code=201,
+                 dependencies=[Depends(finance_dep)])
+    def register_classification(payload: dict,
+                                actor=Depends(require_actor)):
+        values = body_of(payload, ("table_name", "classification",
+                                   "basis", "excluded_fields"),
+                         required=("table_name", "classification"))
+        table, classification, basis, excluded = \
+            b8_validate_classification(values)
+
+        def operation(db):
+            if table not in b8_db_tables(db):
+                invalid(f"E-CLASS-INPUT: table {table} が存在しません")
+            columns = b8_table_columns(db, table)
+            for entry in excluded:
+                if entry["field"] not in columns:
+                    invalid(f"E-CLASS-INPUT: field {entry['field']} は "
+                            f"{table} に存在しません")
+            version = db.execute(
+                """SELECT COALESCE(MAX(version), 0) AS v
+                   FROM data_classification_registry
+                   WHERE tenant_id=? AND table_name=?""",
+                (TENANT_ID, table)).fetchone()["v"] + 1
+            row_id = b8_insert(db, "data_classification_registry", {
+                "table_name": table, "classification": classification,
+                "excluded_fields": _canonical(excluded) if excluded
+                else None,
+                "basis": basis, "registered_by": actor.user_id,
+                "approved_by": None, "status": "PENDING",
+                "version": version,
+            })
+            audit106(db, actor, "g106.exports.classifications.register",
+                     "data_classification_registry", row_id,
+                     ref=f"{table}:{classification}")
+            return present(get(db, "data_classification_registry", row_id))
+        return write(operation)
+
+    @router.post("/export-classifications/{row_id}/approve",
+                 dependencies=[Depends(executive)])
+    def approve_classification(row_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            row = get(db, "data_classification_registry", row_id, lock=True)
+            if row["status"] != "PENDING":
+                conflict("E-CLASS-STATE: PENDING の登记のみ承認できます")
+            if row["registered_by"] == actor.user_id:
+                conflict("E-CLASS-APPROVER: 承認者は登记人と"
+                         "異ならなければなりません")
+            invalidated = b8_approve_classification(db, actor, row)
+            audit106(db, actor, "g106.exports.classifications.approve",
+                     "data_classification_registry", row_id,
+                     ref=row["table_name"],
+                     note={"invalidated_packages": invalidated})
+            return present(get(db, "data_classification_registry", row_id))
+        return write(operation)
+
+    @router.post("/export-classifications/{row_id}/reject",
+                 dependencies=[Depends(executive)])
+    def reject_classification(row_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            row = get(db, "data_classification_registry", row_id, lock=True)
+            if row["status"] != "PENDING":
+                conflict("E-CLASS-STATE: PENDING の登记のみ却下できます")
+            if row["registered_by"] == actor.user_id:
+                conflict("E-CLASS-APPROVER: 却下者は登记人と"
+                         "異ならなければなりません")
+            b8_touch(db, "data_classification_registry", row, {
+                "status": "REJECTED", "approved_by": actor.user_id})
+            audit106(db, actor, "g106.exports.classifications.reject",
+                     "data_classification_registry", row_id,
+                     ref=row["table_name"])
+            return present(get(db, "data_classification_registry", row_id))
+        return write(operation)
+
+    @router.post("/export-classifications/bulk-approve",
+                 dependencies=[Depends(executive)])
+    def bulk_approve_classifications(actor=Depends(require_actor)):
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM data_classification_registry
+                   WHERE tenant_id=? AND status='PENDING'
+                   ORDER BY table_name, version FOR UPDATE""",
+                (TENANT_ID,)).fetchall()
+            approved = 0
+            invalidated = []
+            for row in rows:
+                if row["registered_by"] == actor.user_id:
+                    continue
+                invalidated += b8_approve_classification(db, actor, row)
+                approved += 1
+            audit106(db, actor, "g106.exports.classifications.bulk_approve",
+                     "data_classification_registry", None,
+                     ref=f"approved:{approved}",
+                     note={"invalidated_packages": invalidated})
+            return {"approved": approved,
+                    "invalidated_packages": invalidated}
+        return write(operation)
+
+    @router.get("/export-classifications",
+                dependencies=[Depends(g106_read)])
+    def list_classifications():
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM data_classification_registry
+                   WHERE tenant_id=? ORDER BY table_name, version""",
+                (TENANT_ID,)).fetchall()
+            return [present(r) for r in rows]
+        return write(operation)
+
+    # -- export packages (spec 15.2 / 15.3) ----------------------------
+    def b8_store_file(db, actor, storage_key, original_name, mime, data):
+        file_id = insert(db, actor, "stored_files", {
+            "storage_key": storage_key, "original_name": original_name,
+            "mime_type": mime, "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "uploaded_by": actor.user_id, "status": "ACTIVE",
+            "created_actor_type": "USER",
+        })
+        target = os.path.join(
+            os.environ.get("ATTACHMENT_STORAGE_DIR") or "/app/attachments",
+            storage_key)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        temporary = f"{target}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temporary, "wb") as handle:
+                handle.write(data)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return file_id
+
+    def b8_read_stored_bytes(row):
+        target = os.path.join(
+            os.environ.get("ATTACHMENT_STORAGE_DIR") or "/app/attachments",
+            row["storage_key"])
+        if not os.path.exists(target):
+            return None
+        with open(target, "rb") as handle:
+            return handle.read()
+
+    def b8_finish_attempt(db, actor, attempt_id, status, detail=None):
+        row = get(db, "job_executions", attempt_id, lock=True)
+        values = {"status": status,
+                  "finished_at": datetime.utcnow().strftime(
+                      "%Y-%m-%d %H:%M:%S.%f")}
+        if detail is not None:
+            values["error_detail"] = detail
+        update(db, actor, "job_executions", row, values)
+
+    @router.post("/export-packages", status_code=201,
+                 dependencies=[Depends(finance_dep)])
+    def request_export_package(payload: dict,
+                               actor=Depends(require_actor)):
+        values = body_of(payload, ("package_code", "reason",
+                                   "designated_downloader_id"),
+                         required=("package_code", "reason",
+                                   "designated_downloader_id"))
+        _check_str(values["package_code"], "package_code", 32)
+        _check_str(values["reason"], "reason", 500)
+        if not _is_int(values["designated_downloader_id"]):
+            invalid("E-EXPORT-INPUT: designated_downloader_id が"
+                    "正しくありません")
+
+        def operation(db):
+            user = db.execute(
+                "SELECT * FROM users WHERE id=?",
+                (values["designated_downloader_id"],)).fetchone()
+            if user is None or user["account_status"] != "ACTIVE":
+                invalid("E-EXPORT-INPUT: 指定ダウンロード者が"
+                        "存在しないか有効ではありません")
+            row_id = b8_insert(db, "export_packages", {
+                "package_code": values["package_code"],
+                "requested_by": actor.user_id, "approved_by": None,
+                "reason": values["reason"], "status": "REQUESTED",
+                "designated_downloader_id":
+                    values["designated_downloader_id"],
+                "version": 1,
+            })
+            audit106(db, actor, "g106.exports.request",
+                     "export_packages", row_id,
+                     ref=values["package_code"])
+            return present(get(db, "export_packages", row_id))
+        return write(operation)
+
+    @router.get("/export-packages", dependencies=[Depends(g106_read)])
+    def list_export_packages():
+        def operation(db):
+            rows = db.execute(
+                """SELECT * FROM export_packages WHERE tenant_id=?
+                   ORDER BY id""", (TENANT_ID,)).fetchall()
+            return [present(r) for r in rows]
+        return write(operation)
+
+    @router.get("/export-packages/{pkg_id}",
+                dependencies=[Depends(g106_read)])
+    def get_export_package(pkg_id: int):
+        def operation(db):
+            return present(get(db, "export_packages", pkg_id))
+        return write(operation)
+
+    @router.post("/export-packages/{pkg_id}/approve",
+                 dependencies=[Depends(executive)])
+    def approve_export_package(pkg_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            pkg = get(db, "export_packages", pkg_id, lock=True)
+            if pkg["status"] != "REQUESTED":
+                conflict("E-EXPORT-TRANSITION: REQUESTED の包のみ"
+                         "承認できます")
+            if pkg["requested_by"] == actor.user_id:
+                conflict("E-EXPORT-APPROVER: 承認者は申請人と"
+                         "異ならなければなりません")
+            b8_pkg_update(db, pkg, {
+                "status": "APPROVED", "approved_by": actor.user_id})
+            audit106(db, actor, "g106.exports.approve",
+                     "export_packages", pkg_id, ref=pkg["package_code"])
+            return present(get(db, "export_packages", pkg_id))
+        return write(operation)
+
+    @router.post("/export-packages/{pkg_id}/cancel",
+                 dependencies=[Depends(export_exec_dep)])
+    def cancel_export_package(pkg_id: int, actor=Depends(require_actor)):
+        def operation(db):
+            pkg = get(db, "export_packages", pkg_id, lock=True)
+            if pkg["status"] not in EXPORT_EDGES or \
+                    "CANCELLED" not in EXPORT_EDGES[pkg["status"]]:
+                conflict("E-EXPORT-TRANSITION: この状態からは"
+                         "取消できません")
+            b8_pkg_update(db, pkg, {
+                "status": "CANCELLED", "pinned_file_ids": "[]"})
+            audit106(db, actor, "g106.exports.cancel",
+                     "export_packages", pkg_id, ref=pkg["package_code"])
+            return present(get(db, "export_packages", pkg_id))
+        return write(operation)
+
+    def b8_collect_file_ids(db, returnable):
+        file_ids = set()
+        for table, columns in EXPORT_FILE_ID_COLUMNS.items():
+            if table not in returnable:
+                continue
+            existing = b8_table_columns(db, table)
+            for column in columns:
+                if column not in existing:
+                    continue
+                rows = db.execute(
+                    f"SELECT DISTINCT {column} AS fid FROM {table} "
+                    "WHERE tenant_id=? AND "
+                    f"{column} IS NOT NULL", (TENANT_ID,)).fetchall()
+                file_ids.update(int(r["fid"]) for r in rows)
+        link_types = [et for et, tbl in EXPORT_FILE_LINK_ENTITIES.items()
+                      if tbl in returnable]
+        if link_types:
+            marks = ", ".join("?" for _ in link_types)
+            rows = db.execute(
+                f"""SELECT DISTINCT file_id AS fid FROM file_links
+                    WHERE tenant_id=? AND entity_type IN ({marks})""",
+                (TENANT_ID, *link_types)).fetchall()
+            file_ids.update(int(r["fid"]) for r in rows)
+        return sorted(file_ids)
+
+    def b8_build_archive(db, pkg, classifications, snapshot_at):
+        """Fix the mother set, run the three-layer integrity check and
+        build the ZIP in memory. Raises _ExportIntegrity on any layer
+        failure; returns (zip_bytes, manifest, pinned_ids)."""
+        db_tables = b8_db_tables(db)
+        returnable = {t for t in db_tables
+                      if t in classifications
+                      and classifications[t]["classification"]
+                      == "RETURNABLE"}
+        pinned_ids = b8_collect_file_ids(db, returnable)
+
+        def fmt(value):
+            return "" if value is None else str(value)
+
+        tables_manifest = []
+        csv_blobs = {}
+        for table in sorted(returnable):
+            reg = classifications[table]
+            excluded = {e["field"] for e in
+                        (_loads(reg["excluded_fields"]) or [])}
+            columns = [c for c in b8_table_columns(db, table)
+                       if c not in excluded]
+            pk_columns = [c for c in b8_pk_columns(db, table)
+                          if c not in excluded]
+            col_sql = ", ".join(f"`{c}`" for c in columns)
+            order = (", ".join(f"`{c}`" for c in pk_columns)
+                     if pk_columns else col_sql)
+            rows = db.execute(
+                f"SELECT {col_sql} FROM {table} ORDER BY {order}"
+            ).fetchall()
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(columns)
+            for row in rows:
+                writer.writerow([fmt(row[c]) for c in columns])
+            csv_text = buf.getvalue()
+            # Row layer: parse the CSV back and compare the primary
+            # key set with the fixed mother set (duplicates detected).
+            parsed = list(csv.reader(io.StringIO(csv_text)))
+            header, data_rows = parsed[0], parsed[1:]
+            if header != columns or len(data_rows) != len(rows):
+                raise _ExportIntegrity(
+                    "E-EXPORT-INTEGRITY", 422,
+                    f"{table}: CSV round-trip row mismatch")
+            if pk_columns:
+                idx = [columns.index(c) for c in pk_columns]
+                mother = [tuple(fmt(row[c]) for c in pk_columns)
+                          for row in rows]
+                parsed_keys = [tuple(r[i] for i in idx)
+                               for r in data_rows]
+                if len(set(parsed_keys)) != len(parsed_keys):
+                    raise _ExportIntegrity(
+                        "E-EXPORT-INTEGRITY", 422,
+                        f"{table}: duplicate primary key in CSV")
+                if set(parsed_keys) != set(mother):
+                    raise _ExportIntegrity(
+                        "E-EXPORT-INTEGRITY", 422,
+                        f"{table}: primary-key set mismatch")
+                digest_source = sorted(mother)
+            else:
+                digest_source = sorted(
+                    tuple(fmt(row[c]) for c in columns) for row in rows)
+            csv_bytes = csv_text.encode("utf-8")
+            csv_blobs[table] = csv_bytes
+            tables_manifest.append({
+                "table": table, "columns": columns,
+                "pk_columns": pk_columns, "row_count": len(rows),
+                "pk_digest": _sha256(_canonical(digest_source)),
+                "csv_sha256": hashlib.sha256(csv_bytes).hexdigest(),
+                "csv_size_bytes": len(csv_bytes),
+            })
+        # Table layer: every database table is classified (checked by
+        # the caller before generation) and every RETURNABLE table is
+        # present in the manifest.
+        if {t["table"] for t in tables_manifest} != returnable:
+            raise _ExportIntegrity(
+                "E-EXPORT-INTEGRITY", 422,
+                "manifest does not cover every RETURNABLE table")
+        # File layer: every pinned reference must resolve and its
+        # body, size and SHA-256 must match the stored_files record.
+        files_manifest = []
+        file_blobs = {}
+        for file_id in pinned_ids:
+            row = db.execute(
+                """SELECT * FROM stored_files
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, file_id)).fetchone()
+            if row is None:
+                raise _ExportIntegrity(
+                    "E-EXPORT-FILE-INTEGRITY", 422,
+                    f"file {file_id}: stored_files row missing")
+            data = b8_read_stored_bytes(row)
+            if data is None:
+                raise _ExportIntegrity(
+                    "E-EXPORT-FILE-INTEGRITY", 422,
+                    f"file {file_id}: physical body missing")
+            if len(data) != int(row["size_bytes"]) \
+                    or hashlib.sha256(data).hexdigest() != row["sha256"]:
+                raise _ExportIntegrity(
+                    "E-EXPORT-FILE-INTEGRITY", 422,
+                    f"file {file_id}: size/SHA-256 mismatch")
+            file_blobs[file_id] = (row["original_name"], data)
+            files_manifest.append({
+                "file_id": file_id, "storage_key": row["storage_key"],
+                "original_name": row["original_name"],
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+        manifest = {
+            "package_code": pkg["package_code"],
+            "snapshot_at": snapshot_at,
+            "tables": tables_manifest,
+            "files": files_manifest,
+            "integrity": {"table_level": True, "row_level": True,
+                          "file_level": True},
+        }
+        manifest_bytes = _canonical(manifest).encode("utf-8")
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", manifest_bytes)
+            for table in sorted(csv_blobs):
+                zf.writestr(f"tables/{table}.csv", csv_blobs[table])
+            for file_id in pinned_ids:
+                name, data = file_blobs[file_id]
+                safe = os.path.basename(str(name)) or "file"
+                zf.writestr(f"files/{file_id}_{safe}", data)
+        return zip_buf.getvalue(), manifest, manifest_bytes, pinned_ids
+
+    @router.post("/export-packages/{pkg_id}/generate",
+                 dependencies=[Depends(export_exec_dep)])
+    def generate_export_package(pkg_id: int,
+                                actor=Depends(require_actor)):
+        key = f"export-package:{pkg_id}"
+
+        def prep(db):
+            pkg = get(db, "export_packages", pkg_id, lock=True)
+            if pkg["status"] not in ("APPROVED", "FAILED"):
+                conflict("E-EXPORT-TRANSITION: APPROVED の包のみ"
+                         "生成できます")
+            attempts = attempts_of(db, key, lock=True)
+            if attempts and attempts[-1]["status"] == "RUNNING":
+                conflict("E-EXEC-RUNNING: 生成が実行中です")
+            missing = b8_unclassified_tables(db)
+            attempt = create_attempt(
+                db, actor, job_kind="EXPORT_PACKAGE",
+                job_ref=str(pkg_id), idempotency_key=key)
+            if missing:
+                b8_finish_attempt(
+                    db, actor, attempt["id"], "FAILED",
+                    f"E-UNCLASSIFIED: {','.join(missing)}")
+                audit106(db, actor, "g106.exports.generate_blocked",
+                         "export_packages", pkg_id, result="FAILED",
+                         ref="E-UNCLASSIFIED",
+                         note={"unclassified": missing})
+                return {"blocked": missing}
+            b8_pkg_update(db, pkg, {
+                "status": "GENERATING", "execution_key": key})
+            audit106(db, actor, "g106.exports.generate_start",
+                     "export_packages", pkg_id, ref=key)
+            return {"attempt_id": attempt["id"],
+                    "attempt_no": attempt["attempt_no"]}
+        prep_result = write(prep)
+        if prep_result.get("blocked"):
+            raise HTTPException(
+                409, "E-UNCLASSIFIED: 未分類表があります: "
+                + ", ".join(prep_result["blocked"]))
+        attempt_id = prep_result["attempt_id"]
+        attempt_no = prep_result["attempt_no"]
+        snapshot_at = b8_now()
+        try:
+            with connect() as db:
+                pkg = get(db, "export_packages", pkg_id)
+                classifications = b8_latest_classifications(db)
+                pinned_preview = b8_collect_file_ids(
+                    db, {t for t in b8_db_tables(db)
+                         if t in classifications
+                         and classifications[t]["classification"]
+                         == "RETURNABLE"})
+
+                def pin_op(pin_db):
+                    row = get(pin_db, "export_packages", pkg_id, lock=True)
+                    b8_pkg_update(pin_db, row, {
+                        "pinned_file_ids": _canonical(pinned_preview),
+                        "snapshot_at": snapshot_at})
+                    return True
+                write(pin_op)
+                built = b8_build_archive(db, pkg, classifications,
+                                         snapshot_at)
+            zip_bytes, manifest, manifest_bytes, pinned_ids = built
+        except _ExportIntegrity as failure:
+            def fail_op(db):
+                pkg = get(db, "export_packages", pkg_id, lock=True)
+                b8_pkg_update(db, pkg, {
+                    "status": "FAILED", "pinned_file_ids": "[]"})
+                b8_finish_attempt(db, actor, attempt_id, "FAILED",
+                                  failure.code)
+                audit106(db, actor, "g106.exports.generate_failed",
+                         "export_packages", pkg_id, result="FAILED",
+                         ref=failure.code, note=failure.message)
+                return True
+            write(fail_op)
+            raise HTTPException(failure.http_status,
+                                f"{failure.code}: {failure.message}")
+
+        def finalize(db):
+            pkg = get(db, "export_packages", pkg_id, lock=True)
+            base = f"g106/export/{pkg['package_code']}/a{attempt_no}"
+            manifest_id = b8_store_file(
+                db, actor, f"{base}/manifest.json", "manifest.json",
+                "application/json", manifest_bytes)
+            archive_id = b8_store_file(
+                db, actor, f"{base}/archive.zip", "archive.zip",
+                "application/zip", zip_bytes)
+            expires = (datetime.utcnow() + timedelta(days=30)).strftime(
+                "%Y-%m-%d %H:%M:%S")
+            b8_pkg_update(db, pkg, {
+                "status": "GENERATED", "manifest_file_id": manifest_id,
+                "archive_file_id": archive_id, "expires_at": expires})
+            b8_finish_attempt(db, actor, attempt_id, "SUCCEEDED")
+            audit106(db, actor, "g106.exports.generated",
+                     "export_packages", pkg_id,
+                     ref=pkg["package_code"],
+                     note={"tables": len(manifest["tables"]),
+                           "files": len(manifest["files"])})
+            return {"package": present(get(db, "export_packages", pkg_id)),
+                    "integrity": manifest["integrity"],
+                    "tables": len(manifest["tables"]),
+                    "files": len(manifest["files"])}
+        return write(finalize)
+
+    @router.post("/export-packages/{pkg_id}/download")
+    def download_export_package(pkg_id: int,
+                                actor=Depends(require_actor)):
+        from fastapi.responses import Response
+
+        def expire_check(db):
+            pkg = get(db, "export_packages", pkg_id, lock=True)
+            if pkg["status"] == "GENERATED" \
+                    and pkg["expires_at"] is not None \
+                    and pkg["expires_at"] < datetime.utcnow():
+                b8_pkg_update(db, pkg, {
+                    "status": "EXPIRED", "pinned_file_ids": "[]"})
+                audit106(db, actor, "g106.exports.expired",
+                         "export_packages", pkg_id,
+                         ref=pkg["package_code"])
+                return True
+            return pkg["status"] == "EXPIRED"
+        if write(expire_check):
+            raise HTTPException(
+                409, "E-EXPORT-EXPIRED: ダウンロード期限を"
+                "過ぎています")
+
+        def operation(db):
+            pkg = get(db, "export_packages", pkg_id, lock=True)
+            if pkg["designated_downloader_id"] != actor.user_id:
+                raise HTTPException(
+                    403, "E-EXPORT-DOWNLOADER: 指定ダウンロード者"
+                    "本人のみダウンロードできます")
+            if pkg["status"] != "GENERATED":
+                conflict("E-EXPORT-TRANSITION: GENERATED の包のみ"
+                         "ダウンロードできます")
+            user = db.execute(
+                "SELECT * FROM users WHERE id=?",
+                (pkg["designated_downloader_id"],)).fetchone()
+            role_ok = False
+            if user is not None and user["account_status"] == "ACTIVE":
+                shim = type("A", (), {
+                    "account_role": user["role"]})()
+                role_ok = role_of(shim) in (
+                    "executive", "hq_finance", "manager")
+            if not role_ok:
+                raise HTTPException(
+                    403, "E-EXPORT-QUALIFICATION: ダウンロード者の"
+                    "在籍・役割が再検証を通過しませんでした")
+            session = db.execute(
+                """SELECT id FROM auth_sessions
+                   WHERE user_id=? AND revoked_at IS NULL
+                     AND step_up_at IS NOT NULL
+                     AND step_up_at > DATE_ADD(UTC_TIMESTAMP(),
+                         INTERVAL 9 HOUR) - INTERVAL 10 MINUTE
+                   ORDER BY step_up_at DESC LIMIT 1""",
+                (actor.user_id,)).fetchone()
+            if session is None:
+                raise HTTPException(
+                    403, "E-EXPORT-STEPUP: 有効なステップアップ"
+                    "認証が必要です")
+            db.execute(
+                "UPDATE auth_sessions SET step_up_at=NULL WHERE id=?",
+                (session["id"],))
+            archive = db.execute(
+                """SELECT * FROM stored_files
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, pkg["archive_file_id"])).fetchone()
+            data = b8_read_stored_bytes(archive) if archive else None
+            if data is None:
+                raise HTTPException(
+                    422, "E-EXPORT-FILE-INTEGRITY: 返還包の本体が"
+                    "見つかりません")
+            b8_pkg_update(db, pkg, {
+                "status": "DELIVERED", "delivered_by": actor.user_id,
+                "delivered_at": b8_now()})
+            audit106(db, actor, "g106.exports.download",
+                     "export_packages", pkg_id, ref=pkg["package_code"])
+            return data
+        data = write(operation)
+        return Response(
+            content=data, media_type="application/zip",
+            headers={"Content-Disposition":
+                     f'attachment; filename="export-{pkg_id}.zip"'})
+
 
     app.include_router(router)
