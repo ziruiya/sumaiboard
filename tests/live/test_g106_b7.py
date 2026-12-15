@@ -1264,11 +1264,34 @@ bb_b1_id = bbatch1.get("id", -1)
 check("bb_c576d: incremental export creates a DRAFT batch",
       st == 200 and bb_batch_status(bb_b1_id) == "DRAFT",
       f"st={st} body={bbatch1}")
-check("bb_c576d: batch holds exactly the 3 unexported lines",
-      bb_batch_lines(bb_b1_id) == 3, f"lines={bb_batch_lines(bb_b1_id)}")
-check("bb_c576d: batch totals are the balanced line sum 101250",
-      bbatch1.get("total_debit") == 101250
-      and bbatch1.get("total_credit") == 101250, f"body={bbatch1}")
+# H-4 (premise change, measured 2026-12-16): the batch holds FOUR
+# lines, not three -- the A7 section's A7-RENT3 receipt (2,000 yen,
+# RENT_RECEIPT, period 2027-01, generated earlier in this suite and
+# left unexported) belongs to the period's unexported population,
+# and the product's own coverage agrees (expected_count ==
+# actual_count == 4, verified). Expectations are derived from the
+# database (the batch's per-kind sums), not from a frozen count.
+def bb_kind_sum(kind):
+    return int(float(sql1(
+        "SELECT COALESCE(SUM(amount),0) FROM journal_lines "
+        f"WHERE tenant_id=1 AND export_batch_id={bb_b1_id} "
+        f"AND source_kind='{kind}'") or 0))
+
+
+check("bb_c576d: batch holds exactly the period's unexported lines "
+      "(3 scenario lines + the A7 section's 2000 RENT_RECEIPT)",
+      bb_batch_lines(bb_b1_id) == 4
+      and bb_kind_sum("RENT_RECEIPT") == 87000
+      and bb_kind_sum("MGMT_FEE_DEDUCTION") == 4250
+      and bb_kind_sum("REPAIR_PAYMENT") == 12000,
+      f"lines={bb_batch_lines(bb_b1_id)}")
+check("bb_c576d: batch totals are the balanced line sum 103250 "
+      "(85000+2000+4250+12000) and coverage verifies",
+      bbatch1.get("total_debit") == 103250
+      and bbatch1.get("total_credit") == 103250
+      and (bbatch1.get("coverage") or {}).get("verified") is True
+      and (bbatch1.get("coverage") or {}).get("expected_count") == 4,
+      f"body={bbatch1}")
 check("bb_c576f: batch file_id connects to stored_files (21.2)",
       _int(bbatch1.get("file_id")) > 0 and sql1(
           "SELECT COUNT(*) FROM stored_files WHERE id="
