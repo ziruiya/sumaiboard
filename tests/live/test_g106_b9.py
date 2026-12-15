@@ -90,6 +90,48 @@ def check(name, condition, detail=""):
     h.check(name, bool(condition), detail)
 
 
+# ---------------------------------------------------------------------
+# H-3 / P3-F1 (G1-07 hygiene batch): upload-status log. Every fixture
+# upload attempt is recorded (job, attempt no, HTTP status, staging
+# rows landed) so a lost upload is visible in the suite log instead of
+# surfacing later as an unexplained rows=0 assertion failure.
+# ---------------------------------------------------------------------
+UPLOAD_LOG = []
+
+
+def _staging_rows(job_id):
+    return _int(sql1("SELECT COUNT(*) FROM import_staging_rows "
+                     f"WHERE job_id={job_id}"))
+
+
+def upload_until_landed(client, job_id, filename, content,
+                        max_attempts=4):
+    """Upload with bounded retry until staging rows land.
+
+    P3-F1: the sample profile write limiter (60 writes / 60 s per
+    session, backend/main.py allow_write) can leave a job with zero
+    staging rows inside a rate-limit window even though upload()'s
+    own HTTP 429 re-login loop eventually returns 200 -- the upload
+    that carried the file can be the one dropped, and the job then
+    silently holds no rows. Retry with bounded backoff until rows
+    are observable. T-14 stays in force: once rows ARE present the
+    downstream assertions judge the product exactly as before; this
+    helper only guarantees the fixture itself arrived.
+    """
+    status, body = None, None
+    for attempt in range(1, max_attempts + 1):
+        status, body = upload(client, job_id, filename, content)
+        rows = _staging_rows(job_id)
+        UPLOAD_LOG.append((job_id, attempt, status, rows))
+        print(f"UPLOAD-STATUS job={job_id} attempt={attempt} "
+              f"http={status} staging_rows={rows}")
+        if rows > 0:
+            break
+        if attempt < max_attempts:
+            time.sleep(15)
+    return status, body
+
+
 def sql1(statement):
     try:
         return h.sql(statement)
@@ -263,15 +305,16 @@ def make_xlsx(sheets, meta=(TEMPLATE_CODE, "1")):
 
 def run_job(sheets, track="MASTER", plan_id=None):
     job_id = mk_job(track, plan_id or MASTER_PLAN)
-    status, body = upload(manager, job_id, "import.xlsx",
-                          make_xlsx(sheets))
+    status, body = upload_until_landed(manager, job_id, "import.xlsx",
+                                       make_xlsx(sheets))
     return job_id, status, body
 
 
 def opening_job(sheets, declarations=(("MC-1", "ITEMS_DECLARED"),),
                 walk=True, do_execute=True):
     job_id = mk_job("OPENING", OPENING_PLAN)
-    upload(manager, job_id, "import.xlsx", make_xlsx(sheets))
+    upload_until_landed(manager, job_id, "import.xlsx",
+                        make_xlsx(sheets))
     if declarations:
         declare(job_id, declarations)
     if walk:
@@ -2642,12 +2685,14 @@ d9_new_sheets = {
     "M5U": [M5U_H, m5u_row("CU-D9", "MC-D9", "U-D91")],
 }
 d9_new_job, _s, _b = run_job(d9_new_sheets)
-if _int(sql1("SELECT COUNT(*) FROM import_staging_rows "
-             f"WHERE job_id={d9_new_job}")) == 0:
-    # Fixture robustness: a lost upload (rate-limit window) is
-    # retried once on the same job before any assertion reads it.
-    upload(manager, d9_new_job, "import.xlsx",
-           make_xlsx(d9_new_sheets))
+# H-3/P3-F1: run_job now uploads via upload_until_landed (bounded
+# retry until staging rows land, UPLOAD-STATUS log lines), which
+# supersedes the former one-shot re-upload that used to sit here.
+# T-14 protection condition (unchanged): before treating any future
+# d9_196 rows=0 failure as a product defect, first confirm whether
+# the staging rows actually exist -- a failure WITH rows present is
+# returned to the reviewer; a failure with rows absent is the known
+# upload-loss artifact (see EXPECTED_ARTIFACTS.md).
 d9_new_valid = row_of(d9_new_job, "M5", "MC-D9")
 walk_to_approved(d9_new_job)
 d9_st, d9_bd = execute(d9_new_job)

@@ -415,6 +415,45 @@ check("executions: stale RUNNING is swept to UNKNOWN with audit",
                "action='g106.executions.stale_unknown' AND "
                f"object_id={attempt_b}") == "1", f"{status} {body}")
 
+# H-6 (G1-07 hygiene batch, O-B1-7): the recovery path after a sweep.
+# The swept attempt is final (UNKNOWN; nothing auto-reruns, spec
+# 1.3), but the logical execution must be re-acquirable as a NEW
+# attempt so the work can be reprocessed, and a fresh RUNNING attempt
+# must never be swept. Both directions were previously unchecked.
+status, body = manager.call("POST", f"{G106}/executions/acquire", {
+    "job_kind": "IMPORT_POSTING", "job_ref": "JOB-B",
+    "idempotency_key": key2})
+check("executions: after sweep to UNKNOWN the key re-acquires as a "
+      "new attempt (recovery path); swept attempt stays UNKNOWN",
+      status == 200 and body["created"] is True
+      and (body.get("execution") or {}).get("attempt_no") == 2
+      and (body.get("execution") or {}).get("id") != attempt_b
+      and sql1("SELECT status FROM job_executions "
+               f"WHERE id={attempt_b}") == "UNKNOWN"
+      and sql1("SELECT COUNT(*) FROM job_executions WHERE "
+               f"tenant_id=1 AND idempotency_key='{key2}'") == "2",
+      f"{status} {body}")
+key3 = f"exec-{TAG}-c"
+status, body = manager.call("POST", f"{G106}/executions/acquire", {
+    "job_kind": "IMPORT_POSTING", "job_ref": "JOB-C",
+    "idempotency_key": key3})
+attempt_c = (body.get("execution") or {}).get("id", -1)
+# Pin the attempt's start onto the sweep's own clock: the app writes
+# started_at under FAKETIME while the sweep compares against MySQL
+# UTC_TIMESTAMP(), so an unpinned row would look stale for clock-skew
+# reasons alone. Setting started_at to the sweep clock's present
+# makes the 900 s threshold itself the thing under test (the same
+# SQL-aging technique the stale case above uses, in reverse).
+sql1("UPDATE job_executions SET started_at = UTC_TIMESTAMP() "
+     f"WHERE id={attempt_c}")
+status, body = manager.call("POST", f"{G106}/executions/sweep-stale", {})
+check("executions: a fresh RUNNING attempt is not swept (only stale "
+      "attempts are)",
+      status == 200 and attempt_c not in (body.get("swept") or [])
+      and sql1("SELECT status FROM job_executions "
+               f"WHERE id={attempt_c}") == "RUNNING",
+      f"{status} {body}")
+
 # ------------------------------------------------------------ posting base
 p1 = good_job(plan_ok, NS, declared={"candidate_rows": 2})
 r1 = add_row(p1, row_no=1, key="BLD-001", payload={"name": "Alpha"})

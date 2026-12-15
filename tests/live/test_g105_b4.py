@@ -883,13 +883,24 @@ st = h.sql(
     f"SELECT status FROM guarantee_contracts WHERE id={gc_id}")
 h.check("LC-E10: lease end does not auto-end the guarantee "
         "contract", st == "ACTIVE", st)
-today = date.today().isoformat()
+# H-1 (G1-07 hygiene batch, T-8/F-HEAD-2): the reminder fixture is
+# anchored to the app's FAKETIME business date (2026-11-30, the stack
+# compose pin), NOT to the host clock or the MySQL server clock. The
+# product window (domain_g105.b4_guarantee_expiring) compares
+# end_date against the app-side date.today() under FAKETIME; the old
+# fixture mixed host-local date.today() (test host, JST) with MySQL
+# CURDATE() (UTC), so across JST/UTC day boundaries the inserted
+# end_date drifted out of the app's window and this check failed
+# although the product was correct (the LC-E10 three-clock flake).
+# Fixed anchor: start 2026-11-10, end 2026-11-30 (= anchor date,
+# 20 days after start), inside the <=31-day window on the anchor
+# date under every host/MySQL timezone combination.
 h.sql(
     "INSERT INTO guarantee_contracts (tenant_id, lease_id, "
     "guarantor_party_id, coverage_scope, status, start_date, "
     "end_date, created_by, updated_by, created_actor_type) VALUES "
-    f"(1, {gl}, {guarantor}, {GC_SCOPE_SQL}, 'ACTIVE', '{today}', "
-    "DATE_ADD(CURDATE(), INTERVAL 20 DAY), 2, 2, 'USER')")
+    f"(1, {gl}, {guarantor}, {GC_SCOPE_SQL}, 'ACTIVE', '2026-11-10', "
+    "'2026-11-30', 2, 2, 'USER')")
 s, b = manager.call("GET", f"{G105}/guarantee-contracts/expiring")
 h.check("LC-E10: contracts expiring within one month surface as "
         "reminders", s == 200

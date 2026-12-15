@@ -2497,6 +2497,17 @@ check("D1: as-of version matches the ledger derivation for the account",
 # =====================================================================
 for d7_ddl in JOURNAL_DDL:
     sql1(d7_ddl)
+# H-4 (G1-07 hygiene batch): the D2 fixture is specified against an
+# EMPTY journal set, but on the assembled stack the earlier bb_*
+# sections have already landed journal lines and export batches. The
+# period-mode report reads every journal line in range, so leftover
+# bb lines inflated the row set (the B9-era premise change: batch
+# line count and report row set no longer matched the fixture's
+# assumption). Isolate the fixture deterministically by clearing
+# pre-existing journal facts before inserting the D2 scaffold rows.
+# Suite-side fixture isolation only; no product code involved.
+sql1("DELETE FROM journal_lines WHERE tenant_id=1")
+sql1("DELETE FROM journal_export_batches WHERE tenant_id=1")
 sql1("""INSERT INTO journal_export_batches
   (tenant_id, batch_code, mode, period_month, format, status,
    total_debit, total_credit, exclusions_json, generated_by)

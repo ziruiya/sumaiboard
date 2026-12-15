@@ -18,6 +18,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(__file__))
 import g104harness as h
+import schema_pin
 
 h.guard_environment()
 
@@ -117,8 +118,9 @@ for table in ("termination_cases", "termination_case_items",
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-h.check("B3-SCHEMA migrations include 32", versions.endswith(",32"),
-        versions)
+h.check("B3-SCHEMA migrations complete and contiguous (registry-derived max)",
+        schema_pin.migrations_complete(versions),
+        f"registry_max={schema_pin.registry_max_version()} applied={versions}")
 n_tables = h.sql(
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE "
     "TABLE_SCHEMA=DATABASE() AND TABLE_NAME NOT IN "

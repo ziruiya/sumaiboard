@@ -11,6 +11,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import g104harness as h
+import schema_pin
 
 h.guard_environment()
 
@@ -84,7 +85,9 @@ for table, name in CHECKS:
 versions = h.sql(
     "SELECT GROUP_CONCAT(version ORDER BY version) "
     "FROM rental_schema_migrations")
-expect("migrations reach 32", versions.endswith(",32"), versions)
+expect("migrations complete and contiguous (registry-derived max)",
+       schema_pin.migrations_complete(versions),
+       f"registry_max={schema_pin.registry_max_version()} applied={versions}")
 
 print(f"SUMMARY verify_g105_b3_schema: "
       f"{10 + 4 + len(UNIQUES) + len(CHECKS) + 1 - len(FAILURES)} PASS / "
