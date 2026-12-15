@@ -188,6 +188,62 @@ def register_g103_routes(app, connect, require_actor, audit,
     finance = require_roles("hq_finance", "executive")
     account_read = require_roles("executive", "hq_finance", "manager")
 
+    def g106_first_month_gate_blocks(db, operation):
+        # G1-06 B5 section 10.4 additive gate check (activation-scoped: only
+        # while an onboarding plan is in flight). Full 9-condition evaluation
+        # lives in domain_g106 d_evaluate_gate and is authoritative via the gate endpoints.
+        plans = db.execute(
+            """SELECT * FROM onboarding_plans WHERE tenant_id=?
+               AND status IN ('IN_PROGRESS','READY_FOR_FIRST_MONTH','SUSPENDED')
+               ORDER BY id""", (TENANT_ID,)).fetchall()
+        if not plans:
+            return False
+        if any(plan["status"] == "SUSPENDED" for plan in plans):
+            return True
+        plan = plans[0]
+        if plan["status"] != "READY_FOR_FIRST_MONTH" or plan["approved_by"] is None:
+            return True
+        if db.execute(
+                """SELECT 1 FROM execution_blocks WHERE tenant_id=? AND status='ACTIVE'
+                   AND reason='REMITTANCE_UNKNOWN_UNVERIFIED' LIMIT 1""", (TENANT_ID,)).fetchone():
+            return True
+        if db.execute(
+                """SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+                   AND TABLE_NAME='operation_cases'""").fetchone():
+            status_column = db.execute(
+                """SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+                   AND TABLE_NAME='operation_cases' AND COLUMN_NAME='status'""").fetchone()
+            status = " AND status NOT IN ('CLOSED','RESOLVED')" if status_column else ""
+            if db.execute(
+                    """SELECT 1 FROM operation_cases WHERE tenant_id=?
+                       AND go_live_impact='BLOCKING'""" + status + " LIMIT 1",
+                    (TENANT_ID,)).fetchone():
+                return True
+        if any(cutover_state(db, domain) != "ACTIVATED"
+               for domain in ("management_fee", "expenses", "remittance")):
+            return True
+        return db.execute(
+            """SELECT 1 FROM onboarding_import_jobs WHERE tenant_id=? AND plan_id=?
+               AND track='OPENING' AND status='RECONCILED' LIMIT 1""",
+            (TENANT_ID, plan["id"])).fetchone() is None
+
+    def g106_domain_linkage_blocks(db, domain):
+        # B6 module C (frozen spec 11.1, M-078): while an onboarding
+        # plan is in flight, the qualification tied to a cutover domain
+        # stays fail-closed until that domain is ACTIVATED. The AND
+        # with the section 10.4 gate is realised by
+        # g106_first_month_gate_blocks above (its condition set already
+        # includes all three domains). A refused operation never
+        # consumes the underlying facts -- obligations stay OPEN and
+        # accumulate.
+        plans = db.execute(
+            """SELECT 1 FROM onboarding_plans WHERE tenant_id=?
+               AND status IN ('IN_PROGRESS','READY_FOR_FIRST_MONTH',
+               'SUSPENDED') LIMIT 1""", (TENANT_ID,)).fetchone()
+        if plans is None:
+            return False
+        return cutover_state(db, domain) != "ACTIVATED"
+
     def get(db, table, row_id, *, lock=False):
         suffix = " FOR UPDATE" if lock else ""
         row = db.execute(
@@ -197,6 +253,31 @@ def register_g103_routes(app, connect, require_actor, audit,
         if row is None:
             raise HTTPException(404, "指定されたデータが見つかりません")
         return row
+
+    # -- G1-06 B5 road 3b (spec 9.5): registration-revocation eligibility.
+    # Mirror of the g106 entity_revoked helper / E-REVOKED-ENTITY form:
+    # an entity whose registration was revoked (registration_revoked_at
+    # IS NOT NULL) has lost ordinary business eligibility -- coverage
+    # calculation, occupancy derivation, fund calculation and payment
+    # authorisation in this domain must refuse it with an error, never
+    # silently pass it through (frozen spec 9.5, M-061).
+    REVOKED_TABLES103 = ("buildings", "units", "parties",
+                         "management_contracts", "leases")
+
+    def entity_revoked103(db, table, entity_id):
+        if table not in REVOKED_TABLES103 or entity_id is None:
+            return False
+        row = db.execute(
+            f"""SELECT registration_revoked_at FROM {table}
+                WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(entity_id))).fetchone()
+        return row is not None and row["registration_revoked_at"] is not None
+
+    def assert_not_revoked103(db, table, entity_id):
+        if entity_revoked103(db, table, entity_id):
+            conflict(f"E-REVOKED-ENTITY: {table} {entity_id} "
+                     "（登記撤銷済み対象は業務資格を喪失しています"
+                     "・冻结规格 §9.5）")
 
     def insert(db, actor, table, values):
         values = dict(values, tenant_id=TENANT_ID,
@@ -2886,6 +2967,20 @@ def register_g103_routes(app, connect, require_actor, audit,
                WHERE tenant_id=? AND status='POSTED'
                ORDER BY cutoff_date""", (TENANT_ID,)).fetchall()
         boundary = None
+        # G1-06 B4 additive connection (spec 7.2 / INV-A, coordinator
+        # pre-ruling 10): the per-account cutoff fixed on the fund
+        # account itself by the G1-06 OPENING posting (fund_accounts
+        # .migration_cutoff_date) binds this account in exactly the
+        # same way as a batch-scope boundary. Accounts whose column
+        # is NULL are completely unaffected; the batch-derived
+        # boundary above is unchanged.
+        account_row = db.execute(
+            """SELECT migration_cutoff_date FROM fund_accounts
+               WHERE tenant_id=? AND id=?""",
+            (TENANT_ID, int(account_id))).fetchone()
+        if account_row is not None and \
+                account_row["migration_cutoff_date"] is not None:
+            boundary = account_row["migration_cutoff_date"]
         for batch in rows:
             scope = set()
             for item in db.execute(
@@ -4183,7 +4278,34 @@ def register_g103_routes(app, connect, require_actor, audit,
                                       continuation=True):
                 blocked(["銀行取引は既に別の現金事実に消費されて"
                          "います（統一資金身份主張・M-40）"])
-            evidence_only = False
+            # B6 module B (spec 11.3, M-074): a bank fact already
+            # absorbed by an incremental takeover is evidence-only on
+            # the normal import side -- it must never regenerate a
+            # cash fact. The canonical bank-fact identity is the
+            # single shared function in domain_g106 (same function,
+            # same normalisation rules as the takeover side). The
+            # check is additive and fail-open only when the takeover
+            # table does not exist yet (pre-B6 schema).
+            absorbed_evidence_only = False
+            try:
+                from backend import domain_g106 as _g106_b6
+                _fact_key = _g106_b6.canonical_bank_fact_key(
+                    account.get("bank_account_number"),
+                    txn["transaction_date"], int(txn["amount"]),
+                    txn["counterparty_name"],
+                    txn["bank_transaction_ref"])
+                if _fact_key is not None:
+                    _hit = db.execute(
+                        """SELECT 1 FROM takeover_absorbed_identities
+                           WHERE tenant_id=?
+                             AND identity_kind='BANK_FACT'
+                             AND identity_key=? AND status='ACTIVE'
+                           LIMIT 1""",
+                        (TENANT_ID, _fact_key)).fetchone()
+                    absorbed_evidence_only = _hit is not None
+            except Exception:  # noqa: BLE001 - pre-B6 schema / no key
+                absorbed_evidence_only = False
+            evidence_only = absorbed_evidence_only
             if cutoff is not None and txn["transaction_date"] <= cutoff:
                 # M-21 (RW-3): evidence-only treatment requires a
                 # VERIFIED opening fact (real identity: amount and
@@ -4521,6 +4643,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                          "（先に §4.5 の消込取消を行ってください）"])
             contract = get(db, "management_contracts",
                            values["management_contract_id"])
+            assert_not_revoked103(db, "management_contracts", contract["id"])
             detail = values.get("basis_detail") or {}
             if values["basis_kind"] == "AUTO_NAME_MATCH":
                 blockers = []
@@ -4536,7 +4659,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                        JOIN parties p ON p.tenant_id=lp.tenant_id
                            AND p.id=lp.party_id
                        WHERE l.tenant_id=? AND l.status IN
-                           ('SIGNED','OCCUPIED','TERMINATION_PENDING')""",
+                           ('SIGNED','OCCUPIED','TERMINATION_PENDING')
+                         AND l.registration_revoked_at IS NULL
+                         AND p.registration_revoked_at IS NULL""",
                     (TENANT_ID,)).fetchall()
                 matches = [l for l in leases
                            if _normalize_name(l["display_name"]) ==
@@ -4778,6 +4903,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         if contract_id is None:
             blocked(["未識別の入金は消込できません（先に帰属を確定して"
                      "ください）"])
+        assert_not_revoked103(db, "management_contracts", contract_id)
+        if charge.get("lease_id"):
+            assert_not_revoked103(db, "leases", charge["lease_id"])
         if contract_id != charge["management_contract_id"]:
             blocked(["帰属先契约と請款の契约が一致しません"])
         if not _is_int(amount) or amount <= 0:
@@ -4840,6 +4968,8 @@ def register_g103_routes(app, connect, require_actor, audit,
             _check_str(values["idempotency_key"], "idempotency_key", 100)
 
         def operation(db):
+            if g106_first_month_gate_blocks(db, "payment_allocation"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for payment_allocation")
             return allocate_core(db, actor, row_id, values["charge_id"],
                                  values["amount"], basis="MANUAL",
                                  request_key=values.get("idempotency_key"))
@@ -5318,6 +5448,10 @@ def register_g103_routes(app, connect, require_actor, audit,
                         conflict("冪等キーが異なる返還内容で"
                                  "再使用されました")
                     return existing
+            if payment.get("management_contract_id"):
+                assert_not_revoked103(
+                    db, "management_contracts",
+                    payment["management_contract_id"])
             remainder = refund_remainder(db, payment)
             if values["amount"] > remainder:
                 blocked([f"有効返還累計が未消込・前受残額 {remainder} 円を"
@@ -5404,6 +5538,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                          required=("evidence_bank_transaction_id",))
 
         def operation(db):
+            if g106_first_month_gate_blocks(db, "refund_execute"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for refund_execute")
             month = _month_of(_today_jst())
             lock_periods(db, [month])
             record = get(db, "tenant_refund_records", row_id, lock=True)
@@ -6146,11 +6282,16 @@ def register_g103_routes(app, connect, require_actor, audit,
         month = _check_month(values["period_month"], "period_month")
         def operation(db):
             if values.get("management_contract_id"):
+                assert_not_revoked103(
+                    db, "management_contracts",
+                    int(values["management_contract_id"]))
                 contract_ids = [int(values["management_contract_id"])]
             else:
                 contract_ids = [row["id"] for row in db.execute(
                     """SELECT id FROM management_contracts WHERE tenant_id=?
-                       AND status='ACTIVE' ORDER BY id""", (TENANT_ID,)).fetchall()]
+                       AND status='ACTIVE'
+                       AND registration_revoked_at IS NULL
+                       ORDER BY id""", (TENANT_ID,)).fetchall()]
             status = _month_status(db, month)
             if status in ("PREPARED", "CLOSED"):
                 return {"period_month": month, "results": [
@@ -7055,6 +7196,9 @@ def register_g103_routes(app, connect, require_actor, audit,
             # runs inside the same locked transaction.
             lock_periods(db, [_month_of(_today_jst())], scope="expense")
             get(db, "management_contracts", int(values["management_contract_id"]))
+            assert_not_revoked103(
+                db, "management_contracts",
+                int(values["management_contract_id"]))
             row_id = insert(db, actor, "expense_items", dict(
                 work_order_id=values.get("work_order_id"),
                 source_type=values["source_type"],
@@ -7160,6 +7304,14 @@ def register_g103_routes(app, connect, require_actor, audit,
             # M-09: period lock on the item's incurred month BEFORE
             # the item entity lock.
             peek = get(db, "expense_items", item_id)
+            # B6 module C (frozen spec 11.1): a settlement that
+            # includes expense confirmation is fail-closed while the
+            # expenses cutover domain is not ACTIVATED and a plan is
+            # in flight.
+            if g106_domain_linkage_blocks(db, "expenses"):
+                blocked(["切替領域 expenses が ACTIVATED では"
+                         "ありません（§11.1 連動：費用確定を含む"
+                         "精算は fail-closed）"])
             lock_periods(db, [peek["incurred_month"]
                               or _month_of(_today_jst())], scope="expense")
             item = get(db, "expense_items", item_id, lock=True)
@@ -7484,6 +7636,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         total separately. Returns the liability row."""
         liability = get(db, "expense_liabilities", int(line["liability_id"]))
         item = get(db, "expense_items", int(liability["expense_item_id"]))
+        if item.get("management_contract_id"):
+            assert_not_revoked103(
+                db, "management_contracts", item["management_contract_id"])
         if not expense_formally_confirmed(item):
             # M-24: DRAFT (CONFIRMED + confirmed_at NULL) is not a
             # formal confirmation and satisfies no consumer.
@@ -7586,11 +7741,14 @@ def register_g103_routes(app, connect, require_actor, audit,
         if not isinstance(lines_in, list) or not lines_in:
             invalid("lines を 1 件以上指定してください")
         def operation(db):
+            if g106_first_month_gate_blocks(db, "remittance_instruction"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for remittance_instruction")
             account = get(db, "fund_accounts", int(values["fund_account_id"]))
             expected_type = "COMPANY_FUNDS" if values["payer_fund_source"] == "COMPANY_FUNDS" else "OWNER_FUNDS"
             if account["account_type"] != expected_type:
                 invalid("資金源と口座の性質が一致しません")
             payee = get(db, "parties", int(values["payee_party_id"]))
+            assert_not_revoked103(db, "parties", payee["id"])
             snapshot = values.get("payee_snapshot") or {
                 "party_id": int(payee["id"]),
                 "display_name": payee["display_name"]}
@@ -7811,6 +7969,8 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/payment-instructions/{row_id}/lines/{line_id}/submit-to-bank")
     def submit_line_to_bank(row_id: int, line_id: int, actor=Depends(finance)):
         def operation(db):
+            if g106_first_month_gate_blocks(db, "payment_submit_to_bank"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for payment_submit_to_bank")
             instruction = get(db, "expense_payment_instructions", row_id, lock=True)
             if instruction["status"] != "APPROVED":
                 conflict("承認済みの指示のみ銀行提出できます")
@@ -7836,6 +7996,8 @@ def register_g103_routes(app, connect, require_actor, audit,
         if not _is_int(values["amount"]) or values["amount"] <= 0:
             invalid("amount は正の整数で入力してください")
         def operation(db):
+            if g106_first_month_gate_blocks(db, "payment_execute"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for payment_execute")
             # M-09 unified lock order: the paid month's period lock
             # precedes every entity lock in this operation.
             lock_periods(db, [_month_of(_check_date(
@@ -8120,6 +8282,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                                    "payee_party_id", "evidence_ref",
                                    "idempotency_key"))
         def operation(db):
+            if g106_first_month_gate_blocks(db, "expense_payment"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for expense_payment")
             # M-09: period lock on the paid month BEFORE entity locks.
             lock_periods(db, [_month_of(_check_date(
                 values["paid_date"], "paid_date"))], scope="expense_payment")
@@ -8733,6 +8897,23 @@ def register_g103_routes(app, connect, require_actor, audit,
                          required=("management_contract_id", "period_month"))
         month = _check_month(values["period_month"], "period_month")
         def operation(db):
+            # Road 3b: entity eligibility of the referenced contract is
+            # a pre-check (plain read, no lock taken -- the period-lock
+            # then entity-lock order below is unchanged): a revoked
+            # contract is not a valid reference at all, so it is refused
+            # before the first-month gate is evaluated.
+            _pre = db.execute(
+                """SELECT * FROM management_contracts
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, int(values["management_contract_id"]))).fetchone()
+            if _pre is not None:
+                assert_not_revoked103(db, "management_contracts", _pre["id"])
+                for _rp in ("owner_party_id", "principal_party_id",
+                            "payee_party_id"):
+                    if _pre.get(_rp):
+                        assert_not_revoked103(db, "parties", _pre[_rp])
+            if g106_first_month_gate_blocks(db, "first_settlement_generate"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for first_settlement_generate")
             lock_periods(db, [month])
             contract = get(db, "management_contracts",
                            int(values["management_contract_id"]), lock=True)
@@ -8926,6 +9107,9 @@ def register_g103_routes(app, connect, require_actor, audit,
     @router.post("/settlements/{row_id}/finalize")
     def finalize_settlement103(row_id: int, actor=Depends(finance)):
         def operation(db):
+            if g106_first_month_gate_blocks(db, "settlement_finalize"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for settlement_finalize")
+
             # RW-7 (M-09-R2): unified lock order -- preview read, then
             # the period lock, THEN the settlement / contract entity
             # locks (the RW-1 pattern this entrance had missed).
@@ -9415,6 +9599,7 @@ def register_g103_routes(app, connect, require_actor, audit,
         # G1-05 spec 3.4 layer-1: the terms version applicable to the
         # settlement month must not be under VERSION_UNDER_REVIEW when
         # a remittance obligation is derived from the settlement.
+        assert_not_revoked103(db, "management_contracts", contract["id"])
         from backend.rental import g105_version_blocked
         _obl_month = settlement["settlement_month"]
         if isinstance(_obl_month, str):
@@ -10025,6 +10210,14 @@ def register_g103_routes(app, connect, require_actor, audit,
             invalid("obligation_ids に重複があります（同一義務を一つの"
                     "バッチに二重に組み入れることはできません・§8.3）")
         def operation(db):
+            # B6 module C (frozen spec 11.1): remittance practice is
+            # fail-closed while the remittance cutover domain is not
+            # ACTIVATED and a plan is in flight; the obligations stay
+            # OPEN and accumulate.
+            if g106_domain_linkage_blocks(db, "remittance"):
+                blocked(["切替領域 remittance が ACTIVATED では"
+                         "ありません（§11.1 連動：送金実務は "
+                         "fail-closed、義務は OPEN で累積します）"])
             # RW-7 (M-09-R2): period lock BEFORE the account lock.
             lock_periods(db, [_month_of(transfer_date)])
             account = get(db, "fund_accounts",
@@ -10267,6 +10460,8 @@ def register_g103_routes(app, connect, require_actor, audit,
         _publish = {}
 
         def operation(db):
+            if g106_first_month_gate_blocks(db, "remittance_file_generate"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for remittance_file_generate")
             batch = get(db, "remittance_batches", row_id, lock=True)
             if batch["batch_status"] not in ("APPROVED", "GENERATED"):
                 conflict(f"状態 {batch['batch_status']} ではファイル生成"
@@ -10399,6 +10594,14 @@ def register_g103_routes(app, connect, require_actor, audit,
         boundary, same lock as cancel), and the actual file bytes are
         hash-verified against the batch record before delivery. A
         cancelled batch never delivers its file."""
+        # B6 module C (M-073): file delivery is an irreversible
+        # entrance -- while the first-month gate is closed it is
+        # refused before the step-up check is even consulted.
+        with connect() as db:
+            if g106_first_month_gate_blocks(db, "remittance_file_download"):
+                raise HTTPException(
+                    403, "E-GATE-CLOSED: first-month gate is closed "
+                         "for remittance_file_download")
         if step_up_check is None or not step_up_check(request):
             raise HTTPException(
                 403, "銀行ファイルのダウンロードにはステップアップ"
@@ -10528,6 +10731,8 @@ def register_g103_routes(app, connect, require_actor, audit,
     def submit_batch(row_id: int, payload: dict, actor=Depends(finance)):
         values = body_of(payload, ("bank_reference",))
         def operation(db):
+            if g106_first_month_gate_blocks(db, "remittance_submit"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for remittance_submit")
             batch = get(db, "remittance_batches", row_id, lock=True)
             if batch["batch_status"] != "GENERATED":
                 conflict(f"状態 {batch['batch_status']} では提出登記できません")
@@ -11450,6 +11655,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                          required=("amount", "transfer_date"))
         transfer_date = _check_date(values["transfer_date"], "transfer_date")
         def operation(db):
+            if g106_first_month_gate_blocks(db, "remittance_resend"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for remittance_resend")
             # M-09: period lock (transfer month) before entity locks.
             lock_periods(db, [_month_of(transfer_date)],
                          scope="remittance_resend")
@@ -12084,6 +12291,55 @@ def register_g103_routes(app, connect, require_actor, audit,
                           f"範囲:{scope}）")
         return [int(r["id"]) for r in rows]
 
+    def month_close_revalidate103(db, month_date):
+        """B6-C-5 (frozen spec 11.1): automatic re-execution in the
+        month-close premise. The fund equation of every FINALIZED
+        settlement of the month is recomputed with the pure trial
+        engine (compute_settlement103, the same re-verification the
+        finalize entrance performs) and the occupation derivation of
+        every remittance obligation of the month is recomputed from
+        its attempts. Any difference becomes a close blocker, so the
+        close fails closed; the close's own judgement criteria are
+        unchanged."""
+        blockers = []
+        settlements = db.execute(
+            """SELECT * FROM owner_settlements WHERE tenant_id=?
+               AND settlement_month=? AND status='FINALIZED'""",
+            (TENANT_ID, month_date)).fetchall()
+        for st_row in settlements:
+            snap = _json_of(st_row["calculation_snapshot"], {}) or {}
+            fresh = compute_settlement103(
+                db, int(st_row["management_contract_id"]), month_date,
+                adjustment_inputs=snap.get("adjustment_inputs") or (),
+                expense_choices=snap.get("expense_choices"),
+                fee_choices=snap.get("fee_choices"),
+                exclude_settlement_id=int(st_row["id"]))
+            if int(fresh["totals"]["payable_amount"]) != \
+                    int(st_row["payable_amount"]):
+                blockers.append(
+                    f"精算 {st_row['id']} の方程式復算で差異があります"
+                    f"（保存済 payable {int(st_row['payable_amount'])} 円"
+                    f" != 再計算 {int(fresh['totals']['payable_amount'])} 円"
+                    "・§11.1 月締め前再実行）")
+            for obl in db.execute(
+                    """SELECT * FROM remittance_obligations
+                       WHERE tenant_id=? AND settlement_id=?""",
+                    (TENANT_ID, int(st_row["id"]))).fetchall():
+                dims = obligation_dimensions(db, obl)
+                amount = int(obl["amount"])
+                if dims["fulfilled"] > amount \
+                        or dims["held_unknown"] > amount \
+                        or dims["fulfilled"] + dims["held_unknown"] > amount \
+                        or (obl["status"] == "CONFIRMED"
+                            and dims["fulfilled"] != amount):
+                    blockers.append(
+                        f"送金義務 {obl['id']} の占用復算で差異があります"
+                        f"（状態 {obl['status']}／金額 {amount} 円／"
+                        f"履行 {dims['fulfilled']} 円／"
+                        f"保留 {dims['held_unknown']} 円"
+                        "・§11.1 月締め前再実行）")
+        return blockers
+
     @router.get("/month-closes/{month}", dependencies=[Depends(account_read)])
     def get_month_close103(month: str):
         period = _month_param(month).strftime("%Y-%m")
@@ -12263,6 +12519,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         month_date = _month_param(month)
         period = month_date.strftime("%Y-%m")
         def operation(db):
+            if g106_first_month_gate_blocks(db, "month_close_prepare"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for month_close_prepare")
+
             db.execute(
                 "INSERT INTO month_close_period_locks(period) VALUES (?) "
                 "ON DUPLICATE KEY UPDATE period=period", (period,))
@@ -12360,6 +12619,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         month_date = _month_param(month)
         period = month_date.strftime("%Y-%m")
         def operation(db):
+            if g106_first_month_gate_blocks(db, "month_close_execute"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for month_close_execute")
+
             db.execute(
                 "SELECT period FROM month_close_period_locks WHERE period=? "
                 "FOR UPDATE", (period,))
@@ -12461,6 +12723,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                         f"送金義務 {entry['id']} が UNVERIFIABLE のまま"
                         "未定性です")
             blockers.extend(skipped_revalidate(db, month_date))
+            # B6-C-5: fund-equation / occupation re-execution.
+            blockers.extend(month_close_revalidate103(db, month_date))
             if blockers:
                 blocked(blockers)
             db.execute(
@@ -12533,6 +12797,7 @@ def register_g103_routes(app, connect, require_actor, audit,
             invalid("meter_type が正しくありません")
         def operation(db):
             get(db, "units", int(values["unit_id"]))
+            assert_not_revoked103(db, "units", int(values["unit_id"]))
             row_id = insert(db, actor, "utility_meters", dict(
                 meter_code=values["meter_code"],
                 unit_id=int(values["unit_id"]),
@@ -12551,15 +12816,20 @@ def register_g103_routes(app, connect, require_actor, audit,
         return write(operation)
 
     def lease_for_unit_at(db, unit_id, day):
-        return db.execute(
+        assert_not_revoked103(db, "units", unit_id)
+        row = db.execute(
             """SELECT * FROM leases WHERE tenant_id=? AND unit_id=?
                AND start_date<=?
                AND (actual_move_out_date IS NULL OR actual_move_out_date>=?)
                ORDER BY start_date DESC, id DESC LIMIT 1""",
             (TENANT_ID, unit_id, day, day)).fetchone()
+        if row is not None:
+            assert_not_revoked103(db, "leases", row["id"])
+        return row
 
     def contract_for_unit_at(db, unit_id, day):
-        return db.execute(
+        assert_not_revoked103(db, "units", unit_id)
+        row = db.execute(
             """SELECT mc.* FROM management_contract_units cu
                JOIN management_contracts mc ON mc.tenant_id=cu.tenant_id
                  AND mc.id=cu.management_contract_id
@@ -12567,6 +12837,9 @@ def register_g103_routes(app, connect, require_actor, audit,
                  AND (cu.valid_to IS NULL OR cu.valid_to>=?)
                ORDER BY cu.valid_from DESC LIMIT 1""",
             (TENANT_ID, unit_id, day, day)).fetchone()
+        if row is not None:
+            assert_not_revoked103(db, "management_contracts", row["id"])
+        return row
 
     def tariff_for(db, unit_id, meter_type, month):
         building = db.execute(
@@ -12634,6 +12907,8 @@ def register_g103_routes(app, connect, require_actor, audit,
             lease = None
             if values.get("lease_id"):
                 lease = get(db, "leases", int(values["lease_id"]))
+                assert_not_revoked103(db, "leases", lease["id"])
+                assert_not_revoked103(db, "units", int(meter["unit_id"]))
             else:
                 lease = lease_for_unit_at(db, int(meter["unit_id"]),
                                           reading_date)
@@ -14150,6 +14425,14 @@ def register_g103_routes(app, connect, require_actor, audit,
         return write(operation)
 
 
+    # B6 module C (frozen spec 11.2): publish the pure
+    # trial-calculation engine for the g106 shadow-calculation
+    # surface. The functions themselves stay here -- this is only a
+    # cross-module handle, no duplicated implementation.
+    app.state.g103_trial_calculation = {
+        "compute_settlement103": compute_settlement103,
+        "compute_fee_f": compute_fee_f,
+    }
     app.include_router(router)
     return {"lock_periods": lock_periods,
             "reconciliation_close_gate": reconciliation_close_gate,

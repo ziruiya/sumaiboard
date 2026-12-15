@@ -1826,9 +1826,231 @@ TABLE_DEFINITIONS = {
         UNIQUE (tenant_id, record_id, change_seq),
         CONSTRAINT ck_woc_kind CHECK (change_kind IN ('AMEND','CANCEL'))
     """,
+    # G1-06 B1 (spec 1.2 / 1.3 / 2.1 / 2.2 / 2.5): import foundation.
+    "onboarding_plans": """
+        plan_code VARCHAR(32) NOT NULL, customer_name VARCHAR(200) NOT NULL,
+        cutoff_date DATE NOT NULL, first_open_month DATE NOT NULL,
+        required_scopes JSON NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'DRAFT',
+        approved_by INT NULL, approved_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, plan_code),
+        CONSTRAINT ck_onboarding_plans_status CHECK
+            (status IN ('DRAFT','IN_PROGRESS','READY_FOR_FIRST_MONTH',
+                        'COMPLETED','SUSPENDED'))
+    """,
+    "job_executions": """
+        execution_id VARCHAR(36) NOT NULL,
+        job_kind VARCHAR(32) NOT NULL, job_ref VARCHAR(64) NOT NULL,
+        idempotency_key VARCHAR(191) NOT NULL, attempt_no INT NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'QUEUED',
+        progress_done BIGINT NOT NULL DEFAULT 0,
+        progress_total BIGINT NOT NULL DEFAULT 0,
+        started_at DATETIME(6) NULL, finished_at DATETIME(6) NULL,
+        result_summary JSON NULL, error_detail TEXT NULL,
+        posting_generation INT NULL, worker_connection_id BIGINT NULL,
+        UNIQUE (tenant_id, execution_id),
+        UNIQUE (tenant_id, idempotency_key, attempt_no),
+        CONSTRAINT ck_job_executions_status CHECK
+            (status IN ('QUEUED','RUNNING','SUCCEEDED','FAILED','UNKNOWN'))
+    """,
+    "source_namespaces": """
+        source_system VARCHAR(64) NOT NULL, name VARCHAR(64) NOT NULL,
+        description TEXT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        registered_by INT NULL,
+        UNIQUE (tenant_id, source_system, name),
+        CONSTRAINT ck_source_namespaces_status CHECK
+            (status IN ('ACTIVE','RETIRED'))
+    """,
+    "onboarding_import_jobs": """
+        job_code VARCHAR(32) NOT NULL, plan_id BIGINT NOT NULL,
+        track VARCHAR(16) NOT NULL,
+        source_system VARCHAR(64) NOT NULL,
+        source_namespace VARCHAR(64) NOT NULL,
+        source_description TEXT NOT NULL,
+        cutoff_date DATE NULL, first_open_month DATE NULL,
+        template_code VARCHAR(32) NOT NULL, template_version INT NOT NULL,
+        mapping_profile_id BIGINT NULL, mapping_version INT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'RECEIVED',
+        file_set JSON NOT NULL, declared_totals JSON NULL,
+        approval_package_hash CHAR(64) NULL,
+        posting_generation INT NOT NULL DEFAULT 1,
+        origin_job_id BIGINT NULL,
+        requested_by INT NULL, prechecked_by INT NULL,
+        validated_by INT NULL, posted_by INT NULL,
+        result_summary JSON NULL,
+        UNIQUE (tenant_id, job_code),
+        CONSTRAINT ck_oij_track CHECK (track IN ('MASTER','OPENING')),
+        CONSTRAINT ck_oij_status CHECK
+            (status IN ('RECEIVED','PARSING','PARSE_FAILED','VALIDATING',
+                        'VALIDATION_DONE','DRY_RUNNING','DRY_RUN_DONE',
+                        'DRY_RUN_FAILED','APPROVAL_PENDING','APPROVED',
+                        'APPROVAL_EXPIRED','APPROVAL_REJECTED','POSTING',
+                        'POSTED','POST_FAILED','POST_UNKNOWN','RECONCILING',
+                        'RECONCILED','CLOSED','CANCELLED','REVERSED'))
+    """,
+    "import_staging_rows": """
+        job_id BIGINT NOT NULL, file_seq INT NOT NULL,
+        sheet_kind VARCHAR(32) NOT NULL, row_no INT NOT NULL,
+        source_record_key VARCHAR(191) NOT NULL,
+        object_category VARCHAR(32) NULL,
+        raw_payload JSON NOT NULL, normalized_payload JSON NULL,
+        payload_hash CHAR(64) NOT NULL,
+        row_status VARCHAR(24) NOT NULL DEFAULT 'RECEIVED',
+        disposition VARCHAR(24) NULL,
+        candidate_flag BOOLEAN NOT NULL DEFAULT FALSE,
+        superseded_by_row_id BIGINT NULL,
+        target_entity_type VARCHAR(32) NULL, target_entity_id BIGINT NULL,
+        error_refs JSON NULL,
+        UNIQUE (tenant_id, job_id, file_seq, sheet_kind, row_no)
+    """,
+    "import_errors": """
+        job_id BIGINT NOT NULL, staging_row_id BIGINT NULL,
+        error_code VARCHAR(48) NOT NULL,
+        severity VARCHAR(16) NOT NULL DEFAULT 'ERROR',
+        message VARCHAR(500) NOT NULL, detail JSON NULL
+    """,
+    "master_source_registry": """
+        source_identity_key VARCHAR(320) NOT NULL,
+        target_entity_type VARCHAR(32) NOT NULL,
+        target_entity_id BIGINT NOT NULL,
+        initial_payload_hash CHAR(64) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        job_id BIGINT NOT NULL, registered_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, source_identity_key),
+        CONSTRAINT ck_msr_status CHECK (status IN ('ACTIVE','REVOKED'))
+    """,
+    "master_source_corrections": """
+        root_registry_id BIGINT NOT NULL, correction_seq INT NOT NULL,
+        kind VARCHAR(16) NOT NULL,
+        before_payload_hash CHAR(64) NULL,
+        after_payload_hash CHAR(64) NOT NULL,
+        job_id BIGINT NOT NULL,
+        UNIQUE (tenant_id, root_registry_id, correction_seq),
+        CONSTRAINT ck_msc_kind CHECK (kind IN ('CORRECTION','RESTORE'))
+    """,
+    "posting_receipts": """
+        job_id BIGINT NOT NULL, execution_id VARCHAR(36) NOT NULL,
+        registered_count INT NOT NULL DEFAULT 0,
+        idempotent_count INT NOT NULL DEFAULT 0,
+        restored_count INT NOT NULL DEFAULT 0,
+        total_count INT NOT NULL DEFAULT 0,
+        control_totals JSON NULL, committed_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, execution_id)
+    """,
+    "import_evidence_archive": """
+        job_id BIGINT NOT NULL, file_seq INT NOT NULL,
+        sheet_kind VARCHAR(32) NOT NULL, row_no INT NOT NULL,
+        staging_row_id BIGINT NULL,
+        raw_payload JSON NOT NULL, payload_hash CHAR(64) NOT NULL,
+        target_entity_type VARCHAR(32) NULL, target_entity_id BIGINT NULL,
+        disposition_record JSON NULL, archived_at DATETIME(6) NOT NULL,
+        UNIQUE (tenant_id, job_id, file_seq, sheet_kind, row_no)
+    """,
+    # G1-06 B3 (spec 6.3 / M-032): migration obligation notes. The
+    # note is the evidence / tracking layer only; the formal record
+    # lives in the owning frozen domain and holds this note's id.
+    "migration_obligation_notes": """
+        target_type VARCHAR(24) NOT NULL, target_id BIGINT NOT NULL,
+        obligation_type VARCHAR(48) NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        evidence_ref VARCHAR(255) NULL, due_date DATE NULL,
+        assignee_user_id INT NULL,
+        domain_record_type VARCHAR(32) NULL, domain_record_id BIGINT NULL,
+        job_id BIGINT NOT NULL, staging_row_id BIGINT NULL,
+        closed_at DATETIME(6) NULL,
+        UNIQUE (tenant_id, staging_row_id),
+        CONSTRAINT ck_mon_target CHECK
+            (target_type IN ('MGMT_CONTRACT','LEASE')),
+        CONSTRAINT ck_mon_status CHECK
+            (status IN ('DONE','PENDING','UNKNOWN')),
+        CONSTRAINT ck_mon_domain CHECK
+            (domain_record_type IS NULL OR domain_record_type IN
+             ('DOCUMENT_INSTANCE','RENEWAL_CASE','TERMINATION_CASE'))
+    """,
+    # G1-06 B4 (spec 7.4): the two-layer opening attribution model.
+    # Layer 1 segments carry the attribution basis identity
+    # (basis_type / basis_key, spec 21.3); layer 2 allocations bind a
+    # segment to exactly one occupying object while ACTIVE (partial
+    # uniqueness via generated keys, the management_fee_deductions
+    # effective_key precedent).
+    "opening_fund_segments": """
+        fund_entry_id BIGINT NOT NULL, segment_key VARCHAR(255) NOT NULL,
+        purpose VARCHAR(24) NOT NULL, contract_id BIGINT,
+        amount BIGINT NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        basis_type VARCHAR(32), basis_key VARCHAR(255),
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, fund_entry_id, segment_key),
+        CONSTRAINT ck_ofs_purpose CHECK
+            (purpose IN ('DEPOSIT','RESERVATION','REMITTANCE',
+                         'UNALLOCATED_POOL','CONTRACT_FREE',
+                         'UNIDENTIFIED','UNATTRIBUTED_FREE')),
+        CONSTRAINT ck_ofs_status CHECK
+            (status IN ('ACTIVE','RELEASED','CONVERTED')),
+        CONSTRAINT ck_ofs_amount CHECK (amount > 0)
+    """,
+    "opening_allocations": """
+        segment_id BIGINT NOT NULL,
+        ref_object_type VARCHAR(24) NOT NULL, ref_object_id BIGINT NOT NULL,
+        amount BIGINT NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+        active_segment_key BIGINT GENERATED ALWAYS AS
+            (CASE WHEN status = 'ACTIVE' THEN segment_id END) STORED,
+        active_ref_key VARCHAR(120) GENERATED ALWAYS AS
+            (CASE WHEN status = 'ACTIVE'
+             THEN CONCAT(ref_object_type, ':', ref_object_id) END) STORED,
+        created_actor_type VARCHAR(16) NOT NULL DEFAULT 'USER',
+        UNIQUE (tenant_id, active_segment_key),
+        UNIQUE (tenant_id, active_ref_key),
+        CONSTRAINT ck_oa_ref_type CHECK
+            (ref_object_type IN ('deposit','reservation','obligation',
+                                 'payment')),
+        CONSTRAINT ck_oa_status CHECK
+            (status IN ('ACTIVE','RELEASED')),
+        CONSTRAINT ck_oa_amount CHECK (amount > 0)
+    """,
+    # G1-06 B5 (spec 9.5 / 9.6, pre-ruling C-2): procedure completion
+    # records. The generic REVERSED transition binds to a row here
+    # instead of a caller-asserted flag; written in the same
+    # transaction as the revocation / reversal procedure itself.
+    "procedure_completion_records": """
+        procedure_kind VARCHAR(32) NOT NULL,
+        target_ref VARCHAR(191) NOT NULL,
+        job_id BIGINT NULL, batch_id BIGINT NULL,
+        performed_by INT NULL, completed_at DATETIME(6) NOT NULL,
+        prerequisite_result JSON NULL,
+        INDEX idx_pcr_lookup (tenant_id, procedure_kind, target_ref),
+        CONSTRAINT ck_pcr_kind CHECK
+            (procedure_kind IN ('REGISTRATION_REVOCATION',
+                                'BATCH_REVERSAL'))
+    """,
+    "import_templates": """
+        template_code VARCHAR(32) NOT NULL, template_version VARCHAR(32) NOT NULL,
+        eligibility VARCHAR(16) NOT NULL DEFAULT 'ELIGIBLE',
+        sheet_kinds JSON NULL, dictionary JSON NULL,
+        description VARCHAR(255) NULL,
+        UNIQUE (tenant_id, template_code, template_version),
+        CONSTRAINT ck_import_templates_eligibility
+            CHECK (eligibility IN ('ELIGIBLE','WITHDRAWN'))
+    """,
 }
 
 RELATIONSHIPS = {
+    "onboarding_import_jobs": {"plan_id": "onboarding_plans"},
+    "import_staging_rows": {"job_id": "onboarding_import_jobs"},
+    "import_errors": {"job_id": "onboarding_import_jobs"},
+    "master_source_registry": {"job_id": "onboarding_import_jobs"},
+    "master_source_corrections": {
+        "root_registry_id": "master_source_registry",
+        "job_id": "onboarding_import_jobs",
+    },
+    "posting_receipts": {"job_id": "onboarding_import_jobs"},
+    "migration_obligation_notes": {
+        "job_id": "onboarding_import_jobs",
+        "staging_row_id": "import_staging_rows",
+        "assignee_user_id": "users",
+    },
+    "import_evidence_archive": {"job_id": "onboarding_import_jobs"},
+
     "lifecycle_events": {"evidence_file_id": "stored_files"},
     "dunning_cases": {
         "lease_id": "leases", "debtor_party_id": "parties",
@@ -5513,6 +5735,1590 @@ def verify_g105_final_schema(db):
     return True
 
 
+
+G106_B1_NEW_TABLES = (
+    "onboarding_plans", "job_executions", "source_namespaces",
+    "onboarding_import_jobs", "import_staging_rows", "import_errors",
+    "master_source_registry", "master_source_corrections",
+    "posting_receipts", "import_evidence_archive",
+)
+
+G106_B1_COLUMN_SPECS = (
+    ("onboarding_plans", "plan_code", "varchar(32)", "NO"),
+    ("onboarding_plans", "customer_name", "varchar(200)", "NO"),
+    ("onboarding_plans", "cutoff_date", "date", "NO"),
+    ("onboarding_plans", "first_open_month", "date", "NO"),
+    ("onboarding_plans", "required_scopes", "json", "NO"),
+    ("onboarding_plans", "status", "varchar(24)", "NO"),
+    ("onboarding_plans", "approved_by", "int", "YES"),
+    ("onboarding_plans", "approved_at", "datetime(6)", "YES"),
+    ("job_executions", "execution_id", "varchar(36)", "NO"),
+    ("job_executions", "job_kind", "varchar(32)", "NO"),
+    ("job_executions", "job_ref", "varchar(64)", "NO"),
+    ("job_executions", "idempotency_key", "varchar(191)", "NO"),
+    ("job_executions", "attempt_no", "int", "NO"),
+    ("job_executions", "status", "varchar(16)", "NO"),
+    ("job_executions", "progress_done", "bigint", "NO"),
+    ("job_executions", "progress_total", "bigint", "NO"),
+    ("job_executions", "started_at", "datetime(6)", "YES"),
+    ("job_executions", "finished_at", "datetime(6)", "YES"),
+    ("job_executions", "result_summary", "json", "YES"),
+    ("job_executions", "error_detail", "text", "YES"),
+    ("job_executions", "posting_generation", "int", "YES"),
+    ("job_executions", "worker_connection_id", "bigint", "YES"),
+    ("source_namespaces", "source_system", "varchar(64)", "NO"),
+    ("source_namespaces", "name", "varchar(64)", "NO"),
+    ("source_namespaces", "description", "text", "YES"),
+    ("source_namespaces", "status", "varchar(16)", "NO"),
+    ("source_namespaces", "registered_by", "int", "YES"),
+    ("onboarding_import_jobs", "job_code", "varchar(32)", "NO"),
+    ("onboarding_import_jobs", "plan_id", "bigint", "NO"),
+    ("onboarding_import_jobs", "track", "varchar(16)", "NO"),
+    ("onboarding_import_jobs", "source_system", "varchar(64)", "NO"),
+    ("onboarding_import_jobs", "source_namespace", "varchar(64)", "NO"),
+    ("onboarding_import_jobs", "source_description", "text", "NO"),
+    ("onboarding_import_jobs", "cutoff_date", "date", "YES"),
+    ("onboarding_import_jobs", "first_open_month", "date", "YES"),
+    ("onboarding_import_jobs", "template_code", "varchar(32)", "NO"),
+    ("onboarding_import_jobs", "template_version", "int", "NO"),
+    ("onboarding_import_jobs", "mapping_profile_id", "bigint", "YES"),
+    ("onboarding_import_jobs", "mapping_version", "int", "YES"),
+    ("onboarding_import_jobs", "status", "varchar(24)", "NO"),
+    ("onboarding_import_jobs", "file_set", "json", "NO"),
+    ("onboarding_import_jobs", "declared_totals", "json", "YES"),
+    ("onboarding_import_jobs", "approval_package_hash", "char(64)", "YES"),
+    ("onboarding_import_jobs", "posting_generation", "int", "NO"),
+    ("onboarding_import_jobs", "origin_job_id", "bigint", "YES"),
+    ("onboarding_import_jobs", "requested_by", "int", "YES"),
+    ("onboarding_import_jobs", "prechecked_by", "int", "YES"),
+    ("onboarding_import_jobs", "validated_by", "int", "YES"),
+    ("onboarding_import_jobs", "posted_by", "int", "YES"),
+    ("onboarding_import_jobs", "result_summary", "json", "YES"),
+    ("import_staging_rows", "job_id", "bigint", "NO"),
+    ("import_staging_rows", "file_seq", "int", "NO"),
+    ("import_staging_rows", "sheet_kind", "varchar(32)", "NO"),
+    ("import_staging_rows", "row_no", "int", "NO"),
+    ("import_staging_rows", "source_record_key", "varchar(191)", "NO"),
+    ("import_staging_rows", "object_category", "varchar(32)", "YES"),
+    ("import_staging_rows", "raw_payload", "json", "NO"),
+    ("import_staging_rows", "normalized_payload", "json", "YES"),
+    ("import_staging_rows", "payload_hash", "char(64)", "NO"),
+    ("import_staging_rows", "row_status", "varchar(24)", "NO"),
+    ("import_staging_rows", "disposition", "varchar(24)", "YES"),
+    ("import_staging_rows", "candidate_flag", "tinyint(1)", "NO"),
+    ("import_staging_rows", "superseded_by_row_id", "bigint", "YES"),
+    ("import_staging_rows", "target_entity_type", "varchar(32)", "YES"),
+    ("import_staging_rows", "target_entity_id", "bigint", "YES"),
+    ("import_staging_rows", "error_refs", "json", "YES"),
+    ("import_errors", "job_id", "bigint", "NO"),
+    ("import_errors", "staging_row_id", "bigint", "YES"),
+    ("import_errors", "error_code", "varchar(48)", "NO"),
+    ("import_errors", "severity", "varchar(16)", "NO"),
+    ("import_errors", "message", "varchar(500)", "NO"),
+    ("import_errors", "detail", "json", "YES"),
+    ("master_source_registry", "source_identity_key", "varchar(320)", "NO"),
+    ("master_source_registry", "target_entity_type", "varchar(32)", "NO"),
+    ("master_source_registry", "target_entity_id", "bigint", "NO"),
+    ("master_source_registry", "initial_payload_hash", "char(64)", "NO"),
+    ("master_source_registry", "status", "varchar(16)", "NO"),
+    ("master_source_registry", "job_id", "bigint", "NO"),
+    ("master_source_registry", "registered_at", "datetime(6)", "NO"),
+    ("master_source_corrections", "root_registry_id", "bigint", "NO"),
+    ("master_source_corrections", "correction_seq", "int", "NO"),
+    ("master_source_corrections", "kind", "varchar(16)", "NO"),
+    ("master_source_corrections", "before_payload_hash", "char(64)", "YES"),
+    ("master_source_corrections", "after_payload_hash", "char(64)", "NO"),
+    ("master_source_corrections", "job_id", "bigint", "NO"),
+    ("posting_receipts", "job_id", "bigint", "NO"),
+    ("posting_receipts", "execution_id", "varchar(36)", "NO"),
+    ("posting_receipts", "registered_count", "int", "NO"),
+    ("posting_receipts", "idempotent_count", "int", "NO"),
+    ("posting_receipts", "restored_count", "int", "NO"),
+    ("posting_receipts", "total_count", "int", "NO"),
+    ("posting_receipts", "control_totals", "json", "YES"),
+    ("posting_receipts", "committed_at", "datetime(6)", "NO"),
+    ("import_evidence_archive", "job_id", "bigint", "NO"),
+    ("import_evidence_archive", "file_seq", "int", "NO"),
+    ("import_evidence_archive", "sheet_kind", "varchar(32)", "NO"),
+    ("import_evidence_archive", "row_no", "int", "NO"),
+    ("import_evidence_archive", "staging_row_id", "bigint", "YES"),
+    ("import_evidence_archive", "raw_payload", "json", "NO"),
+    ("import_evidence_archive", "payload_hash", "char(64)", "NO"),
+    ("import_evidence_archive", "target_entity_type", "varchar(32)", "YES"),
+    ("import_evidence_archive", "target_entity_id", "bigint", "YES"),
+    ("import_evidence_archive", "disposition_record", "json", "YES"),
+    ("import_evidence_archive", "archived_at", "datetime(6)", "NO"),
+)
+
+G106_B1_UNIQUES = (
+    ("onboarding_plans", ("tenant_id", "plan_code")),
+    ("job_executions", ("tenant_id", "execution_id")),
+    ("job_executions", ("tenant_id", "idempotency_key", "attempt_no")),
+    ("source_namespaces", ("tenant_id", "source_system", "name")),
+    ("onboarding_import_jobs", ("tenant_id", "job_code")),
+    ("import_staging_rows",
+     ("tenant_id", "job_id", "file_seq", "sheet_kind", "row_no")),
+    ("master_source_registry", ("tenant_id", "source_identity_key")),
+    ("master_source_corrections",
+     ("tenant_id", "root_registry_id", "correction_seq")),
+    ("posting_receipts", ("tenant_id", "execution_id")),
+    ("import_evidence_archive",
+     ("tenant_id", "job_id", "file_seq", "sheet_kind", "row_no")),
+)
+
+G106_B1_NAMED_CHECKS = (
+    ("onboarding_plans", "ck_onboarding_plans_status"),
+    ("job_executions", "ck_job_executions_status"),
+    ("source_namespaces", "ck_source_namespaces_status"),
+    ("onboarding_import_jobs", "ck_oij_track"),
+    ("onboarding_import_jobs", "ck_oij_status"),
+    ("master_source_registry", "ck_msr_status"),
+    ("master_source_corrections", "ck_msc_kind"),
+)
+
+
+def add_g106_b1_schema(db):
+    """G1-06 B1 migration v27: the ten import-foundation tables
+    (onboarding plans, the job_executions attempt model, onboarding
+    import jobs + staging rows + errors, source namespaces, the
+    permanent master source registry + corrections, posting receipts
+    and the evidence archive). Additive only; the legacy import_jobs
+    table and the migration_batches/items OPENING root registry are
+    untouched."""
+    for table in G106_B1_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+
+
+def verify_g106_b1_schema(db):
+    """Startup gate for the G1-06 B1 v27 objects: exact column types,
+    business-key UNIQUEs and named CHECKs are all verified (T-2)."""
+    prefix = "G1-06 B1 migration v27 blocked: "
+    missing = []
+    for table in G106_B1_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B1_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B1_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B1_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+G106_B2_NEW_TABLES = (
+    "import_templates", "mapping_profiles",
+)
+
+G106_B2_COLUMN_SPECS = (
+    ("import_templates", "template_code", "varchar(32)", "NO"),
+    ("import_templates", "template_version", "varchar(32)", "NO"),
+    ("import_templates", "eligibility", "varchar(16)", "NO"),
+    ("import_templates", "sheet_kinds", "json", "YES"),
+    ("import_templates", "dictionary", "json", "YES"),
+    ("import_templates", "description", "varchar(255)", "YES"),
+    ("mapping_profiles", "profile_code", "varchar(32)", "NO"),
+    ("mapping_profiles", "template_code", "varchar(32)", "NO"),
+    ("mapping_profiles", "template_version", "varchar(32)", "NO"),
+    ("mapping_profiles", "mapping", "json", "NO"),
+    ("mapping_profiles", "version", "int", "NO"),
+    ("mapping_profiles", "status", "varchar(16)", "NO"),
+    ("parties", "representative_name", "varchar(120)", "YES"),
+    ("parties", "invoice_registrant_number", "varchar(20)", "YES"),
+    ("parties", "remittance_account_holder", "varchar(200)", "YES"),
+    ("buildings", "branch_id", "bigint", "YES"),
+)
+
+G106_B2_UNIQUES = (
+    ("import_templates", ("tenant_id", "template_code", "template_version")),
+    ("mapping_profiles", ("tenant_id", "profile_code", "version")),
+)
+
+G106_B2_NAMED_CHECKS = (
+    ("import_templates", "ck_import_templates_eligibility"),
+    ("mapping_profiles", "ck_mapping_profiles_status"),
+)
+
+
+MAPPING_PROFILES_DDL = """
+CREATE TABLE IF NOT EXISTS mapping_profiles (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    profile_code VARCHAR(32) NOT NULL,
+    template_code VARCHAR(32) NOT NULL,
+    template_version VARCHAR(32) NOT NULL,
+    mapping JSON NOT NULL, version INT NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    UNIQUE (tenant_id, profile_code, version),
+    CONSTRAINT ck_mapping_profiles_status
+        CHECK (status IN ('ACTIVE','SUPERSEDED'))
+) ENGINE=InnoDB;
+"""
+
+
+def add_g106_b2_schema(db):
+    """G1-06 B2 migration v28: import_templates + mapping_profiles
+    (spec 3.1 / 3.2), the frozen section 2.2 party supplement columns
+    and buildings.branch_id (frozen section 13 supplement). The party
+    columns and buildings.branch_id were in fact already added by the
+    G1-02 v3 additive pass, so those steps are guarded no-ops on any
+    database that ran v3; the buildings.branch_id backfill (the MAIN
+    branch row's id, where a MAIN branch exists) is new in v28.
+    Additive only."""
+    for table in G106_B2_NEW_TABLES:
+        if table == "mapping_profiles":
+            # The business column "version" (the profile version)
+            # collides with the standard optimistic-locking column
+            # that _create_table always adds, so this table is
+            # created with an explicit definition that carries the
+            # standard columns minus the locking column.
+            db.execute(MAPPING_PROFILES_DDL)
+        else:
+            db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    for column, definition in (
+        ("representative_name", "representative_name VARCHAR(120) NULL"),
+        ("invoice_registrant_number",
+         "invoice_registrant_number VARCHAR(20) NULL"),
+        ("remittance_account_holder",
+         "remittance_account_holder VARCHAR(200) NULL"),
+    ):
+        _g102_add_column(db, "parties", column, definition)
+    _g102_add_column(db, "buildings", "branch_id", "branch_id BIGINT NULL")
+    db.execute(
+        """UPDATE buildings b
+           SET b.branch_id = (
+               SELECT br.id FROM branches br
+               WHERE br.tenant_id = b.tenant_id
+                 AND br.branch_code = 'MAIN')
+           WHERE b.branch_id IS NULL""")
+
+
+def verify_g106_b2_schema(db):
+    """Startup gate for the G1-06 B2 v28 objects (same discipline as
+    the B1 gate: exact column types, business-key UNIQUEs, named
+    CHECKs)."""
+    prefix = "G1-06 B2 migration v28 blocked: "
+    missing = []
+    for table in G106_B2_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B2_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B2_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B2_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+G106_B3_NEW_TABLES = (
+    "migration_obligation_notes",
+)
+
+G106_B3_COLUMN_SPECS = (
+    ("migration_obligation_notes", "target_type", "varchar(24)", "NO"),
+    ("migration_obligation_notes", "target_id", "bigint", "NO"),
+    ("migration_obligation_notes", "obligation_type", "varchar(48)", "NO"),
+    ("migration_obligation_notes", "status", "varchar(16)", "NO"),
+    ("migration_obligation_notes", "evidence_ref", "varchar(255)", "YES"),
+    ("migration_obligation_notes", "due_date", "date", "YES"),
+    ("migration_obligation_notes", "assignee_user_id", "int", "YES"),
+    ("migration_obligation_notes", "domain_record_type", "varchar(32)", "YES"),
+    ("migration_obligation_notes", "domain_record_id", "bigint", "YES"),
+    ("migration_obligation_notes", "job_id", "bigint", "NO"),
+    ("migration_obligation_notes", "staging_row_id", "bigint", "YES"),
+    ("migration_obligation_notes", "closed_at", "datetime(6)", "YES"),
+    ("management_contracts", "remittance_destination_id", "bigint", "YES"),
+    ("document_instances", "migration_obligation_note_id", "bigint", "YES"),
+    ("renewal_cases", "migration_obligation_note_id", "bigint", "YES"),
+    ("termination_cases", "migration_obligation_note_id", "bigint", "YES"),
+)
+
+G106_B3_UNIQUES = (
+    ("migration_obligation_notes", ("tenant_id", "staging_row_id")),
+)
+
+G106_B3_NAMED_CHECKS = (
+    ("migration_obligation_notes", "ck_mon_target"),
+    ("migration_obligation_notes", "ck_mon_status"),
+    ("migration_obligation_notes", "ck_mon_domain"),
+)
+
+
+def add_g106_b3_schema(db):
+    """G1-06 B3 migration v29: migration_obligation_notes (spec 6.3
+    / M-032), the management_contracts remittance destination
+    reference column (coordinator pre-ruling 1: guarded add, existing
+    rows stay NULL) and the M-032 carry-over key column on the three
+    domain record tables (pre-ruling 2). Additive only."""
+    for table in G106_B3_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g102_add_column(db, "management_contracts",
+                     "remittance_destination_id",
+                     "remittance_destination_id BIGINT NULL")
+    for table in ("document_instances", "renewal_cases",
+                  "termination_cases"):
+        _g102_add_column(db, table, "migration_obligation_note_id",
+                         "migration_obligation_note_id BIGINT NULL")
+
+
+def verify_g106_b3_schema(db):
+    """Startup gate for the G1-06 B3 v29 objects (same discipline as
+    the B1 / B2 gates)."""
+    prefix = "G1-06 B3 migration v29 blocked: "
+    missing = []
+    for table in G106_B3_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B3_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B3_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B3_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+
+G106_B4_NEW_TABLES = (
+    "opening_fund_segments", "opening_allocations",
+)
+
+G106_B4_COLUMN_SPECS = (
+    ("opening_fund_segments", "fund_entry_id", "bigint", "NO"),
+    ("opening_fund_segments", "segment_key", "varchar(255)", "NO"),
+    ("opening_fund_segments", "purpose", "varchar(24)", "NO"),
+    ("opening_fund_segments", "contract_id", "bigint", "YES"),
+    ("opening_fund_segments", "amount", "bigint", "NO"),
+    ("opening_fund_segments", "status", "varchar(16)", "NO"),
+    ("opening_fund_segments", "basis_type", "varchar(32)", "YES"),
+    ("opening_fund_segments", "basis_key", "varchar(255)", "YES"),
+    ("opening_allocations", "segment_id", "bigint", "NO"),
+    ("opening_allocations", "ref_object_type", "varchar(24)", "NO"),
+    ("opening_allocations", "ref_object_id", "bigint", "NO"),
+    ("opening_allocations", "amount", "bigint", "NO"),
+    ("opening_allocations", "status", "varchar(16)", "NO"),
+    ("opening_allocations", "active_segment_key", "bigint", "YES"),
+    ("opening_allocations", "active_ref_key", "varchar(120)", "YES"),
+    ("fund_accounts", "migration_cutoff_date", "date", "YES"),
+    ("fund_accounts", "migration_cutoff_batch_id", "bigint", "YES"),
+    ("migration_batch_items", "evidence_file_id", "bigint", "YES"),
+    ("onboarding_import_jobs", "completeness_declaration", "json", "YES"),
+    ("expense_items", "opening_source_key", "varchar(160)", "YES"),
+)
+
+G106_B4_UNIQUES = (
+    ("opening_fund_segments", ("tenant_id", "fund_entry_id", "segment_key")),
+    ("opening_allocations", ("tenant_id", "active_segment_key")),
+    ("opening_allocations", ("tenant_id", "active_ref_key")),
+    ("expense_items", ("tenant_id", "opening_source_key")),
+)
+
+G106_B4_NAMED_CHECKS = (
+    ("opening_fund_segments", "ck_ofs_purpose"),
+    ("opening_fund_segments", "ck_ofs_status"),
+    ("opening_fund_segments", "ck_ofs_amount"),
+    ("opening_allocations", "ck_oa_ref_type"),
+    ("opening_allocations", "ck_oa_status"),
+    ("opening_allocations", "ck_oa_amount"),
+)
+
+
+def add_g106_b4_schema(db):
+    """G1-06 B4 migration v30: the section 7.4 two-layer opening
+    attribution tables (opening_fund_segments / opening_allocations),
+    the per-account migration cutoff columns on fund_accounts
+    (section 7.2 / INV-A), the item-level evidence reference on
+    migration_batch_items (section 21.3), the completeness
+    declaration column on onboarding_import_jobs (section 7.6) and
+    the cross-batch opening expense identity on expense_items
+    (coordinator pre-ruling 8: F5 uniqueness and the F7/F8 mutual
+    exclusion enforced by the database). Additive only."""
+    for table in G106_B4_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+    _g102_add_column(db, "fund_accounts", "migration_cutoff_date",
+                     "migration_cutoff_date DATE NULL")
+    _g102_add_column(db, "fund_accounts", "migration_cutoff_batch_id",
+                     "migration_cutoff_batch_id BIGINT NULL")
+    _g102_add_column(db, "migration_batch_items", "evidence_file_id",
+                     "evidence_file_id BIGINT NULL")
+    _g102_add_column(db, "onboarding_import_jobs",
+                     "completeness_declaration",
+                     "completeness_declaration JSON NULL")
+    _g102_add_column(
+        db, "expense_items", "opening_source_key",
+        "opening_source_key VARCHAR(160) GENERATED ALWAYS AS "
+        "(CASE WHEN source_type IN ('OPENING_ADVANCE','OPENING_REPAIR') "
+        "THEN CONCAT(source_type, ':', source_reference) END) STORED")
+    if not _g102_index_exists(db, "expense_items", "uq_ei_opening_source"):
+        db.execute(
+            "ALTER TABLE expense_items ADD UNIQUE KEY "
+            "uq_ei_opening_source (tenant_id, opening_source_key)")
+
+
+def verify_g106_b4_schema(db):
+    """Startup gate for the G1-06 B4 v30 objects (same discipline as
+    the B1 / B2 / B3 gates)."""
+    prefix = "G1-06 B4 migration v30 blocked: "
+    missing = []
+    for table in G106_B4_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B4_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B4_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B4_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+G106_B5_NEW_TABLES = (
+    "import_dry_run_reports", "import_control_snapshots",
+    "procedure_completion_records", "import_reconciliation_reports",
+)
+
+# The three B5 report / snapshot tables carry a business "version"
+# column (per-job sequence), which collides with the standard
+# optimistic-locking column _create_table always adds; they are
+# therefore created from explicit definitions carrying the standard
+# columns minus the locking column (the mapping_profiles precedent).
+IMPORT_DRY_RUN_REPORTS_DDL = """
+CREATE TABLE IF NOT EXISTS import_dry_run_reports (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    job_id BIGINT NOT NULL, version INT NOT NULL,
+    report_hash CHAR(64) NOT NULL, report_file_id BIGINT NULL,
+    summary JSON NULL,
+    UNIQUE (tenant_id, job_id, version)
+) ENGINE=InnoDB;
+"""
+
+IMPORT_CONTROL_SNAPSHOTS_DDL = """
+CREATE TABLE IF NOT EXISTS import_control_snapshots (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    job_id BIGINT NOT NULL, batch_id BIGINT NULL,
+    snapshot_kind VARCHAR(24) NOT NULL, version INT NOT NULL,
+    computed_at DATETIME(6) NOT NULL,
+    basis JSON NULL, amounts JSON NULL,
+    snapshot_hash CHAR(64) NOT NULL,
+    UNIQUE (tenant_id, job_id, snapshot_kind, version),
+    CONSTRAINT ck_ics_kind
+        CHECK (snapshot_kind IN ('DECLARED','VALIDATED','POSTED'))
+) ENGINE=InnoDB;
+"""
+
+IMPORT_RECONCILIATION_REPORTS_DDL = """
+CREATE TABLE IF NOT EXISTS import_reconciliation_reports (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT,
+    UNIQUE (tenant_id, id),
+    job_id BIGINT NOT NULL, batch_id BIGINT NULL,
+    version INT NOT NULL,
+    fact_version JSON NULL, fact_version_hash CHAR(64) NOT NULL,
+    report_hash CHAR(64) NOT NULL, report_file_id BIGINT NULL,
+    result JSON NULL, confirmed_by INT NULL,
+    confirmed_at DATETIME(6) NULL,
+    UNIQUE (tenant_id, job_id, version)
+) ENGINE=InnoDB;
+"""
+
+G106_B5_CUSTOM_DDLS = (
+    IMPORT_DRY_RUN_REPORTS_DDL, IMPORT_CONTROL_SNAPSHOTS_DDL,
+    IMPORT_RECONCILIATION_REPORTS_DDL,
+)
+
+G106_B5_REVOCATION_TABLES = (
+    "buildings", "units", "parties", "management_contracts", "leases",
+)
+
+G106_B5_COLUMN_SPECS = (
+    ("import_staging_rows", "disposition_by", "int", "YES"),
+    ("import_staging_rows", "disposition_at", "datetime(6)", "YES"),
+    ("import_staging_rows", "disposition_note", "text", "YES"),
+    ("import_staging_rows", "disposition_target_codes", "json", "YES"),
+    ("import_dry_run_reports", "job_id", "bigint", "NO"),
+    ("import_dry_run_reports", "version", "int", "NO"),
+    ("import_dry_run_reports", "report_hash", "char(64)", "NO"),
+    ("import_dry_run_reports", "report_file_id", "bigint", "YES"),
+    ("import_dry_run_reports", "summary", "json", "YES"),
+    ("import_control_snapshots", "job_id", "bigint", "NO"),
+    ("import_control_snapshots", "batch_id", "bigint", "YES"),
+    ("import_control_snapshots", "snapshot_kind", "varchar(24)", "NO"),
+    ("import_control_snapshots", "version", "int", "NO"),
+    ("import_control_snapshots", "computed_at", "datetime(6)", "NO"),
+    ("import_control_snapshots", "basis", "json", "YES"),
+    ("import_control_snapshots", "amounts", "json", "YES"),
+    ("import_control_snapshots", "snapshot_hash", "char(64)", "NO"),
+    ("procedure_completion_records", "procedure_kind",
+     "varchar(32)", "NO"),
+    ("procedure_completion_records", "target_ref", "varchar(191)",
+     "NO"),
+    ("procedure_completion_records", "job_id", "bigint", "YES"),
+    ("procedure_completion_records", "batch_id", "bigint", "YES"),
+    ("procedure_completion_records", "performed_by", "int", "YES"),
+    ("procedure_completion_records", "completed_at",
+     "datetime(6)", "NO"),
+    ("procedure_completion_records", "prerequisite_result",
+     "json", "YES"),
+    ("import_reconciliation_reports", "job_id", "bigint", "NO"),
+    ("import_reconciliation_reports", "batch_id", "bigint", "YES"),
+    ("import_reconciliation_reports", "version", "int", "NO"),
+    ("import_reconciliation_reports", "fact_version", "json", "YES"),
+    ("import_reconciliation_reports", "fact_version_hash",
+     "char(64)", "NO"),
+    ("import_reconciliation_reports", "report_hash", "char(64)",
+     "NO"),
+    ("import_reconciliation_reports", "report_file_id", "bigint",
+     "YES"),
+    ("import_reconciliation_reports", "result", "json", "YES"),
+    ("import_reconciliation_reports", "confirmed_by", "int", "YES"),
+    ("import_reconciliation_reports", "confirmed_at",
+     "datetime(6)", "YES"),
+) + tuple(
+    (table, column, col_type, "YES")
+    for table in G106_B5_REVOCATION_TABLES
+    for column, col_type in (
+        ("registration_revoked_at", "datetime(6)"),
+        ("registration_revoked_by", "int"),
+        ("registration_revoked_reason", "varchar(255)")))
+
+G106_B5_UNIQUES = (
+    ("import_dry_run_reports", ("tenant_id", "job_id", "version")),
+    ("import_control_snapshots",
+     ("tenant_id", "job_id", "snapshot_kind", "version")),
+    ("import_reconciliation_reports",
+     ("tenant_id", "job_id", "version")),
+)
+
+G106_B5_NAMED_CHECKS = (
+    ("import_control_snapshots", "ck_ics_kind"),
+    ("procedure_completion_records", "ck_pcr_kind"),
+)
+
+
+
+# ---- G1-06 B6 (spec section 11) migration v32 objects -----------------
+# Module A owns this migration for the whole batch (build brief
+# section 3.1): five new tables plus the three takeover watermark
+# columns on migration_batches (used by module B). Purely additive,
+# guarded; the generated-column partial-uniqueness pattern follows the
+# opening_allocations precedent.
+
+G106_B6_NEW_TABLES = (
+    "operation_cases", "parallel_runs", "parallel_run_decisions",
+    "parallel_run_results", "takeover_absorbed_identities",
+)
+
+OPERATION_CASES_DDL = """
+CREATE TABLE IF NOT EXISTS operation_cases (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    case_code VARCHAR(32) NOT NULL,
+    case_type VARCHAR(32) NOT NULL,
+    ref_object_type VARCHAR(64) NOT NULL,
+    ref_object_id BIGINT NOT NULL,
+    owner_user_id INT NOT NULL,
+    due_date DATE NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+    closure_basis TEXT NULL,
+    go_live_impact VARCHAR(16) NOT NULL,
+    customer_confirmation JSON NULL,
+    UNIQUE (tenant_id, case_code),
+    CONSTRAINT ck_oc_status CHECK
+        (status IN ('OPEN', 'IN_PROGRESS', 'RESOLVED', 'ESCALATED')),
+    CONSTRAINT ck_oc_impact CHECK
+        (go_live_impact IN ('BLOCKING', 'NON_BLOCKING')),
+    CONSTRAINT ck_oc_type CHECK
+        (case_type IN ('UNRESOLVED_FOLLOWUP', 'REVERSAL_BLOCKED',
+                       'POST_UNKNOWN', 'QUALIFICATION_SUSPENDED',
+                       'ANCHOR_FAILURE', 'MIGRATION_OBLIGATION', 'OTHER'))
+) ENGINE=InnoDB;
+"""
+
+PARALLEL_RUNS_DDL = """
+CREATE TABLE IF NOT EXISTS parallel_runs (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    plan_id BIGINT NOT NULL,
+    target_month VARCHAR(7) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'PLANNED',
+    comparison_summary JSON NULL,
+    diff_items JSON NULL,
+    decision VARCHAR(16) NULL,
+    decided_by INT NULL,
+    decided_at DATETIME(6) NULL,
+    cutover_effective_date DATE NULL,
+    holds_execution_right TINYINT NOT NULL DEFAULT 0,
+    exec_right_key VARCHAR(64) GENERATED ALWAYS AS
+        (CASE WHEN holds_execution_right=1
+              THEN CONCAT(tenant_id, ':', plan_id) END) STORED,
+    UNIQUE (exec_right_key),
+    CONSTRAINT ck_pr_status CHECK
+        (status IN ('PLANNED', 'RUNNING', 'COMPARED', 'DECIDED'))
+) ENGINE=InnoDB;
+"""
+
+PARALLEL_RUN_DECISIONS_DDL = """
+CREATE TABLE IF NOT EXISTS parallel_run_decisions (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT,
+    parallel_run_id BIGINT NOT NULL,
+    decision VARCHAR(16) NOT NULL,
+    decided_by INT NOT NULL,
+    decided_at DATETIME(6) NOT NULL,
+    effective_date DATE NULL,
+    boundary_value DATETIME(6) NULL,
+    reconciliation_hash VARCHAR(64) NULL,
+    qualification_snapshot JSON NULL,
+    comparison_ref JSON NULL,
+    note TEXT NULL
+) ENGINE=InnoDB;
+"""
+
+PARALLEL_RUN_RESULTS_DDL = """
+CREATE TABLE IF NOT EXISTS parallel_run_results (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT,
+    parallel_run_id BIGINT NOT NULL,
+    target_month VARCHAR(7) NOT NULL,
+    calc_kind VARCHAR(32) NOT NULL,
+    input_snapshot_ref JSON NULL,
+    result_json JSON NOT NULL
+) ENGINE=InnoDB;
+"""
+
+TAKEOVER_ABSORBED_IDENTITIES_DDL = """
+CREATE TABLE IF NOT EXISTS takeover_absorbed_identities (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    batch_id BIGINT NOT NULL,
+    identity_kind VARCHAR(24) NOT NULL,
+    identity_key VARCHAR(191) NOT NULL,
+    source_ref VARCHAR(191) NULL,
+    absorbed_amount BIGINT NOT NULL DEFAULT 0,
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    active_key VARCHAR(255) GENERATED ALWAYS AS
+        (CASE WHEN status='ACTIVE'
+              THEN CONCAT(tenant_id, ':', identity_kind, ':',
+                          identity_key) END) STORED,
+    UNIQUE (active_key),
+    CONSTRAINT ck_tai_status CHECK (status IN ('ACTIVE', 'RELEASED', 'HELD'))
+) ENGINE=InnoDB;
+"""
+
+G106_B6_CUSTOM_DDLS = (
+    OPERATION_CASES_DDL, PARALLEL_RUNS_DDL, PARALLEL_RUN_DECISIONS_DDL,
+    PARALLEL_RUN_RESULTS_DDL, TAKEOVER_ABSORBED_IDENTITIES_DDL,
+)
+
+G106_B6_COLUMN_SPECS = (
+    ("operation_cases", "case_code", "varchar(32)", "NO"),
+    ("operation_cases", "case_type", "varchar(32)", "NO"),
+    ("operation_cases", "ref_object_type", "varchar(64)", "NO"),
+    ("operation_cases", "ref_object_id", "bigint", "NO"),
+    ("operation_cases", "owner_user_id", "int", "NO"),
+    ("operation_cases", "due_date", "date", "YES"),
+    ("operation_cases", "status", "varchar(16)", "NO"),
+    ("operation_cases", "closure_basis", "text", "YES"),
+    ("operation_cases", "go_live_impact", "varchar(16)", "NO"),
+    ("operation_cases", "customer_confirmation", "json", "YES"),
+    ("parallel_runs", "plan_id", "bigint", "NO"),
+    ("parallel_runs", "target_month", "varchar(7)", "NO"),
+    ("parallel_runs", "status", "varchar(16)", "NO"),
+    ("parallel_runs", "comparison_summary", "json", "YES"),
+    ("parallel_runs", "diff_items", "json", "YES"),
+    ("parallel_runs", "decision", "varchar(16)", "YES"),
+    ("parallel_runs", "decided_by", "int", "YES"),
+    ("parallel_runs", "decided_at", "datetime(6)", "YES"),
+    ("parallel_runs", "cutover_effective_date", "date", "YES"),
+    ("parallel_runs", "holds_execution_right", "tinyint", "NO"),
+    ("parallel_runs", "exec_right_key", "varchar(64)", "YES"),
+    ("parallel_run_decisions", "parallel_run_id", "bigint", "NO"),
+    ("parallel_run_decisions", "decision", "varchar(16)", "NO"),
+    ("parallel_run_decisions", "decided_by", "int", "NO"),
+    ("parallel_run_decisions", "decided_at", "datetime(6)", "NO"),
+    ("parallel_run_decisions", "effective_date", "date", "YES"),
+    ("parallel_run_decisions", "boundary_value", "datetime(6)", "YES"),
+    ("parallel_run_decisions", "reconciliation_hash", "varchar(64)",
+     "YES"),
+    ("parallel_run_decisions", "qualification_snapshot", "json", "YES"),
+    ("parallel_run_decisions", "comparison_ref", "json", "YES"),
+    ("parallel_run_decisions", "note", "text", "YES"),
+    ("parallel_run_results", "parallel_run_id", "bigint", "NO"),
+    ("parallel_run_results", "target_month", "varchar(7)", "NO"),
+    ("parallel_run_results", "calc_kind", "varchar(32)", "NO"),
+    ("parallel_run_results", "input_snapshot_ref", "json", "YES"),
+    ("parallel_run_results", "result_json", "json", "NO"),
+    ("takeover_absorbed_identities", "batch_id", "bigint", "NO"),
+    ("takeover_absorbed_identities", "identity_kind", "varchar(24)",
+     "NO"),
+    ("takeover_absorbed_identities", "identity_key", "varchar(191)",
+     "NO"),
+    ("takeover_absorbed_identities", "source_ref", "varchar(191)",
+     "YES"),
+    ("takeover_absorbed_identities", "absorbed_amount", "bigint", "NO"),
+    ("takeover_absorbed_identities", "status", "varchar(16)", "NO"),
+    ("takeover_absorbed_identities", "active_key", "varchar(255)",
+     "YES"),
+    ("migration_batches", "takeover_boundary_at", "datetime(6)", "YES"),
+    ("migration_batches", "takeover_identity_digest", "varchar(64)",
+     "YES"),
+    ("migration_batches", "takeover_absorbed_total", "bigint", "YES"),
+)
+
+G106_B6_UNIQUES = (
+    ("operation_cases", ("tenant_id", "case_code")),
+    ("parallel_runs", ("exec_right_key",)),
+    ("takeover_absorbed_identities", ("active_key",)),
+)
+
+G106_B6_NAMED_CHECKS = (
+    ("operation_cases", "ck_oc_status"),
+    ("operation_cases", "ck_oc_impact"),
+    ("operation_cases", "ck_oc_type"),
+    ("parallel_runs", "ck_pr_status"),
+    ("takeover_absorbed_identities", "ck_tai_status"),
+)
+
+
+def add_g106_b6_schema(db):
+    """G1-06 B6 migration v32 (module A ownership, build brief
+    section 3.1): operation_cases (spec 11.4), the parallel-run tables
+    (spec 11.3, module B surface), the absorbed-identity registry
+    (B6-C-7) and the takeover watermark columns on migration_batches
+    (module B). Additive only, guarded, no backfill."""
+    for ddl in G106_B6_CUSTOM_DDLS:
+        db.execute(ddl)
+    for column, definition in (
+        ("takeover_boundary_at", "takeover_boundary_at DATETIME(6) NULL"),
+        ("takeover_identity_digest",
+         "takeover_identity_digest VARCHAR(64) NULL"),
+        ("takeover_absorbed_total",
+         "takeover_absorbed_total BIGINT NULL"),
+    ):
+        _g102_add_column(db, "migration_batches", column, definition)
+
+
+def verify_g106_b6_schema(db):
+    """Startup gate for the G1-06 B6 v32 objects."""
+    prefix = "G1-06 B6 migration v32 blocked: "
+    missing = []
+    for table in G106_B6_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B6_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B6_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B6_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+# ---- G1-06 B7 (spec section 12) migration v33 objects ----------------
+# Module A owns this migration for the whole batch (build brief
+# section 3.1): account_mapping_rules (12.3), journal_lines (12.2),
+# journal_export_batches (12.4) and opening_accounting_scopes
+# (12.5 / 21.3 M-120). Purely additive, guarded.
+
+G106_B7_NEW_TABLES = (
+    "account_mapping_rules", "journal_lines", "journal_export_batches",
+    "opening_accounting_scopes",
+)
+
+ACCOUNT_MAPPING_RULES_DDL = """
+CREATE TABLE IF NOT EXISTS account_mapping_rules (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT NOT NULL, updated_by INT,
+    rule_code VARCHAR(32) NOT NULL,
+    version INT NOT NULL DEFAULT 1,
+    source_kind VARCHAR(32) NOT NULL,
+    fund_category VARCHAR(32) NULL,
+    applies_to_all_fund_categories TINYINT NOT NULL DEFAULT 0,
+    debit_account_code VARCHAR(16) NOT NULL,
+    debit_account_name VARCHAR(120) NOT NULL,
+    debit_sub_name VARCHAR(120) NULL,
+    credit_account_code VARCHAR(16) NOT NULL,
+    credit_account_name VARCHAR(120) NOT NULL,
+    credit_sub_name VARCHAR(120) NULL,
+    tax_category VARCHAR(32) NULL,
+    debit_tax_category VARCHAR(32) NULL,
+    credit_tax_category VARCHAR(32) NULL,
+    summary_template VARCHAR(200) NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    effective_from DATE NOT NULL,
+    effective_to DATE NULL,
+    UNIQUE (tenant_id, rule_code, version),
+    CONSTRAINT ck_amr_status CHECK (status IN ('ACTIVE', 'INACTIVE'))
+) ENGINE=InnoDB;
+"""
+
+JOURNAL_LINES_DDL = """
+CREATE TABLE IF NOT EXISTS journal_lines (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT NOT NULL,
+    canonical_fact_key VARCHAR(191) NOT NULL,
+    fact_key VARCHAR(191) NOT NULL,
+    source_entity VARCHAR(64) NOT NULL,
+    source_id BIGINT NOT NULL,
+    presentation_kind VARCHAR(32) NOT NULL,
+    source_kind VARCHAR(32) NOT NULL,
+    correction_seq INT NOT NULL DEFAULT 0,
+    correction_event_key VARCHAR(191) NULL,
+    rule_id BIGINT NOT NULL,
+    rule_version INT NOT NULL,
+    journal_date DATE NOT NULL,
+    debit_account_code VARCHAR(16) NOT NULL,
+    debit_account_name VARCHAR(120) NOT NULL,
+    debit_sub_name VARCHAR(120) NULL,
+    debit_tax_category VARCHAR(32) NULL,
+    debit_tax_amount BIGINT NULL,
+    credit_account_code VARCHAR(16) NOT NULL,
+    credit_account_name VARCHAR(120) NOT NULL,
+    credit_sub_name VARCHAR(120) NULL,
+    credit_tax_category VARCHAR(32) NULL,
+    credit_tax_amount BIGINT NULL,
+    amount BIGINT NOT NULL,
+    summary VARCHAR(200) NULL,
+    export_batch_id BIGINT NULL,
+    reversal_of_line_id BIGINT NULL,
+    UNIQUE (tenant_id, canonical_fact_key),
+    UNIQUE (tenant_id, fact_key, correction_event_key),
+    KEY idx_jl_batch (tenant_id, export_batch_id),
+    KEY idx_jl_kind_date (tenant_id, source_kind, journal_date)
+) ENGINE=InnoDB;
+"""
+
+JOURNAL_EXPORT_BATCHES_DDL = """
+CREATE TABLE IF NOT EXISTS journal_export_batches (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    created_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    created_by INT, updated_by INT, version INT NOT NULL DEFAULT 1,
+    batch_code VARCHAR(32) NOT NULL,
+    mode VARCHAR(16) NOT NULL DEFAULT 'NORMAL',
+    period_month VARCHAR(7) NULL,
+    format VARCHAR(16) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+    total_debit BIGINT NOT NULL DEFAULT 0,
+    total_credit BIGINT NOT NULL DEFAULT 0,
+    coverage_json JSON NULL,
+    exclusions_json JSON NULL,
+    file_id BIGINT NULL,
+    scope_identity VARCHAR(64) NULL,
+    generated_by INT NOT NULL,
+    confirmed_by INT NULL,
+    confirmed_at DATETIME(6) NULL,
+    UNIQUE (tenant_id, batch_code),
+    CONSTRAINT ck_jeb_status CHECK
+        (status IN ('DRAFT', 'CONFIRMED', 'EXPORTED', 'SUPERSEDED',
+                    'FAILED')),
+    CONSTRAINT ck_jeb_mode CHECK (mode IN ('NORMAL', 'OPENING'))
+) ENGINE=InnoDB;
+"""
+
+OPENING_ACCOUNTING_SCOPES_DDL = """
+CREATE TABLE IF NOT EXISTS opening_accounting_scopes (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id INT NOT NULL DEFAULT 1,
+    updated_at DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)),
+    updated_by INT NOT NULL,
+    scope_identity VARCHAR(64) NOT NULL,
+    object_key VARCHAR(191) NOT NULL,
+    entered_flag TINYINT NOT NULL DEFAULT 0,
+    evidence_file_id BIGINT NULL,
+    version INT NOT NULL DEFAULT 1,
+    UNIQUE (scope_identity, object_key)
+) ENGINE=InnoDB;
+"""
+
+G106_B7_CUSTOM_DDLS = (
+    ACCOUNT_MAPPING_RULES_DDL, JOURNAL_LINES_DDL,
+    JOURNAL_EXPORT_BATCHES_DDL, OPENING_ACCOUNTING_SCOPES_DDL,
+)
+
+G106_B7_COLUMN_SPECS = (
+    ("account_mapping_rules", "rule_code", "varchar(32)", "NO"),
+    ("account_mapping_rules", "version", "int", "NO"),
+    ("account_mapping_rules", "source_kind", "varchar(32)", "NO"),
+    ("account_mapping_rules", "fund_category", "varchar(32)", "YES"),
+    ("account_mapping_rules", "applies_to_all_fund_categories",
+     "tinyint", "NO"),
+    ("account_mapping_rules", "debit_account_code", "varchar(16)", "NO"),
+    ("account_mapping_rules", "debit_account_name", "varchar(120)", "NO"),
+    ("account_mapping_rules", "debit_sub_name", "varchar(120)", "YES"),
+    ("account_mapping_rules", "credit_account_code", "varchar(16)", "NO"),
+    ("account_mapping_rules", "credit_account_name", "varchar(120)",
+     "NO"),
+    ("account_mapping_rules", "credit_sub_name", "varchar(120)", "YES"),
+    ("account_mapping_rules", "tax_category", "varchar(32)", "YES"),
+    ("account_mapping_rules", "debit_tax_category", "varchar(32)", "YES"),
+    ("account_mapping_rules", "credit_tax_category", "varchar(32)",
+     "YES"),
+    ("account_mapping_rules", "summary_template", "varchar(200)", "YES"),
+    ("account_mapping_rules", "status", "varchar(16)", "NO"),
+    ("account_mapping_rules", "effective_from", "date", "NO"),
+    ("account_mapping_rules", "effective_to", "date", "YES"),
+    ("account_mapping_rules", "created_by", "int", "NO"),
+    ("journal_lines", "canonical_fact_key", "varchar(191)", "NO"),
+    ("journal_lines", "fact_key", "varchar(191)", "NO"),
+    ("journal_lines", "source_entity", "varchar(64)", "NO"),
+    ("journal_lines", "source_id", "bigint", "NO"),
+    ("journal_lines", "presentation_kind", "varchar(32)", "NO"),
+    ("journal_lines", "source_kind", "varchar(32)", "NO"),
+    ("journal_lines", "correction_seq", "int", "NO"),
+    ("journal_lines", "correction_event_key", "varchar(191)", "YES"),
+    ("journal_lines", "rule_id", "bigint", "NO"),
+    ("journal_lines", "rule_version", "int", "NO"),
+    ("journal_lines", "journal_date", "date", "NO"),
+    ("journal_lines", "debit_account_code", "varchar(16)", "NO"),
+    ("journal_lines", "debit_account_name", "varchar(120)", "NO"),
+    ("journal_lines", "debit_sub_name", "varchar(120)", "YES"),
+    ("journal_lines", "debit_tax_category", "varchar(32)", "YES"),
+    ("journal_lines", "debit_tax_amount", "bigint", "YES"),
+    ("journal_lines", "credit_account_code", "varchar(16)", "NO"),
+    ("journal_lines", "credit_account_name", "varchar(120)", "NO"),
+    ("journal_lines", "credit_sub_name", "varchar(120)", "YES"),
+    ("journal_lines", "credit_tax_category", "varchar(32)", "YES"),
+    ("journal_lines", "credit_tax_amount", "bigint", "YES"),
+    ("journal_lines", "amount", "bigint", "NO"),
+    ("journal_lines", "summary", "varchar(200)", "YES"),
+    ("journal_lines", "export_batch_id", "bigint", "YES"),
+    ("journal_lines", "reversal_of_line_id", "bigint", "YES"),
+    ("journal_lines", "created_by", "int", "NO"),
+    ("journal_export_batches", "batch_code", "varchar(32)", "NO"),
+    ("journal_export_batches", "mode", "varchar(16)", "NO"),
+    ("journal_export_batches", "period_month", "varchar(7)", "YES"),
+    ("journal_export_batches", "format", "varchar(16)", "NO"),
+    ("journal_export_batches", "status", "varchar(16)", "NO"),
+    ("journal_export_batches", "total_debit", "bigint", "NO"),
+    ("journal_export_batches", "total_credit", "bigint", "NO"),
+    ("journal_export_batches", "coverage_json", "json", "YES"),
+    ("journal_export_batches", "exclusions_json", "json", "YES"),
+    ("journal_export_batches", "file_id", "bigint", "YES"),
+    ("journal_export_batches", "scope_identity", "varchar(64)", "YES"),
+    ("journal_export_batches", "generated_by", "int", "NO"),
+    ("journal_export_batches", "confirmed_by", "int", "YES"),
+    ("journal_export_batches", "confirmed_at", "datetime(6)", "YES"),
+    ("opening_accounting_scopes", "tenant_id", "int", "NO"),
+    ("opening_accounting_scopes", "scope_identity", "varchar(64)", "NO"),
+    ("opening_accounting_scopes", "object_key", "varchar(191)", "NO"),
+    ("opening_accounting_scopes", "entered_flag", "tinyint", "NO"),
+    ("opening_accounting_scopes", "evidence_file_id", "bigint", "YES"),
+    ("opening_accounting_scopes", "version", "int", "NO"),
+    ("opening_accounting_scopes", "updated_by", "int", "NO"),
+    ("opening_accounting_scopes", "updated_at", "datetime(6)", "NO"),
+)
+
+G106_B7_UNIQUES = (
+    ("account_mapping_rules", ("tenant_id", "rule_code", "version")),
+    ("journal_lines", ("tenant_id", "canonical_fact_key")),
+    ("journal_lines", ("tenant_id", "fact_key", "correction_event_key")),
+    ("journal_export_batches", ("tenant_id", "batch_code")),
+    ("opening_accounting_scopes", ("scope_identity", "object_key")),
+)
+
+G106_B7_NAMED_CHECKS = (
+    ("account_mapping_rules", "ck_amr_status"),
+    ("journal_export_batches", "ck_jeb_status"),
+    ("journal_export_batches", "ck_jeb_mode"),
+)
+
+
+def add_g106_b7_schema(db):
+    """G1-06 B7 migration v33 (module A ownership, build brief
+    section 3.1): the four section 12 tables. Additive only, guarded,
+    no backfill."""
+    for ddl in G106_B7_CUSTOM_DDLS:
+        db.execute(ddl)
+
+
+def verify_g106_b7_schema(db):
+    """Startup gate for the G1-06 B7 v33 objects."""
+    prefix = "G1-06 B7 migration v33 blocked: "
+    missing = []
+    for table in G106_B7_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B7_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B7_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B7_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    return True
+
+
+
+
+# ---- G1-06 B8 (spec section 14) migration v34 objects ----------------
+# Module A owns this migration for the whole batch (build brief
+# section 3): portal_enablement (14, with the B8-C-2 row-kind form:
+# ENABLEMENT / INVITATION / BINDING rows in one table),
+# data_classification_registry (15.1), export_packages (15.3),
+# support_tickets / support_ticket_replies (16.2), incident_notices
+# (16.3), audit_anchors / anchor_triggers (17). Purely additive,
+# guarded. The DDL below is the build brief section 3 canonical text.
+
+G106_B8_NEW_TABLES = (
+    "portal_enablement", "data_classification_registry",
+    "export_packages", "support_tickets", "support_ticket_replies",
+    "incident_notices", "audit_anchors", "anchor_triggers",
+)
+
+PORTAL_ENABLEMENT_DDL = """
+CREATE TABLE IF NOT EXISTS portal_enablement (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  row_kind VARCHAR(24) NOT NULL,
+  enablement_key INT NULL,
+  decision VARCHAR(16) NULL,
+  decided_by INT NULL,
+  decided_at DATETIME NULL,
+  checklist JSON NULL,
+  evidence_file_id INT NULL,
+  premise_digests JSON NULL,
+  suspension_reason VARCHAR(300) NULL,
+  party_id INT NULL,
+  contract_id INT NULL,
+  credential_hash CHAR(64) NULL,
+  invitation_status VARCHAR(16) NULL,
+  issued_by INT NULL,
+  issued_at DATETIME NULL,
+  expires_at DATETIME NULL,
+  previous_invitation_id BIGINT NULL,
+  active_key VARCHAR(80) NULL,
+  bound_user_id INT NULL,
+  invitation_id BIGINT NULL,
+  binding_status VARCHAR(16) NULL,
+  bound_at DATETIME NULL,
+  version INT NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_portal_enablement_row (enablement_key),
+  UNIQUE KEY uq_portal_invitation_active (tenant_id, party_id, active_key),
+  INDEX idx_portal_party (tenant_id, party_id, row_kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+DATA_CLASSIFICATION_REGISTRY_DDL = """
+CREATE TABLE IF NOT EXISTS data_classification_registry (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  table_name VARCHAR(120) NOT NULL,
+  classification VARCHAR(24) NOT NULL,
+  excluded_fields JSON NULL,
+  basis VARCHAR(500) NOT NULL,
+  registered_by INT NOT NULL,
+  approved_by INT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+  version INT NOT NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_classification_version (tenant_id, table_name, version),
+  INDEX idx_classification_table (tenant_id, table_name, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+EXPORT_PACKAGES_DDL = """
+CREATE TABLE IF NOT EXISTS export_packages (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  package_code VARCHAR(32) NOT NULL,
+  requested_by INT NOT NULL,
+  approved_by INT NULL,
+  reason VARCHAR(500) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'REQUESTED',
+  designated_downloader_id INT NULL,
+  manifest_file_id INT NULL,
+  archive_file_id INT NULL,
+  snapshot_at DATETIME NULL,
+  pinned_file_ids JSON NULL,
+  expires_at DATETIME NULL,
+  delivered_by INT NULL,
+  delivered_at DATETIME NULL,
+  execution_key VARCHAR(200) NULL,
+  version INT NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_export_package_code (tenant_id, package_code),
+  INDEX idx_export_status (tenant_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+SUPPORT_TICKETS_DDL = """
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  ticket_code VARCHAR(32) NOT NULL,
+  category VARCHAR(24) NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  body TEXT NOT NULL,
+  related_refs JSON NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+  assignee INT NULL,
+  customer_visibility VARCHAR(16) NOT NULL DEFAULT 'ALL',
+  internal_note TEXT NULL,
+  created_by INT NOT NULL,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_ticket_code (tenant_id, ticket_code),
+  INDEX idx_ticket_status (tenant_id, status, assignee)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+SUPPORT_TICKET_REPLIES_DDL = """
+CREATE TABLE IF NOT EXISTS support_ticket_replies (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  ticket_id BIGINT NOT NULL,
+  speaker_user_id INT NOT NULL,
+  speaker_role VARCHAR(40) NOT NULL,
+  body TEXT NOT NULL,
+  attachment_file_id INT NULL,
+  created_at DATETIME NOT NULL,
+  INDEX idx_reply_ticket (ticket_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+INCIDENT_NOTICES_DDL = """
+CREATE TABLE IF NOT EXISTS incident_notices (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  notice_key VARCHAR(64) NOT NULL,
+  title VARCHAR(200) NOT NULL,
+  body TEXT NOT NULL,
+  severity VARCHAR(16) NOT NULL,
+  status VARCHAR(16) NOT NULL,
+  effective_from DATETIME NULL,
+  effective_to DATETIME NULL,
+  visible_scope VARCHAR(24) NOT NULL,
+  visible_tenants JSON NULL,
+  source VARCHAR(16) NOT NULL,
+  signature VARCHAR(512) NULL,
+  supersedes_id BIGINT NULL,
+  created_by INT NULL,
+  created_at DATETIME NOT NULL,
+  INDEX idx_notice_key (tenant_id, notice_key, id),
+  INDEX idx_notice_display (tenant_id, source, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+AUDIT_ANCHORS_DDL = """
+CREATE TABLE IF NOT EXISTS audit_anchors (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  chain_id VARCHAR(120) NOT NULL,
+  anchor_request_id VARCHAR(120) NOT NULL,
+  last_event_seq BIGINT NOT NULL,
+  chain_head_hash CHAR(64) NOT NULL,
+  snapshot_at DATETIME NOT NULL,
+  anchored_at DATETIME NULL,
+  environment_id VARCHAR(120) NOT NULL,
+  anchor_storage_ref VARCHAR(300) NULL,
+  trigger_kind VARCHAR(24) NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+  failure_reason TEXT NULL,
+  attempt_no INT NOT NULL DEFAULT 1,
+  next_retry_at DATETIME NULL,
+  channel VARCHAR(64) NOT NULL DEFAULT 'main',
+  version INT NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE KEY uq_anchor_request (tenant_id, anchor_request_id),
+  INDEX idx_anchor_chain (tenant_id, chain_id, last_event_seq)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+ANCHOR_TRIGGERS_DDL = """
+CREATE TABLE IF NOT EXISTS anchor_triggers (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id INT NOT NULL,
+  trigger_kind VARCHAR(24) NOT NULL,
+  target_ref VARCHAR(300) NULL,
+  idempotency_key VARCHAR(200) NOT NULL,
+  process_status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+  result_summary JSON NULL,
+  created_at DATETIME NOT NULL,
+  processed_at DATETIME NULL,
+  UNIQUE KEY uq_anchor_trigger_key (tenant_id, idempotency_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+G106_B8_CUSTOM_DDLS = (
+    PORTAL_ENABLEMENT_DDL, DATA_CLASSIFICATION_REGISTRY_DDL,
+    EXPORT_PACKAGES_DDL, SUPPORT_TICKETS_DDL, SUPPORT_TICKET_REPLIES_DDL,
+    INCIDENT_NOTICES_DDL, AUDIT_ANCHORS_DDL, ANCHOR_TRIGGERS_DDL,
+)
+
+G106_B8_COLUMN_SPECS = (
+    ("portal_enablement", "tenant_id", "int", "NO"),
+    ("portal_enablement", "row_kind", "varchar(24)", "NO"),
+    ("portal_enablement", "enablement_key", "int", "YES"),
+    ("portal_enablement", "decision", "varchar(16)", "YES"),
+    ("portal_enablement", "decided_by", "int", "YES"),
+    ("portal_enablement", "decided_at", "datetime", "YES"),
+    ("portal_enablement", "checklist", "json", "YES"),
+    ("portal_enablement", "evidence_file_id", "int", "YES"),
+    ("portal_enablement", "premise_digests", "json", "YES"),
+    ("portal_enablement", "suspension_reason", "varchar(300)", "YES"),
+    ("portal_enablement", "party_id", "int", "YES"),
+    ("portal_enablement", "contract_id", "int", "YES"),
+    ("portal_enablement", "credential_hash", "char(64)", "YES"),
+    ("portal_enablement", "invitation_status", "varchar(16)", "YES"),
+    ("portal_enablement", "issued_by", "int", "YES"),
+    ("portal_enablement", "issued_at", "datetime", "YES"),
+    ("portal_enablement", "expires_at", "datetime", "YES"),
+    ("portal_enablement", "previous_invitation_id", "bigint", "YES"),
+    ("portal_enablement", "active_key", "varchar(80)", "YES"),
+    ("portal_enablement", "bound_user_id", "int", "YES"),
+    ("portal_enablement", "invitation_id", "bigint", "YES"),
+    ("portal_enablement", "binding_status", "varchar(16)", "YES"),
+    ("portal_enablement", "bound_at", "datetime", "YES"),
+    ("portal_enablement", "version", "int", "NO"),
+    ("portal_enablement", "created_at", "datetime", "NO"),
+    ("portal_enablement", "updated_at", "datetime", "NO"),
+    ("data_classification_registry", "tenant_id", "int", "NO"),
+    ("data_classification_registry", "table_name", "varchar(120)", "NO"),
+    ("data_classification_registry", "classification", "varchar(24)",
+     "NO"),
+    ("data_classification_registry", "excluded_fields", "json", "YES"),
+    ("data_classification_registry", "basis", "varchar(500)", "NO"),
+    ("data_classification_registry", "registered_by", "int", "NO"),
+    ("data_classification_registry", "approved_by", "int", "YES"),
+    ("data_classification_registry", "status", "varchar(20)", "NO"),
+    ("data_classification_registry", "version", "int", "NO"),
+    ("data_classification_registry", "created_at", "datetime", "NO"),
+    ("data_classification_registry", "updated_at", "datetime", "NO"),
+    ("export_packages", "tenant_id", "int", "NO"),
+    ("export_packages", "package_code", "varchar(32)", "NO"),
+    ("export_packages", "requested_by", "int", "NO"),
+    ("export_packages", "approved_by", "int", "YES"),
+    ("export_packages", "reason", "varchar(500)", "NO"),
+    ("export_packages", "status", "varchar(16)", "NO"),
+    ("export_packages", "designated_downloader_id", "int", "YES"),
+    ("export_packages", "manifest_file_id", "int", "YES"),
+    ("export_packages", "archive_file_id", "int", "YES"),
+    ("export_packages", "snapshot_at", "datetime", "YES"),
+    ("export_packages", "pinned_file_ids", "json", "YES"),
+    ("export_packages", "expires_at", "datetime", "YES"),
+    ("export_packages", "delivered_by", "int", "YES"),
+    ("export_packages", "delivered_at", "datetime", "YES"),
+    ("export_packages", "execution_key", "varchar(200)", "YES"),
+    ("export_packages", "version", "int", "NO"),
+    ("export_packages", "created_at", "datetime", "NO"),
+    ("export_packages", "updated_at", "datetime", "NO"),
+    ("support_tickets", "tenant_id", "int", "NO"),
+    ("support_tickets", "ticket_code", "varchar(32)", "NO"),
+    ("support_tickets", "category", "varchar(24)", "NO"),
+    ("support_tickets", "title", "varchar(200)", "NO"),
+    ("support_tickets", "body", "text", "NO"),
+    ("support_tickets", "related_refs", "json", "YES"),
+    ("support_tickets", "status", "varchar(16)", "NO"),
+    ("support_tickets", "assignee", "int", "YES"),
+    ("support_tickets", "customer_visibility", "varchar(16)", "NO"),
+    ("support_tickets", "internal_note", "text", "YES"),
+    ("support_tickets", "created_by", "int", "NO"),
+    ("support_tickets", "created_at", "datetime", "NO"),
+    ("support_tickets", "updated_at", "datetime", "NO"),
+    ("support_ticket_replies", "tenant_id", "int", "NO"),
+    ("support_ticket_replies", "ticket_id", "bigint", "NO"),
+    ("support_ticket_replies", "speaker_user_id", "int", "NO"),
+    ("support_ticket_replies", "speaker_role", "varchar(40)", "NO"),
+    ("support_ticket_replies", "body", "text", "NO"),
+    ("support_ticket_replies", "attachment_file_id", "int", "YES"),
+    ("support_ticket_replies", "created_at", "datetime", "NO"),
+    ("incident_notices", "tenant_id", "int", "NO"),
+    ("incident_notices", "notice_key", "varchar(64)", "NO"),
+    ("incident_notices", "title", "varchar(200)", "NO"),
+    ("incident_notices", "body", "text", "NO"),
+    ("incident_notices", "severity", "varchar(16)", "NO"),
+    ("incident_notices", "status", "varchar(16)", "NO"),
+    ("incident_notices", "effective_from", "datetime", "YES"),
+    ("incident_notices", "effective_to", "datetime", "YES"),
+    ("incident_notices", "visible_scope", "varchar(24)", "NO"),
+    ("incident_notices", "visible_tenants", "json", "YES"),
+    ("incident_notices", "source", "varchar(16)", "NO"),
+    ("incident_notices", "signature", "varchar(512)", "YES"),
+    ("incident_notices", "supersedes_id", "bigint", "YES"),
+    ("incident_notices", "created_by", "int", "YES"),
+    ("incident_notices", "created_at", "datetime", "NO"),
+    ("audit_anchors", "tenant_id", "int", "NO"),
+    ("audit_anchors", "chain_id", "varchar(120)", "NO"),
+    ("audit_anchors", "anchor_request_id", "varchar(120)", "NO"),
+    ("audit_anchors", "last_event_seq", "bigint", "NO"),
+    ("audit_anchors", "chain_head_hash", "char(64)", "NO"),
+    ("audit_anchors", "snapshot_at", "datetime", "NO"),
+    ("audit_anchors", "anchored_at", "datetime", "YES"),
+    ("audit_anchors", "environment_id", "varchar(120)", "NO"),
+    ("audit_anchors", "anchor_storage_ref", "varchar(300)", "YES"),
+    ("audit_anchors", "trigger_kind", "varchar(24)", "NO"),
+    ("audit_anchors", "status", "varchar(20)", "NO"),
+    ("audit_anchors", "failure_reason", "text", "YES"),
+    ("audit_anchors", "attempt_no", "int", "NO"),
+    ("audit_anchors", "next_retry_at", "datetime", "YES"),
+    ("audit_anchors", "channel", "varchar(64)", "NO"),
+    ("audit_anchors", "version", "int", "NO"),
+    ("audit_anchors", "created_at", "datetime", "NO"),
+    ("audit_anchors", "updated_at", "datetime", "NO"),
+    ("anchor_triggers", "tenant_id", "int", "NO"),
+    ("anchor_triggers", "trigger_kind", "varchar(24)", "NO"),
+    ("anchor_triggers", "target_ref", "varchar(300)", "YES"),
+    ("anchor_triggers", "idempotency_key", "varchar(200)", "NO"),
+    ("anchor_triggers", "process_status", "varchar(16)", "NO"),
+    ("anchor_triggers", "result_summary", "json", "YES"),
+    ("anchor_triggers", "created_at", "datetime", "NO"),
+    ("anchor_triggers", "processed_at", "datetime", "YES"),
+)
+
+G106_B8_UNIQUES = (
+    ("portal_enablement", ("enablement_key",)),
+    ("portal_enablement", ("tenant_id", "party_id", "active_key")),
+    ("data_classification_registry",
+     ("tenant_id", "table_name", "version")),
+    ("export_packages", ("tenant_id", "package_code")),
+    ("support_tickets", ("tenant_id", "ticket_code")),
+    ("audit_anchors", ("tenant_id", "anchor_request_id")),
+    ("anchor_triggers", ("tenant_id", "idempotency_key")),
+)
+
+G106_B8_INDEXES = (
+    ("portal_enablement", "idx_portal_party"),
+    ("data_classification_registry", "idx_classification_table"),
+    ("export_packages", "idx_export_status"),
+    ("support_tickets", "idx_ticket_status"),
+    ("support_ticket_replies", "idx_reply_ticket"),
+    ("incident_notices", "idx_notice_key"),
+    ("incident_notices", "idx_notice_display"),
+    ("audit_anchors", "idx_anchor_chain"),
+)
+
+
+def add_g106_b8_schema(db):
+    """G1-06 B8 migration v34 (module A ownership, build brief
+    section 3): the eight section 14-17 tables. Additive only,
+    guarded, no backfill."""
+    for ddl in G106_B8_CUSTOM_DDLS:
+        db.execute(ddl)
+
+
+def verify_g106_b8_schema(db):
+    """Startup gate for the G1-06 B8 v34 objects."""
+    prefix = "G1-06 B8 migration v34 blocked: "
+    missing = []
+    for table in G106_B8_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B8_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B8_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, index_name in G106_B8_INDEXES:
+        if not _g102_index_exists(db, table, index_name):
+            raise RuntimeError(prefix + f"missing INDEX {index_name} "
+                               f"on {table}")
+    return True
+
+
+# ---- G1-06 B9 migration v35 -------------------------------------------
+# Purely additive: onboarding_plans.completion_report_file_id, the
+# section 21.2 FILE_ID reference for the onboarding completion report
+# (B9-C-10 partial activation; acceptance record 15.4). The type
+# follows the existing FILE_ID columns that reference stored_files
+# (file_links.file_id, migration_batch_items.evidence_file_id):
+# BIGINT, nullable, no backfill -- existing rows start NULL.
+
+G106_B9_COLUMN_SPECS = (
+    ("onboarding_plans", "completion_report_file_id", "bigint", "YES"),
+)
+
+
+def add_g106_b9_schema(db):
+    """G1-06 B9 migration v35: the completion_report_file_id column
+    on onboarding_plans (spec 21.2). Additive only, guarded."""
+    _g102_add_column(db, "onboarding_plans",
+                     "completion_report_file_id",
+                     "completion_report_file_id BIGINT NULL")
+
+
+def verify_g106_b9_schema(db):
+    """Startup gate for the G1-06 B9 v35 objects."""
+    prefix = "G1-06 B9 migration v35 blocked: "
+    for table, column, col_type, nullable in G106_B9_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    return True
+
+
+def add_g106_b5_schema(db):
+    """G1-06 B5 migration v31 (module A ownership, build brief
+    section 3): the disposition record columns on import_staging_rows
+    (pre-ruling C-5), the dry-run report metadata table (C-6), the
+    control-snapshot table (C-7), the procedure completion records
+    (C-2), the reconciliation report table (spec 10.3) and the
+    registration-revocation fields on the five master entity tables
+    (spec 9.5 / INV-L; the physical table names buildings / units /
+    parties / management_contracts / leases were confirmed against
+    TABLE_DEFINITIONS by module A's own survey -- road 3's survey
+    had not arrived when v31 was fixed, see the module A report).
+    Additive only, guarded, no backfill: existing rows start NULL."""
+    for ddl in G106_B5_CUSTOM_DDLS:
+        db.execute(ddl)
+    db.execute(_create_table(
+        "procedure_completion_records",
+        TABLE_DEFINITIONS["procedure_completion_records"]))
+    for column, definition in (
+        ("disposition_by", "disposition_by INT NULL"),
+        ("disposition_at", "disposition_at DATETIME(6) NULL"),
+        ("disposition_note", "disposition_note TEXT NULL"),
+        ("disposition_target_codes",
+         "disposition_target_codes JSON NULL"),
+    ):
+        _g102_add_column(db, "import_staging_rows", column, definition)
+    for table in G106_B5_REVOCATION_TABLES:
+        _g102_add_column(db, table, "registration_revoked_at",
+                         "registration_revoked_at DATETIME(6) NULL")
+        _g102_add_column(db, table, "registration_revoked_by",
+                         "registration_revoked_by INT NULL")
+        _g102_add_column(db, table, "registration_revoked_reason",
+                         "registration_revoked_reason VARCHAR(255) NULL")
+
+
+def verify_g106_b5_schema(db):
+    """Startup gate for the G1-06 B5 v31 objects (same discipline as
+    the B1-B4 gates)."""
+    prefix = "G1-06 B5 migration v31 blocked: "
+    missing = []
+    for table in G106_B5_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G106_B5_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G106_B5_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    for table, check_name in G106_B5_NAMED_CHECKS:
+        if not _g105_check_exists(db, table, check_name):
+            raise RuntimeError(prefix + f"missing CHECK {check_name} "
+                               f"on {table}")
+    if not _g102_index_exists(db, "procedure_completion_records",
+                              "idx_pcr_lookup"):
+        raise RuntimeError(prefix + "missing INDEX idx_pcr_lookup "
+                           "on procedure_completion_records")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -5544,7 +7350,16 @@ def ensure_rental_schema(db):
                              (23, add_g105_b4_schema),
                              (24, add_g105_b5_schema),
                              (25, add_g105_b6_schema),
-                             (26, add_g105_final_schema)):
+                             (26, add_g105_final_schema),
+                             (27, add_g106_b1_schema),
+                             (28, add_g106_b2_schema),
+                             (29, add_g106_b3_schema),
+                             (30, add_g106_b4_schema),
+                             (31, add_g106_b5_schema),
+                             (32, add_g106_b6_schema),
+                             (33, add_g106_b7_schema),
+                             (34, add_g106_b8_schema),
+                             (35, add_g106_b9_schema)):
         if version in applied:
             continue
         if migrate:
@@ -5582,6 +7397,15 @@ def ensure_rental_schema(db):
     verify_g105_b3_schema(db)
     verify_g105_b4_schema(db)
     verify_g105_final_schema(db)
+    verify_g106_b1_schema(db)
+    verify_g106_b2_schema(db)
+    verify_g106_b3_schema(db)
+    verify_g106_b4_schema(db)
+    verify_g106_b5_schema(db)
+    verify_g106_b6_schema(db)
+    verify_g106_b7_schema(db)
+    verify_g106_b8_schema(db)
+    verify_g106_b9_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
