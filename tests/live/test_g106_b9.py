@@ -2410,6 +2410,197 @@ check("d9_195_result_ok: registration of the actual bank result "
       f"st={d9_st} body={d9_bd}")
 
 # =====================================================================
+# 19-5b (G1-07 P2-1): result registration for batch-less (migration
+# F10) attempts -- the SUCCEEDED form, the executive qualification
+# path, and a mixed batch + batch-less import. On the pre-fix code
+# every import touching a batch_id NULL attempt died with a 500 in
+# the batch-state derivation (int(None)) and rolled the whole import
+# back; the frozen spec (19-5 / 7.5) requires registration of an
+# actual bank result to never be blocked.
+# =====================================================================
+d9_job_195b = mk_job("OPENING", OPENING_PLAN)
+upload(manager, d9_job_195b, "import.xlsx", make_xlsx({
+    "F1": [F1_H, f1(D9_ACCT_B, 100000)],
+    "F10": [F10_H, row(F10_H, **{
+        "精算キー": "STL-D92", "義務連番": 1, "帰属根拠キー": "BK-D92",
+        "未清償残額": 30000, "保管口座キー": D9_ACCT_B,
+        "実行主体": "旧管理会社", "試行日": "2026-11-20",
+        "銀行証拠参照": "EV-D92", "出金証拠状態": "UNVERIFIABLE",
+        "送金先当事者キー": "PA-D9PAY", "目的地バージョン": 1,
+        "契约キー": "D9C-1", "試行金額": 30000})]}))
+declare(d9_job_195b, (("D9C-1", "ITEMS_DECLARED"),))
+walk_to_approved(d9_job_195b)
+d9_st, d9_bd = execute(d9_job_195b)
+d9_obl_195b = _int(sql1(
+    "SELECT ro.id FROM remittance_obligations ro JOIN "
+    "owner_settlements os ON os.id=ro.settlement_id WHERE "
+    "os.tenant_id=1 AND os.migration_batch_id="
+    f"{batch_of(d9_job_195b)}"))
+d9_attempt_195b = _int(sql1(
+    "SELECT id FROM remittance_attempts WHERE tenant_id=1 "
+    f"AND obligation_id={d9_obl_195b}"))
+check("d9_195b_setup: a second migration (F10) attempt exists with "
+      "batch_id NULL (it belongs to a migration batch, not to a "
+      "remittance batch)",
+      d9_st == 200 and d9_attempt_195b > 0
+      and sql1("SELECT COUNT(*) FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195b} AND batch_id IS NULL") == "1",
+      f"st={d9_st} attempt={d9_attempt_195b}")
+d9_st, d9_bd = finance.call("POST", f"{G103}/remittance-results/import", {
+    "evidence_type": "MANUAL_CONFIRMATION",
+    "lines": [{"attempt_id": d9_attempt_195b, "result": "UNKNOWN",
+               "actual_amount": 0, "debit_confirmed": False,
+               "bank_reference": "D9BANKREF2",
+               "bank_value_date": "2026-11-25"}]})
+check("d9_195b_unknown_ok: UNKNOWN registration for the batch-less "
+      "attempt succeeds (201) and is recorded",
+      d9_st == 201
+      and sql1("SELECT result FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195b}") == "UNKNOWN",
+      f"st={d9_st} body={d9_bd}")
+d9_st, d9_bd = finance.call("POST", f"{G103}/remittance-results/import", {
+    "evidence_type": "MANUAL_CONFIRMATION",
+    "lines": [{"attempt_id": d9_attempt_195b, "result": "SUCCEEDED",
+               "actual_amount": 30000, "debit_confirmed": True,
+               "bank_reference": "D9BANKREF3",
+               "bank_value_date": "2026-11-25"}]})
+check("d9_195b_qualify_guard: finance-side qualification of the "
+      "batch-less attempt's UNKNOWN result is refused by the "
+      "transition matrix (never a 500) and the result stays UNKNOWN",
+      d9_st in (400, 409, 422)
+      and sql1("SELECT result FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195b}") == "UNKNOWN",
+      f"st={d9_st} body={d9_bd}")
+d9_st, d9_bd = exec_c.call("POST", f"{G103}/remittance-results/import", {
+    "evidence_type": "MANUAL_CONFIRMATION",
+    "lines": [{"attempt_id": d9_attempt_195b, "result": "SUCCEEDED",
+               "actual_amount": 30000, "debit_confirmed": True,
+               "bank_reference": "D9BANKREF3",
+               "bank_value_date": "2026-11-25"}]})
+check("d9_195b_succeeded_ok: executive qualification UNKNOWN -> "
+      "SUCCEEDED on final evidence registers for the batch-less "
+      "attempt (201, the SUCCEEDED form of spec 19-5)",
+      d9_st == 201
+      and sql1("SELECT result FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195b}") == "SUCCEEDED",
+      f"st={d9_st} body={d9_bd}")
+
+# -- mixed import: one batch-less line + one batch-bound line -------
+d9_job_195c = mk_job("OPENING", OPENING_PLAN)
+upload(manager, d9_job_195c, "import.xlsx", make_xlsx({
+    "F1": [F1_H, f1(D9_ACCT_B, 100000)],
+    "F9": [F9_H, row(F9_H, **{
+        "精算キー": "STL-D93", "義務連番": 1, "帰属根拠キー": "BK-D93",
+        "精算月": "2026-11-01", "未清償残額": 40000,
+        "送金先当事者キー": "PA-D9PAY", "対象口座キー": D9_ACCT_B,
+        "目的地バージョン": 1, "契约キー": "D9C-1"})],
+    "F10": [F10_H, row(F10_H, **{
+        "精算キー": "STL-D94", "義務連番": 1, "帰属根拠キー": "BK-D94",
+        "未清償残額": 20000, "保管口座キー": D9_ACCT_B,
+        "実行主体": "旧管理会社", "試行日": "2026-11-20",
+        "銀行証拠参照": "EV-D94", "出金証拠状態": "UNVERIFIABLE",
+        "送金先当事者キー": "PA-D9PAY", "目的地バージョン": 1,
+        "契约キー": "D9C-1", "試行金額": 20000})]}))
+declare(d9_job_195c, (("D9C-1", "ITEMS_DECLARED"),))
+walk_to_approved(d9_job_195c)
+d9_st, d9_bd = execute(d9_job_195c)
+d9_batch195c = batch_of(d9_job_195c)
+d9_obl_195c_open = _int(sql1(
+    "SELECT ro.id FROM remittance_obligations ro JOIN "
+    "owner_settlements os ON os.id=ro.settlement_id WHERE "
+    "os.tenant_id=1 AND os.migration_batch_id="
+    f"{d9_batch195c} AND ro.status='OPEN'"))
+d9_obl_195c_unk = _int(sql1(
+    "SELECT ro.id FROM remittance_obligations ro JOIN "
+    "owner_settlements os ON os.id=ro.settlement_id WHERE "
+    "os.tenant_id=1 AND os.migration_batch_id="
+    f"{d9_batch195c} AND ro.status='UNKNOWN'"))
+d9_attempt_195c_null = _int(sql1(
+    "SELECT id FROM remittance_attempts WHERE tenant_id=1 "
+    f"AND obligation_id={d9_obl_195c_unk}"))
+check("d9_195c_setup: the mixed job lands an OPEN obligation (F9, "
+      "no attempt yet) and a batch-less attempt (F10)",
+      d9_st == 200 and d9_obl_195c_open > 0
+      and d9_attempt_195c_null > 0
+      and sql1("SELECT COUNT(*) FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195c_null} AND batch_id IS NULL") == "1",
+      f"st={d9_st} open_obl={d9_obl_195c_open} "
+      f"null_attempt={d9_attempt_195c_null}")
+# Open the cutover domains for the remittance entrance (the same
+# fixture form as d9_195_blocked), draft a batch over the OPEN
+# obligation so it gains a batch-bound attempt, then restore the
+# original config values.
+d9_cutover_orig_c = {}
+for d9_row_cfg in (sql1(
+        "SELECT GROUP_CONCAT(CONCAT(config_key, '=', value_json) "
+        "SEPARATOR '||') FROM system_configs WHERE config_key IN "
+        "('cutover_state:management_fee','cutover_state:expenses',"
+        "'cutover_state:remittance')") or "").split("||"):
+    if "=" in d9_row_cfg:
+        d9_k, d9_v = d9_row_cfg.split("=", 1)
+        d9_cutover_orig_c[d9_k] = d9_v
+for d9_key in ("cutover_state:management_fee", "cutover_state:expenses",
+               "cutover_state:remittance"):
+    sql1("INSERT INTO system_configs (config_key, value_json, "
+         "updated_at) "
+         f"VALUES ('{d9_key}', '\\\"ACTIVATED\\\"', UTC_TIMESTAMP()) "
+         "ON DUPLICATE KEY UPDATE value_json='\\\"ACTIVATED\\\"'")
+d9_batches_before = _int(sql1(
+    "SELECT COUNT(*) FROM remittance_batches WHERE tenant_id=1"))
+d9_st, d9_bd = finance.call("POST", f"{G103}/remittance-batches/draft", {
+    "fund_account_id": d9_acct_b_id, "transfer_date": "2026-12-20",
+    "obligation_ids": [d9_obl_195c_open]})
+d9_batch_195c = _int(d9_bd.get("id")) if isinstance(d9_bd, dict) else -1
+d9_attempt_195c_batch = _int(sql1(
+    "SELECT id FROM remittance_attempts WHERE tenant_id=1 "
+    f"AND obligation_id={d9_obl_195c_open}"))
+for d9_key, d9_val in d9_cutover_orig_c.items():
+    sql1("UPDATE system_configs SET value_json='"
+         + d9_val.replace("'", "''") + "' "
+         f"WHERE config_key='{d9_key}'")
+check("d9_195c_draft: drafting a batch over the OPEN obligation "
+      "creates a batch-bound attempt",
+      d9_st == 201 and d9_batch_195c > 0
+      and d9_attempt_195c_batch > 0
+      and sql1("SELECT batch_id FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195c_batch}") == str(d9_batch_195c),
+      f"st={d9_st} body={d9_bd} batch={d9_batch_195c} "
+      f"attempt={d9_attempt_195c_batch}")
+d9_st, d9_bd = finance.call("POST", f"{G103}/remittance-results/import", {
+    "evidence_type": "MANUAL_CONFIRMATION",
+    "lines": [
+        {"attempt_id": d9_attempt_195c_null, "result": "UNKNOWN",
+         "actual_amount": 0, "debit_confirmed": False,
+         "bank_reference": "D9BANKREF5",
+         "bank_value_date": "2026-11-25"},
+        {"attempt_id": d9_attempt_195c_batch, "result": "SUCCEEDED",
+         "actual_amount": 40000, "debit_confirmed": True,
+         "bank_reference": "D9BANKREF6",
+         "bank_value_date": "2026-11-25"}]})
+check("d9_195c_mixed_ok: one import carrying a batch-less line "
+      "FIRST and a batch-bound line second commits as a whole "
+      "(201): both results are recorded, neither line rolls the "
+      "other back",
+      d9_st == 201
+      and sql1("SELECT result FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195c_null}") == "UNKNOWN"
+      and sql1("SELECT result FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195c_batch}") == "SUCCEEDED",
+      f"st={d9_st} body={d9_bd}")
+check("d9_195c_batch_state: the batch derives RESULT_RECORDED "
+      "from its lines, the batch-less attempt still belongs to no "
+      "batch, and no phantom batch was created for it",
+      sql1("SELECT batch_status FROM remittance_batches WHERE "
+           f"id={d9_batch_195c}") == "RESULT_RECORDED"
+      and sql1("SELECT COUNT(*) FROM remittance_attempts WHERE "
+               f"id={d9_attempt_195c_null} AND batch_id IS NULL") == "1"
+      and _int(sql1("SELECT COUNT(*) FROM remittance_batches "
+                    "WHERE tenant_id=1")) == d9_batches_before + 1,
+      f"batch_status={sql1('SELECT batch_status FROM remittance_batches WHERE id=' + str(d9_batch_195c))} "
+      f"batches={sql1('SELECT COUNT(*) FROM remittance_batches WHERE tenant_id=1')} "
+      f"before={d9_batches_before}")
+
+# =====================================================================
 # 19-6: after share dissolution, re-importing the contract in a NEW
 # job registers it anew; the original REJECTED staging row of the
 # first job never revives.

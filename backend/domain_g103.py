@@ -11419,10 +11419,19 @@ def register_g103_routes(app, connect, require_actor, audit,
                     debit_confirmed, evidence_id,
                     extra_debit=extra_debit,
                     debit_amount=debit_amount))
-            # batch status derives from its lines (never a blanket state)
-            batch_ids = {int(get(db, "remittance_attempts",
-                                 a["attempt_id"])["batch_id"])
-                         for a in applied}
+            # batch status derives from its lines (never a blanket state).
+            # Attempts that belong to no remittance batch (migration
+            # F10 rows carry batch_id NULL -- they belong to a
+            # migration batch, not to remittance_batches) derive no
+            # batch state; their results are registered as-is
+            # (spec 19-5 / 7.5: registration of an actual bank result
+            # is never blocked). G1-07 P2-1 fix.
+            batch_ids = set()
+            for a in applied:
+                _bid = get(db, "remittance_attempts",
+                           a["attempt_id"])["batch_id"]
+                if _bid is not None:
+                    batch_ids.add(int(_bid))
             for batch_id in batch_ids:
                 lines = batch_lines(db, batch_id)
                 batch = get(db, "remittance_batches", batch_id, lock=True)
