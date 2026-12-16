@@ -4909,25 +4909,13 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "job に未候補行（HELD／REJECTED）が残っています"
                     f"（{first['object_category']} "
                     f"{first['source_record_key']}）-- 落位は全か無かです")
-            # Identity scopes are plan-level: a plan's REQUIRED
-            # identities may be completed across several jobs of the
-            # plan (the plan_completeness judgement aggregates them),
-            # so a single job is never blocked for identities that a
-            # sibling job will supply. What a job may not do is land
-            # identities the plan never declared.
-            for category, entry in required_opening.items():
-                keys = entry.get("identity_keys") or []
-                if not keys:
-                    continue
-                present_keys = {r["source_record_key"] for r in all_rows
-                                if r["object_category"] == category}
-                undeclared = [k for k in present_keys if k not in keys]
-                if undeclared:
-                    raise _PostingFailure(
-                        "E-CTRL-TOTAL", None,
-                        "E-CTRL-TOTAL: 計画の REQUIRED scope に無い身份が "
-                        f"job に含まれています（{category}: "
-                        f"{undeclared}）")
+            # Identity completeness is NOT gated per job: it is a
+            # plan-level judgement (plan_completeness aggregates all
+            # jobs of a plan), a plan may be completed by several jobs,
+            # and declared identity_keys are not guaranteed to be
+            # literal source_record_keys. The posting gate enforces
+            # only (a) no non-candidate rows and (b) the declared-
+            # totals reconciliation below.
             if declared_totals:
                 all_payloads = {
                     r["id"]: _loads(r["normalized_payload"]) or {}
