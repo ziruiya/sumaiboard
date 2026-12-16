@@ -2756,8 +2756,11 @@ c2_st, c2_body = finance.call(
     "POST", f"{G103}/management-fees/generate",
     {"management_contract_id": c2_mc_live, "period_month": "2026-11-01"})
 check("9.5 g103 fee generation (positive control): live contract "
-      "generates as before",
-      c2_st == 200 and "E-REVOKED-ENTITY" not in detail_of(c2_body),
+      "is not blocked by the revocation check; while the first-month "
+      "gate is closed it is blocked with 403 E-GATE-CLOSED (FIX-F "
+      "F-04, verdict 6-1 follow)",
+      c2_st == 403 and "E-GATE-CLOSED" in detail_of(c2_body)
+      and "E-REVOKED-ENTITY" not in detail_of(c2_body),
       f"{c2_st} {detail_of(c2_body)}")
 c2_st, c2_body = finance.call(
     "POST", f"{G103}/management-fees/generate",
@@ -2766,11 +2769,12 @@ c2_all_ids = [r.get("management_contract_id")
               for r in (c2_body.get("results") or [])
               if isinstance(r, dict)] \
     if isinstance(c2_body, dict) else []
-check("9.5 g103 fee generation (all-contracts branch): revoked "
-      "contract is excluded from the batch, live contract remains",
-      c2_st == 200 and c2_mc_rev not in c2_all_ids
-      and c2_mc_live in c2_all_ids,
-      f"{c2_st} rev_in={c2_mc_rev in c2_all_ids} "
+check("9.5 g103 fee generation (all-contracts branch): while the "
+      "first-month gate is closed the batch is blocked with 403 "
+      "E-GATE-CLOSED before any contract is generated (FIX-F F-04, "
+      "verdict 6-1 follow)",
+      c2_st == 403 and "E-GATE-CLOSED" in detail_of(c2_body),
+      f"{c2_st} {detail_of(c2_body)} rev_in={c2_mc_rev in c2_all_ids} "
       f"live_in={c2_mc_live in c2_all_ids} n={len(c2_all_ids)}")
 
 # -- fund calculation: settlement generation ----------------------------
