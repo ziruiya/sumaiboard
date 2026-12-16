@@ -4688,8 +4688,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def check_provision_gate(db, party_id, document_type, method_type,
                              record_format=None, *, at_time=None,
                              consent_id=None, historical=False,
-                             require_format=False):
-        if method_type in DISABLED_PORTAL_METHODS:
+                             require_format=False, portal_evaluation=False):
+        if method_type in DISABLED_PORTAL_METHODS and not portal_evaluation:
             return (
                 False, None,
                 f"ポータル交付方法 {method_type} は G1-06 まで無効化されています",
@@ -5700,7 +5700,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         passing fact_filter, so the completion time and the
         completion judgement can never disagree."""
         method = delivery["method"]
-        if method not in ("EMAIL_SEND", "MEDIA", "HAND", "PAPER_MAIL"):
+        if method not in ("EMAIL_SEND", "MEDIA", "HAND", "PAPER_MAIL",
+                          "PORTAL_VIEW"):
             return None
         events = []
         for event in _trusted_completion_events(db, delivery):
@@ -5718,6 +5719,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             seen.add(event_type)
             first_of_type.setdefault(event_type, fact)
             if method == "EMAIL_SEND" and "RECORD_COMPLETED" in seen:
+                return fact
+            if method == "PORTAL_VIEW" and "RECORD_COMPLETED" in seen:
                 return fact
             if method in ("HAND", "PAPER_MAIL") \
                     and "DELIVERED_BASIS" in seen:
@@ -5789,6 +5792,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                     db, inst["recipient_party_id"], inst["document_type"], method,
                     delivery["record_format"], at_time=delivery["authorized_at"],
                     consent_id=delivery["consent_id"], historical=True,
+                    portal_evaluation=(method in DISABLED_PORTAL_METHODS),
                 )
                 if not allowed:
                     return False
@@ -5812,6 +5816,8 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             )
         if method in ("HAND", "PAPER_MAIL"):
             return "DELIVERED_BASIS" in valid_types
+        if method == "PORTAL_VIEW":
+            return "RECORD_COMPLETED" in valid_types
         return False
 
     def _validate_delivery_destination(inst, destination_snapshot):
@@ -14759,6 +14765,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     return {
         "lq_status": lq_status,
         "check_provision_gate": check_provision_gate,
+        "issue_execution_receipt": _issue_execution_receipt,
         "delivery_completed": delivery_completed,
         "reject_audit": reject_audit,
         "canonical_sha256": canonical_sha256,

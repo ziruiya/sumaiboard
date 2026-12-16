@@ -8374,12 +8374,14 @@ domain_g103.register_g103_routes(app, connect, require_actor, audit,
                                  normalize_role=_normalized_role,
                                  step_up_check=_g103_step_up_check,
                                  verify_audit_chain=verify_audit_chain)
-domain_g104.register_g104_routes(app, connect, require_actor, audit,
-                                 normalize_role=_normalized_role)
+_g104_api = domain_g104.register_g104_routes(
+    app, connect, require_actor, audit, normalize_role=_normalized_role)
 domain_g105.register_g105_routes(app, connect, require_actor, audit,
                                  normalize_role=_normalized_role)
-domain_g106.register_g106_routes(app, connect, require_actor, audit,
-                                 normalize_role=_normalized_role)
+domain_g106.register_g106_routes(
+    app, connect, require_actor, audit, normalize_role=_normalized_role,
+    g104_check_provision_gate=_g104_api["check_provision_gate"],
+    g104_issue_execution_receipt=_g104_api["issue_execution_receipt"])
 
 
 @app.get("/api/rental/g102/fund-accounts/{account_id}/reveal")

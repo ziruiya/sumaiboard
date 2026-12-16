@@ -368,6 +368,7 @@ ERROR_CATALOG = frozenset({
     "E-PORTAL-INVITATION-EXPIRED", "E-PORTAL-SUCCESSION",
     "E-PORTAL-PARTY", "E-PORTAL-BINDING", "E-PORTAL-DELIVERY-TARGET",
     "E-PORTAL-PAPER-BULK", "E-PORTAL-PAPER-EVIDENCE",
+    "E-PORTAL-FILE-INTEGRITY",
     # B8 module B additions (section 15 data-return export)
     "E-UNCLASSIFIED", "E-CLASS-INPUT", "E-CLASS-BASIS",
     "E-CLASS-APPROVER", "E-CLASS-STATE", "E-EXPORT-INPUT",
@@ -536,7 +537,9 @@ def f11_payload_amount(source_payload):
     return int(amount)
 
 def register_g106_routes(app, connect, require_actor, audit,
-                         normalize_role=None):
+                         normalize_role=None,
+                         g104_check_provision_gate=None,
+                         g104_issue_execution_receipt=None):
     def role_of(actor):
         if normalize_role is not None:
             return normalize_role(actor.account_role)
@@ -13826,12 +13829,35 @@ def register_g106_routes(app, connect, require_actor, audit,
                         "bound to a deliverable document instance for "
                         "this landlord, so no delivery attempt can be "
                         "registered")
+            # C-07-2 open form: the stored body is integrity-checked
+            # BEFORE any delivery attempt is registered; a missing or
+            # digest-mismatched body is a 422 and leaves no attempt.
+            data = b8_read_stored_bytes(stored)
+            if data is None or len(data) != int(stored["size_bytes"]) \
+                    or hashlib.sha256(data).hexdigest() != stored["sha256"]:
+                raise HTTPException(
+                    422, "E-PORTAL-FILE-INTEGRITY: the stored file body "
+                         "is missing or does not match its registered "
+                         "digest, so no delivery attempt was registered")
             attempt = db.execute(
                 """SELECT COALESCE(MAX(attempt_no), 0) AS m
                    FROM document_deliveries WHERE tenant_id=?
                    AND instance_id=? FOR UPDATE""",
                 (TENANT_ID, instance["id"])).fetchone()["m"]
             now = datetime.utcnow()
+            # C-07-2 open form: the g104 provision gate is evaluated
+            # for real inside the operation (portal_evaluation lifts
+            # only the blanket portal refusal inside the gate). When
+            # the g104 callables are not wired, the gate cannot be
+            # evaluated and the download stays fail-closed.
+            gate_ok, gate_consent_id = False, None
+            if g104_check_provision_gate is not None \
+                    and g104_issue_execution_receipt is not None:
+                gate_ok, gate_consent_id, _gate_reason = \
+                    g104_check_provision_gate(
+                        db, party_id, instance["document_type"],
+                        "PORTAL_VIEW", None, at_time=now,
+                        portal_evaluation=True)
             delivery_id = insert(db, actor, "document_deliveries", {
                 "instance_id": int(instance["id"]),
                 "attempt_no": int(attempt) + 1,
@@ -13839,9 +13865,10 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "destination_snapshot": _canonical(
                     {"party_id": party_id, "via": "OWNER_PORTAL"}),
                 "package_hash": instance["package_hash"],
-                "consent_id": None, "authorized_at": now,
+                "consent_id": gate_consent_id if gate_ok else None,
+                "authorized_at": now,
                 "method_type": "PORTAL_VIEW", "record_format": None,
-                "qualification_check": "FAILED",
+                "qualification_check": "PASSED" if gate_ok else "FAILED",
                 "initiated_by": actor.user_id, "initiated_at": now,
                 "channel": "SYSTEM_EXECUTED",
                 "execution_idempotency_key":
@@ -13853,9 +13880,29 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "attempt_no": int(attempt) + 1})),
                 "status": "INITIATED",
             })
+            if gate_ok:
+                # Internal issuance path only (no public API reaches
+                # it): the receipt and the RECORD_COMPLETED event
+                # share the same fact instant `now`, so the trusted
+                # completion set can form on the 04 side.
+                delivery_row = get(db, "document_deliveries", delivery_id)
+                receipt_id = g104_issue_execution_receipt(
+                    db, actor, delivery_row, "portal-view", "SUCCESS",
+                    f"portal-view:{delivery_id}", now)
+                insert(db, actor, "delivery_events", {
+                    "delivery_id": delivery_id,
+                    "event_type": "RECORD_COMPLETED",
+                    "occurred_at": now,
+                    "recorded_by": actor.user_id,
+                    "receipt_id": receipt_id,
+                    "note": "executor:portal-view",
+                })
             audit106(db, actor, "g106.portal.download",
                      "document_deliveries", delivery_id,
                      ref=f"file:{link['file_id']}")
+            if gate_ok:
+                return (data, stored["original_name"],
+                        stored["mime_type"])
             return {
                 "link_id": link_id, "file_id": int(link["file_id"]),
                 "original_name": stored["original_name"],
@@ -13864,7 +13911,16 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "delivery_id": delivery_id,
                 "delivery_registered": True,
             }
-        return write(operation)
+        from fastapi.responses import Response
+        result = write(operation)
+        if isinstance(result, tuple):
+            data, original_name, mime_type = result
+            return Response(
+                content=data,
+                media_type=mime_type or "application/octet-stream",
+                headers={"Content-Disposition":
+                         f'attachment; filename="{original_name}"'})
+        return result
 
     # -- section 14.4 paper delivery recording -------------------------
     def b8_paper_record(db, actor, instance, target_status,
