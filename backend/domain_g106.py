@@ -4866,8 +4866,9 @@ def register_g106_routes(app, connect, require_actor, audit,
         #       HELD / REJECTED row anywhere in the job stops the
         #       posting, so a VALID row can never land ahead of a
         #       held family (the X2 partial-landing shape);
-        #   (b) the plan's REQUIRED OPENING identity scopes must be
-        #       fully present among the job's rows;
+        #   (b) no row may carry an identity outside the plan's
+        #       REQUIRED OPENING identity scopes (scope completeness
+        #       itself is plan-level, judged across the plan's jobs);
         #   (c) the declared totals (count / amount, in total and per
         #       category, in the shapes job creation accepts) must
         #       reconcile against ALL staging rows -- a VALID-flagged
@@ -4908,17 +4909,25 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "job に未候補行（HELD／REJECTED）が残っています"
                     f"（{first['object_category']} "
                     f"{first['source_record_key']}）-- 落位は全か無かです")
+            # Identity scopes are plan-level: a plan's REQUIRED
+            # identities may be completed across several jobs of the
+            # plan (the plan_completeness judgement aggregates them),
+            # so a single job is never blocked for identities that a
+            # sibling job will supply. What a job may not do is land
+            # identities the plan never declared.
             for category, entry in required_opening.items():
                 keys = entry.get("identity_keys") or []
+                if not keys:
+                    continue
                 present_keys = {r["source_record_key"] for r in all_rows
                                 if r["object_category"] == category}
-                missing = [k for k in keys if k not in present_keys]
-                if missing:
+                undeclared = [k for k in present_keys if k not in keys]
+                if undeclared:
                     raise _PostingFailure(
                         "E-CTRL-TOTAL", None,
-                        "E-CTRL-TOTAL: 計画の REQUIRED scope 身份が "
-                        f"job に揃っていません（{category}: "
-                        f"{missing}）")
+                        "E-CTRL-TOTAL: 計画の REQUIRED scope に無い身份が "
+                        f"job に含まれています（{category}: "
+                        f"{undeclared}）")
             if declared_totals:
                 all_payloads = {
                     r["id"]: _loads(r["normalized_payload"]) or {}
