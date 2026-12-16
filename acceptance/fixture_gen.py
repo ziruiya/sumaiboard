@@ -18,12 +18,16 @@ C-07-13 allocation rule (deterministic, recorded in the registry):
   completion package (see evidence memo).
 
 Usage: fixture_gen.py --out registry.json
+
+Extension basis (G107-FIXTURE-002): FIX-C ruling P3-1 and RUN-002 contract
+section 3.2 (PARK-ASGN-1) - parking contract PK-nnn is assigned the dedicated
+fixture party PT-nnn with the same number (1:1, deterministic).
 """
 import argparse, hashlib, json
 from datetime import datetime, timezone, timedelta
 
 JST = timezone(timedelta(hours=9))
-DATASET_ID = "G107-FIXTURE-001"
+DATASET_ID = "G107-FIXTURE-002"
 
 BUILDINGS = [("B-01",32,28),("B-02",28,24),("B-03",26,23),("B-04",24,21),
              ("B-05",24,20),("B-06",22,19),("B-07",22,19),("B-08",20,17),
@@ -137,6 +141,7 @@ def build():
             "leases_fixed_term": sum(1 for l in leases if l["lease_type"]=="FIXED_TERM"),
             "leases_renewal_targets": sum(1 for l in leases if l["renewal_target"]),
             "parking_lots": 38, "parking_contracts": 31,
+            "parking_counterparties": 31,
             "metering_units": len(metering),
         },
         "amounts": {
@@ -164,7 +169,13 @@ def build():
             "lots": [{"lot_id": f"P-{i:02d}", "building": "B-01" if i<=20 else "B-02",
                       "rent": 8000} for i in range(1,39)],
             "contracts": [{"contract_id": f"PK-{i:03d}", "lot_id": f"P-{i:02d}",
+                           "counterparty_party_id": f"PT-{i:03d}",
                            "rent": 8000} for i in range(1,32)],
+            "parking_counterparty_assignment_rule_P3-1": (
+                "PARK-ASGN-1: parking contract PK-nnn (n=1..31) counterparty is the dedicated "
+                "fixture party PT-nnn with the same number, a deterministic 1:1 assignment by "
+                "contract number; PT-001..PT-031 are dedicated to parking contracts only and "
+                "are not reused as owners (O-001..O-046) or lease tenants."),
         },
         "metering_lease_ids": metering,
         "metering_usage_rule": "usage_m3 = 6 + ((k + month_number) mod 7); GA-06 L-301 fixed values in spec 20 take precedence",
