@@ -8658,7 +8658,9 @@ def register_g106_routes(app, connect, require_actor, audit,
                 tables = {"BUILDING": "buildings", "PARTY": "parties",
                           "UNIT": "units",
                           "MGMT_CONTRACT": "management_contracts",
-                          "LEASE": "leases"}
+                          "LEASE": "leases",
+                          "PARKING_LOT": "parking_lots",
+                          "PARKING_CONTRACT": "parking_contracts"}
                 table = tables.get(ref["entity_type"])
                 if table is None:
                     invalid("E-DISPOSITION-INPUT: entity_type が "
