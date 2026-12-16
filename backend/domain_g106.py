@@ -217,6 +217,7 @@ D_GATE_MATRIX = {
     "month_close_prepare": ("DENY", "POST /api/rental/g103/month-closes/{month}/prepare", "domain_g103.py"),
     "month_close_execute": ("DENY", "POST /api/rental/g103/month-closes/{month}/close", "domain_g103.py"),
     "first_settlement_generate": ("DENY", "POST /api/rental/g103/settlements/generate", "domain_g103.py"),
+    "management_fee_generate": ("DENY", "POST /api/rental/g103/management-fees/generate", "domain_g103.py"),
     "external_delivery": ("DENY", "POST /api/rental/g104/deliveries/execute", "domain_g104.py"),
     "master_data_reference_edit": ("ALLOW", "POST /api/rental/g106/plans", "domain_g106.py"),
     "trial_calculation": ("ALLOW", "GET /api/rental/g102/recalc/management-fee", "domain_g102.py"),
@@ -8054,6 +8055,41 @@ def register_g106_routes(app, connect, require_actor, audit,
             """SELECT * FROM onboarding_import_jobs WHERE tenant_id=? AND plan_id=?
                ORDER BY id""", (TENANT_ID, plan_id)).fetchall()
 
+    def d_failed_opening_superseded(db, job, plan_jobs, categories=None):
+        # FIX-F (F-02, G107-RUN-002 verdict): a POST_FAILED OPENING
+        # job is terminally superseded -- for both the completeness
+        # reconciliation judgement and the gate's awaiting set --
+        # only when a successor OPENING job of the same plan,
+        # covering the same staged categories, has RECONCILED, or a
+        # formal void / closure of the failed job is recorded as an
+        # audited transition into CANCELLED or CLOSED. A failed job
+        # with neither keeps blocking (fail-closed: a failure is
+        # never silently erased).
+        if job["track"] != "OPENING" or job["status"] != "POST_FAILED":
+            return False
+        for entry in db.execute(
+                """SELECT detail FROM audit_logs
+                   WHERE action='g106.jobs.transition'
+                   AND target_type='onboarding_import_jobs'
+                   AND target_id=?""", (job["id"],)).fetchall():
+            ref = (_loads(entry["detail"]) or {}).get("ref") or ""
+            if ref.endswith("->CANCELLED") or ref.endswith("->CLOSED"):
+                return True
+        if categories is None:
+            categories = {}
+            for other in plan_jobs:
+                categories[other["id"]] = {
+                    row["object_category"] for row in d_rows(db, other)}
+        own = categories.get(job["id"], set())
+        for other in plan_jobs:
+            if other["track"] != "OPENING" \
+                    or other["id"] <= job["id"] \
+                    or other["status"] != "RECONCILED":
+                continue
+            if own <= categories.get(other["id"], set()):
+                return True
+        return False
+
     def d_plan_completeness(db, plan, *, track=None):
         scopes = _loads(plan["required_scopes"]) or {}
         jobs = d_plan_jobs(db, plan["id"])
@@ -8061,11 +8097,20 @@ def register_g106_routes(app, connect, require_actor, audit,
         registry = []
         batch_items = []
         reconciled = {}
+        row_error_codes = {}
         for job in jobs:
             if track is not None and job["track"] != track:
                 continue
             rows = d_rows(db, job)
             staged.extend((job, row) for row in rows)
+            for err in db.execute(
+                    """SELECT staging_row_id, error_code, severity
+                       FROM import_errors WHERE tenant_id=? AND job_id=?
+                       AND staging_row_id IS NOT NULL""",
+                    (TENANT_ID, job["id"])).fetchall():
+                row_error_codes.setdefault(
+                    (job["id"], int(err["staging_row_id"])), []).append(
+                    (err["error_code"], err["severity"]))
             if job["track"] == "MASTER":
                 registry.extend((job, row) for row in db.execute(
                     """SELECT * FROM master_source_registry WHERE tenant_id=?
@@ -8079,6 +8124,41 @@ def register_g106_routes(app, connect, require_actor, audit,
                     """SELECT * FROM migration_batch_items WHERE tenant_id=?
                        AND batch_id=? AND item_role='ROOT' AND result='POSTED'""",
                     (TENANT_ID, batch["id"])).fetchall())
+
+        def terminally_disposed(job, row):
+            # FIX-F (F-01, G107-RUN-002 verdict): a staged row counts
+            # as terminally disposed -- distinct from landed -- only
+            # when the product's own records prove a reasoned terminal
+            # disposition:
+            #   * REJECTED with at least one recorded ERROR (a hard
+            #     gate refusal such as E-SHARE-GATE), or a formal
+            #     REJECT disposition recorded on the row itself, or
+            #   * HELD with at least one recorded import error /
+            #     warning stating the hold reason (the F-06 form,
+            #     e.g. W-CUSTODIAN-MISMATCH, is recorded this way).
+            # A row with no recorded reason is NOT disposed: the
+            # fail-closed behaviour for unrecorded rows is unchanged.
+            if row["target_entity_id"] is not None:
+                return False
+            recorded = row_error_codes.get((job["id"], int(row["id"])), [])
+            if row["disposition"] == "REJECT" \
+                    and row["disposition_by"] is not None:
+                return True
+            if row["row_status"] == "REJECTED":
+                return any(severity == "ERROR"
+                           for _code, severity in recorded)
+            if row["row_status"] == "HELD":
+                return bool(recorded)
+            return False
+
+        staged_categories = {}
+        for job, row in staged:
+            staged_categories.setdefault(job["id"], set()).add(
+                row["object_category"])
+        superseded_ids = {
+            job["id"] for job in jobs
+            if d_failed_opening_superseded(db, job, jobs,
+                                           staged_categories)}
 
         detail = {}
         for scope, criteria in scopes.items():
@@ -8112,6 +8192,9 @@ def register_g106_routes(app, connect, require_actor, audit,
                         (job["id"], item["source_identity_key"]), item["source_record_key"]))
                     covering_jobs.add(job["id"])
 
+            disposed_keys = {row["source_record_key"]
+                             for job, row in staged_rows
+                             if terminally_disposed(job, row)}
             identity_keys = criteria.get("identity_keys")
             present_keys = staged_keys | landed_keys
             if isinstance(identity_keys, list) and identity_keys:
@@ -8128,13 +8211,16 @@ def register_g106_routes(app, connect, require_actor, audit,
                 digest = criteria.get("identity_digest")
                 identity_ok = bool(digest) and _payload_hash(sorted(present_keys)) == digest
             if kind == "MASTER":
-                lands_ok = expected <= landed_keys
+                lands_ok = expected <= (landed_keys | disposed_keys)
             else:
-                lands_ok = bool(covering_jobs) and all(reconciled.get(job_id, False)
-                                                      for job_id in covering_jobs)
+                effective_covering = covering_jobs - superseded_ids
+                lands_ok = bool(effective_covering) and all(
+                    reconciled.get(job_id, False)
+                    for job_id in effective_covering)
             detail[scope] = {"ok": identity_ok and lands_ok, "identity_ok": identity_ok,
                              "kind": kind, "status": criteria["status"],
                              "missing_keys": sorted(missing), "extra_keys": sorted(extra),
+                             "disposed_keys": sorted(disposed_keys),
                              "landed_or_reconciled": lands_ok}
         master_ok = all(value["ok"] for value in detail.values() if value["kind"] == "MASTER")
         opening_ok = all(value["ok"] for value in detail.values() if value["kind"] == "OPENING")
@@ -8231,8 +8317,10 @@ def register_g106_routes(app, connect, require_actor, audit,
         first_month_status = plan["status"] in ("READY_FOR_FIRST_MONTH", "COMPLETED")
         approved = (plan["approved_by"] is not None and plan["approved_at"] is not None
                     and plan["status"] != "DRAFT")
-        unfinished = [job["id"] for job in d_plan_jobs(db, plan["id"])
-                      if job["track"] == "OPENING" and job["status"] != "RECONCILED"]
+        plan_jobs = d_plan_jobs(db, plan["id"])
+        unfinished = [job["id"] for job in plan_jobs
+                      if job["track"] == "OPENING" and job["status"] != "RECONCILED"
+                      and not d_failed_opening_superseded(db, job, plan_jobs)]
         opening_required = any(scope["kind"] == "OPENING" and scope["status"] == "REQUIRED"
                                for scope in completeness["detail"].values())
         opening_detail = ("OPENING scope reconciliation checked" if opening_required
