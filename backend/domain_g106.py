@@ -8151,6 +8151,48 @@ def register_g106_routes(app, connect, require_actor, audit,
                 return bool(recorded)
             return False
 
+        # FIX-H (F-R3-01, G107-RUN-003 verdict): evaluation-side
+        # attribution data for the two aggregate child categories
+        # whose rows carry no registry root of their own (spec 3.5).
+        #   * CONTRACT_UNIT rows land as management_contract_units
+        #     children of their parent contract; a CU row counts as
+        #     landed only when the parent contract root is itself
+        #     landed AND an MCU row exists for exactly this row
+        #     (parent contract + unit + valid_from).
+        #   * LEASE_PARTY rows land as derived registry roots of the
+        #     form <lease root key>#<role>:<party_key>:<valid_from>;
+        #     the landed extraction below recognises that derived
+        #     form and maps it back to the staged LP row.
+        # Registration forms and FIX-F disposition semantics are
+        # untouched; this only changes how landed facts are read.
+        _fixh_contract_roots = set()
+        _fixh_unit_targets = {}
+        for _job, _root in registry:
+            _prefix = (f"{_job['source_system']}:"
+                       f"{_job['source_namespace']}:")
+            _rest = _root["source_identity_key"].removeprefix(_prefix)
+            _cat, _, _key = _rest.partition(":")
+            if _root["target_entity_id"] is None:
+                continue
+            if _cat == "MGMT_CONTRACT":
+                _fixh_contract_roots.add(int(_root["target_entity_id"]))
+            elif _cat == "UNIT":
+                _fixh_unit_targets[_key] = int(_root["target_entity_id"])
+        _fixh_mcu_pairs = set()
+        if db.execute(
+                """SELECT 1 FROM information_schema.TABLES
+                   WHERE TABLE_SCHEMA=DATABASE()
+                   AND TABLE_NAME='management_contract_units'"""
+        ).fetchone() is not None:
+            for _mcu in db.execute(
+                    """SELECT management_contract_id, unit_id,
+                       valid_from FROM management_contract_units
+                       WHERE tenant_id=?""", (TENANT_ID,)).fetchall():
+                _fixh_mcu_pairs.add((
+                    int(_mcu["management_contract_id"]),
+                    int(_mcu["unit_id"]),
+                    str(_mcu["valid_from"])[:10]))
+
         staged_categories = {}
         for job, row in staged:
             staged_categories.setdefault(job["id"], set()).add(
@@ -8186,6 +8228,48 @@ def register_g106_routes(app, connect, require_actor, audit,
                 actual_category, _, key = root["source_identity_key"].removeprefix(prefix).partition(":")
                 if matches(job, actual_category) and root["target_entity_id"] is not None:
                     landed_keys.add(key)
+                # FIX-H (b): a derived LEASE_PARTY root parses as
+                # category LEASE with key
+                # "<lease_key>#<role>:<party_key>:<valid_from>".
+                # Normalise it back to the staged LP row it came
+                # from (exact payload match) for the LEASE_PARTY
+                # scope. A staged LP row with no such derived root
+                # is not counted (fail-closed unchanged).
+                if kind == "MASTER" and category == "LEASE_PARTY" \
+                        and actual_category == "LEASE" and "#" in key \
+                        and root["target_entity_id"] is not None:
+                    _lease_key, _, _derived = key.partition("#")
+                    _parts = _derived.split(":")
+                    if len(_parts) == 3:
+                        _role, _party_key, _valid_from = _parts
+                        for _sjob, _srow in staged_rows:
+                            _p = _loads(_srow["normalized_payload"]) or {}
+                            if _p.get("lease_key") == _lease_key \
+                                    and _p.get("party_role") == _role \
+                                    and _p.get("party_key") == _party_key \
+                                    and str(_p.get("valid_from"))[:10] \
+                                        == _valid_from[:10]:
+                                landed_keys.add(
+                                    _srow["source_record_key"])
+            # FIX-H (a): CONTRACT_UNIT attribution. A staged CU row
+            # counts as landed only as a pair: its parent contract
+            # root is landed, and an MCU row exists for exactly this
+            # row (parent contract + resolved unit + valid_from).
+            if kind == "MASTER" and category == "CONTRACT_UNIT":
+                for _sjob, _srow in staged_rows:
+                    if _srow["target_entity_id"] is None:
+                        continue
+                    _parent_id = int(_srow["target_entity_id"])
+                    if _parent_id not in _fixh_contract_roots:
+                        continue
+                    _p = _loads(_srow["normalized_payload"]) or {}
+                    _unit_id = _fixh_unit_targets.get(_p.get("unit_key"))
+                    if _unit_id is None:
+                        continue
+                    if (_parent_id, _unit_id,
+                            str(_p.get("valid_from"))[:10]) \
+                            in _fixh_mcu_pairs:
+                        landed_keys.add(_srow["source_record_key"])
             for job, item in batch_items:
                 if matches(job, item["object_category"]):
                     landed_keys.add(opening_aliases.get(
