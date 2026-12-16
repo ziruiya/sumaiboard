@@ -34,6 +34,15 @@ TABLE_DEFINITIONS = {
         management_start_date DATE, status VARCHAR(24) NOT NULL, notes TEXT,
         UNIQUE (tenant_id, building_code)
     """,
+    "parking_lots": """
+        lot_code VARCHAR(40) NOT NULL, building_id BIGINT NOT NULL,
+        monthly_rent BIGINT NOT NULL, status VARCHAR(24) NOT NULL,
+        notes TEXT,
+        registration_revoked_at DATETIME(6) NULL,
+        registration_revoked_by INT NULL,
+        registration_revoked_reason VARCHAR(255) NULL,
+        UNIQUE (tenant_id, lot_code)
+    """,
     "units": """
         building_id BIGINT NOT NULL, unit_number VARCHAR(32) NOT NULL, owner_party_id BIGINT NOT NULL,
         floor_number INT, floor_area DECIMAL(8,2), layout_type VARCHAR(32),
@@ -84,6 +93,17 @@ TABLE_DEFINITIONS = {
         external_signature_status VARCHAR(32) NOT NULL, termination_notice_date DATE,
         scheduled_move_out_date DATE, actual_move_out_date DATE, termination_reason TEXT,
         status VARCHAR(24) NOT NULL, UNIQUE (tenant_id, lease_code), UNIQUE (tenant_id, application_id)
+    """,
+    "parking_contracts": """
+        contract_code VARCHAR(40) NOT NULL, parking_lot_id BIGINT NOT NULL,
+        tenant_party_id BIGINT NOT NULL, start_date DATE NOT NULL,
+        end_date DATE, monthly_rent BIGINT NOT NULL,
+        status VARCHAR(24) NOT NULL, notes TEXT,
+        registration_revoked_at DATETIME(6) NULL,
+        registration_revoked_by INT NULL,
+        registration_revoked_reason VARCHAR(255) NULL,
+        UNIQUE (tenant_id, contract_code),
+        INDEX (tenant_id, parking_lot_id)
     """,
     "charge_types": """
         charge_code VARCHAR(40) NOT NULL, charge_name VARCHAR(120) NOT NULL,
@@ -2138,6 +2158,10 @@ RELATIONSHIPS = {
     "conclusion_current_mappings": {"conclusion_event_id": "conclusion_events"},
     "fund_account_holds": {"account_id": "fund_accounts"},
     "units": {"building_id": "buildings", "owner_party_id": "parties"},
+    "parking_lots": {"building_id": "buildings"},
+    "parking_contracts": {
+        "parking_lot_id": "parking_lots", "tenant_party_id": "parties",
+    },
     "management_contracts": {
         "owner_party_id": "parties", "principal_party_id": "parties", "payee_party_id": "parties",
         "assigned_user_id": "users", "fee_plan_id": "fee_plans",
@@ -7319,6 +7343,67 @@ def verify_g106_b5_schema(db):
     return True
 
 
+# ---- G1-07 FIX-C migration v36 -----------------------------------------
+# F-X2-4: the parking entities of G1-07 spec 3.2 / M-015 -- the lot
+# master (parking_lots) and parking contracts (parking_contracts) --
+# did not exist in the product at all (259 tables, zero parking
+# tables/columns). Purely additive: two new tables created from
+# TABLE_DEFINITIONS (the same _create_table shape every other master
+# entity uses, revocation columns included from birth, cf. the B5
+# v31 revocation-column precedent). No existing table is altered.
+
+G107_FIXC_NEW_TABLES = ("parking_lots", "parking_contracts")
+
+G107_FIXC_COLUMN_SPECS = (
+    ("parking_lots", "lot_code", "varchar(40)", "NO"),
+    ("parking_lots", "building_id", "bigint", "NO"),
+    ("parking_lots", "monthly_rent", "bigint", "NO"),
+    ("parking_lots", "status", "varchar(24)", "NO"),
+    ("parking_contracts", "contract_code", "varchar(40)", "NO"),
+    ("parking_contracts", "parking_lot_id", "bigint", "NO"),
+    ("parking_contracts", "tenant_party_id", "bigint", "NO"),
+    ("parking_contracts", "start_date", "date", "NO"),
+    ("parking_contracts", "end_date", "date", "YES"),
+    ("parking_contracts", "monthly_rent", "bigint", "NO"),
+    ("parking_contracts", "status", "varchar(24)", "NO"),
+)
+
+G107_FIXC_UNIQUES = (
+    ("parking_lots", ("tenant_id", "lot_code")),
+    ("parking_contracts", ("tenant_id", "contract_code")),
+)
+
+
+def add_g107_fixc_schema(db):
+    """G1-07 FIX-C migration v36: parking_lots + parking_contracts
+    (spec 3.2 / M-015). Additive only, guarded (CREATE TABLE IF NOT
+    EXISTS via _create_table)."""
+    for table in G107_FIXC_NEW_TABLES:
+        db.execute(_create_table(table, TABLE_DEFINITIONS[table]))
+
+
+def verify_g107_fixc_schema(db):
+    """Startup gate for the G1-07 FIX-C v36 objects."""
+    prefix = "G1-07 FIX-C migration v36 blocked: "
+    missing = []
+    for table in G107_FIXC_NEW_TABLES:
+        row = db.execute(
+            """SELECT 1 FROM information_schema.TABLES
+               WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?""",
+            (table,)).fetchone()
+        if row is None:
+            missing.append(f"table {table}")
+    if missing:
+        raise RuntimeError(prefix + "missing schema objects: "
+                           + ", ".join(missing))
+    for table, column, col_type, nullable in G107_FIXC_COLUMN_SPECS:
+        _g104_require_column_exact(db, table, column, col_type,
+                                   nullable)
+    for table, cols in G107_FIXC_UNIQUES:
+        _g104_require_unique(db, table, cols)
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -7359,7 +7444,8 @@ def ensure_rental_schema(db):
                              (32, add_g106_b6_schema),
                              (33, add_g106_b7_schema),
                              (34, add_g106_b8_schema),
-                             (35, add_g106_b9_schema)):
+                             (35, add_g106_b9_schema),
+                             (36, add_g107_fixc_schema)):
         if version in applied:
             continue
         if migrate:
@@ -7406,6 +7492,7 @@ def ensure_rental_schema(db):
     verify_g106_b7_schema(db)
     verify_g106_b8_schema(db)
     verify_g106_b9_schema(db)
+    verify_g107_fixc_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
