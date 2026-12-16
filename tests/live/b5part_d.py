@@ -385,12 +385,16 @@ sql1("UPDATE execution_blocks SET status='RELEASED', "
      "released_at=UTC_TIMESTAMP(6) WHERE status='ACTIVE' AND "
      "reason='REMITTANCE_UNKNOWN_UNVERIFIED' AND "
      f"id<={d_block_max0}")
-exec_c.call("POST", f"{G106}/plans/{d_plan}/transition", {"to_status": "READY_FOR_FIRST_MONTH"})
+# FIX-E (F-X2-7): the READY transition is now gated by the gate
+# conjunction itself, so the cutover domains are activated BEFORE the
+# transition (the legitimate order: satisfy every condition, then
+# transition). Assertions below are unchanged.
 for d_key in ("cutover_state:management_fee", "cutover_state:expenses",
               "cutover_state:remittance"):
     sql1("INSERT INTO system_configs (config_key, value_json, updated_at) "
          f"VALUES ('{d_key}', '\"ACTIVATED\"', UTC_TIMESTAMP()) "
          "ON DUPLICATE KEY UPDATE value_json='\"ACTIVATED\"'")
+exec_c.call("POST", f"{G106}/plans/{d_plan}/transition", {"to_status": "READY_FOR_FIRST_MONTH"})
 d_st, d_body = d_gate(d_plan)
 d_conds = d_body.get("conditions") or {}
 check("d_gate_open_full: all nine conditions hold and the gate opens "
