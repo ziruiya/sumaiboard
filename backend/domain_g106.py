@@ -14479,6 +14479,14 @@ def register_g106_routes(app, connect, require_actor, audit,
     export_exec_dep = require_roles("hq_finance", "executive")
 
     CLASSIFICATIONS = ("RETURNABLE", "EXCLUDED_SECURITY", "INTERNAL_ONLY")
+    # F-03 (FIX-G): the export round-trip parser must accept every
+    # legitimate field the database itself can hold in a RETURNABLE
+    # column (result_summary JSON measured 151,098 bytes in RUN-002);
+    # the csv module default of 131,072 bytes is below that. The limit
+    # is raised only for the archive round-trip parse in
+    # b8_build_archive and restored immediately afterwards, so the
+    # input-side parsers keep the module default.
+    EXPORT_CSV_FIELD_LIMIT = 256 * 1024 * 1024
     EXPORT_STATUSES = (
         "REQUESTED", "APPROVED", "GENERATING", "GENERATED", "DELIVERED",
         "EXPIRED", "FAILED", "INVALIDATED", "CANCELLED")
@@ -15080,7 +15088,12 @@ def register_g106_routes(app, connect, require_actor, audit,
             csv_text = buf.getvalue()
             # Row layer: parse the CSV back and compare the primary
             # key set with the fixed mother set (duplicates detected).
-            parsed = list(csv.reader(io.StringIO(csv_text)))
+            previous_limit = csv.field_size_limit(
+                EXPORT_CSV_FIELD_LIMIT)
+            try:
+                parsed = list(csv.reader(io.StringIO(csv_text)))
+            finally:
+                csv.field_size_limit(previous_limit)
             header, data_rows = parsed[0], parsed[1:]
             if header != columns or len(data_rows) != len(rows):
                 raise _ExportIntegrity(
