@@ -608,4 +608,31 @@ check("FIXC-N09 NEG: two contracts for the same lot P-33 in one job "
       f"906={row_flag(job_injob2, 'PK-906')} "
       f"errors={errors_of(job_injob2, 'PK-906')}")
 
+# ==========================================================================
+# NEG-REVOCATION (freeze precondition, FIX-C verdict P2): a party that is
+# the counterparty (tenant_party_id) of a landed parking contract must be
+# blocked at the ENTITY revocation layer with E-REVOCATION-REFERENCED,
+# exactly as a lease counterparty is. Before the freeze fix the PARTY
+# reference list omitted parking_contracts and this attempt passed
+# through unblocked.
+# ==========================================================================
+root_party1 = sql1(
+    "SELECT id FROM master_source_registry WHERE tenant_id=1 "
+    f"AND source_identity_key='{esc(SYSTEM)}:{esc(NS)}:PARTY:PT-001'")
+pid_party1 = sql1(
+    "SELECT id FROM parties WHERE tenant_id=1 AND party_code='PT-001'")
+st_rv, body_rv = exec_c.call(
+    "POST", f"{G106}/registry/roots/{root_party1 or -1}/revoke-entity",
+    {"reason": "freeze regression: parking counterparty revocation"})
+check("FIXC-N10 NEG-REVOCATION: ENTITY-layer revocation of a party "
+      "referenced as tenant_party_id by a landed parking contract is "
+      "blocked with E-REVOCATION-REFERENCED (party and root untouched)",
+      st_rv in (400, 409, 422)
+      and "E-REVOCATION-REFERENCED" in detail_of(body_rv)
+      and sql1("SELECT COALESCE(registration_revoked_at, 'NULL') "
+               f"FROM parties WHERE id={pid_party1 or -1}") == "NULL"
+      and sql1("SELECT status FROM master_source_registry "
+               f"WHERE id={root_party1 or -1}") == "ACTIVE",
+      f"{st_rv} {detail_of(body_rv)} root={root_party1} party={pid_party1}")
+
 h.finish()
