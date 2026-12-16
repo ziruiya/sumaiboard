@@ -1142,6 +1142,21 @@ def register_g106_routes(app, connect, require_actor, audit,
             from_status = plan["status"]
             if from_status == "SUSPENDED":
                 conflict("E-RECOVERY-STATE: suspended plans must use recover")
+            if to_status == "READY_FOR_FIRST_MONTH":
+                # FIX-E (F-X2-7): the READY_FOR_FIRST_MONTH transition is
+                # gated by the same conjunction as the operational
+                # first-month gate (d_evaluate_gate, spec section 10).
+                # Evaluate with the candidate status in place so the
+                # c7 plan-state condition measures the post-transition
+                # state; every other condition is re-evaluated live,
+                # exactly as settlements/generate et al. re-evaluate it.
+                candidate = dict(plan)
+                candidate["status"] = "READY_FOR_FIRST_MONTH"
+                gate = d_evaluate_gate(db, candidate)
+                if not gate["open"]:
+                    raise HTTPException(
+                        403, "E-GATE-CLOSED: first-month gate is closed "
+                             "for plan_transition_ready_for_first_month")
             update(db, actor, "onboarding_plans", plan,
                    {"status": to_status})
             audit106(db, actor, "g106.plans.transition",
