@@ -1632,6 +1632,8 @@ def register_g106_routes(app, connect, require_actor, audit,
     REVOCATION_ENTITY_TABLES = {
         "BUILDING": "buildings", "UNIT": "units", "PARTY": "parties",
         "MGMT_CONTRACT": "management_contracts", "LEASE": "leases",
+        "PARKING_LOT": "parking_lots",
+        "PARKING_CONTRACT": "parking_contracts",
     }
     REVOCATION_REFERENCES = {
         "BUILDING": (
@@ -1661,6 +1663,10 @@ def register_g106_routes(app, connect, require_actor, audit,
             ("payments", "management_contract_id"),
             ("fund_ledger_entries", "management_contract_id"),
         ),
+        "PARKING_LOT": (
+            ("parking_contracts", "parking_lot_id"),
+        ),
+        "PARKING_CONTRACT": (),
         "LEASE": (
             # lease_parties rows are constituent facts of the lease
             # aggregate itself (landed atomically with it, spec 6.3),
@@ -1790,7 +1796,8 @@ def register_g106_routes(app, connect, require_actor, audit,
         rest = value[len(NATIVE_PREFIX):]
         category, _, code = rest.partition(":")
         if category not in ("BUILDING", "PARTY", "UNIT", "SHARE",
-                            "MGMT_CONTRACT", "LEASE") \
+                            "MGMT_CONTRACT", "LEASE", "PARKING_LOT",
+                            "PARKING_CONTRACT") \
                 or not code:
             return None
         return category, code
@@ -1815,6 +1822,16 @@ def register_g106_routes(app, connect, require_actor, audit,
             row = db.execute(
                 """SELECT id FROM leases
                    WHERE tenant_id=? AND lease_code=?""",
+                (TENANT_ID, code)).fetchone()
+        elif category == "PARKING_LOT":
+            row = db.execute(
+                """SELECT id FROM parking_lots
+                   WHERE tenant_id=? AND lot_code=?""",
+                (TENANT_ID, code)).fetchone()
+        elif category == "PARKING_CONTRACT":
+            row = db.execute(
+                """SELECT id FROM parking_contracts
+                   WHERE tenant_id=? AND contract_code=?""",
                 (TENANT_ID, code)).fetchone()
         elif category == "UNIT":
             building_code, _, unit_number = str(code).partition(":")
@@ -2155,6 +2172,26 @@ def register_g106_routes(app, connect, require_actor, audit,
             "valid_to": ("date", False, True),
             "notes": ("str", False, False),
         },
+        # G1-07 FIX-C (spec 3.2 / M-015): the parking lot master and
+        # the parking contract, shaped on the LEASE pattern (object +
+        # party + period + monthly amount).
+        "PARKING_LOT": {
+            "lot_code": ("str_id", True, True),
+            "building_key": ("str_id", True, True),
+            "monthly_rent": ("money", True, True),
+            "status": ("str", False, False),
+            "notes": ("str", False, False),
+        },
+        "PARKING_CONTRACT": {
+            "contract_code": ("str_id", True, True),
+            "lot_key": ("str_id", True, True),
+            "tenant_key": ("str_id", True, True),
+            "start_date": ("date", True, True),
+            "end_date": ("date", False, True),
+            "monthly_rent": ("money", True, True),
+            "status": ("str", False, False),
+            "notes": ("str", False, False),
+        },
         # Spec 7.3 (F1-F11, B4). Fields whose absence is a HELD
         # condition rather than a hard required error (evidence,
         # resolution keys judged in the B4 validation phase) are
@@ -2361,6 +2398,14 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "当事者キー": "party_key", "役割": "party_role",
                 "主担当": "is_primary", "効力開始日": "valid_from",
                 "効力終了日": "valid_to", "備考": "notes"},
+        "M7": {"区画キー": "__key__", "区画コード": "lot_code",
+               "物件キー": "building_key", "区画賃料": "monthly_rent",
+               "状態": "status", "備考": "notes"},
+        "M8": {"駐車契約キー": "__key__", "契約コード": "contract_code",
+               "区画キー": "lot_key", "当事者キー": "tenant_key",
+               "開始日": "start_date", "終了日": "end_date",
+               "区画賃料": "monthly_rent", "状態": "status",
+               "備考": "notes"},
         "F1": {"口座キー": "account_key", "証明額": "proven_amount",
                "未識別額": "unidentified_amount",
                "証拠ファイルID": "evidence_file_id", "備考": "notes"},
@@ -2429,6 +2474,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                    "M2": "部屋キー", "M4": "持分キー",
                    "M5": "契約キー", "M5U": "被覆キー",
                    "M6": "賃貸契約キー", "M6P": "契約当事者キー",
+                   "M7": "区画キー", "M8": "駐車契約キー",
                    "F1": "口座キー", "F2": "入金キー", "F3": "請求キー",
                    "F4": "敷金キー", "F5": "立替キー", "F6": "結転キー",
                    "F7": "修繕キー", "F8": "修繕キー", "F9": "精算キー",
@@ -2437,6 +2483,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                      "M2": "UNIT", "M4": "SHARE",
                      "M5": "MGMT_CONTRACT", "M5U": "CONTRACT_UNIT",
                      "M6": "LEASE", "M6P": "LEASE_PARTY",
+                     "M7": "PARKING_LOT", "M8": "PARKING_CONTRACT",
                      "F1": "OPENING_BALANCE",
                      "F2": "UNALLOCATED_PAYMENT",
                      "F3": "OPENING_RECEIVABLE", "F4": "DEPOSIT_HELD",
@@ -2587,6 +2634,31 @@ def register_g106_routes(app, connect, require_actor, audit,
                                             or due_day == 31):
                 errors.append(("E-VALUE", "payment_due_day",
                                "支払日は 1–28 又は 31 です"))
+        if category == "PARKING_LOT":
+            rent = normalized.get("monthly_rent")
+            if rent is not None and rent < 0:
+                errors.append(("E-VALUE", "monthly_rent",
+                               "区画賃料は 0 以上です"))
+            status = normalized.get("status")
+            if status is not None and status not in ("ACTIVE",
+                                                      "INACTIVE"):
+                errors.append(("E-VALUE", "status",
+                               "区画状態の値域が正しくありません"))
+        if category == "PARKING_CONTRACT":
+            rent = normalized.get("monthly_rent")
+            if rent is not None and rent < 0:
+                errors.append(("E-VALUE", "monthly_rent",
+                               "区画賃料は 0 以上です"))
+            start_date = normalized.get("start_date")
+            end_date = normalized.get("end_date")
+            if start_date and end_date and end_date < start_date:
+                errors.append(("E-VALUE", "end_date",
+                               "終了日は開始日以降です"))
+            status = normalized.get("status")
+            if status is not None and status not in ("ACTIVE",
+                                                      "ENDED"):
+                errors.append(("E-VALUE", "status",
+                               "駐車契約状態の値域が正しくありません"))
         if category == "LEASE_PARTY":
             role = normalized.get("party_role")
             if role is not None and role not in (
@@ -3483,6 +3555,53 @@ def register_g106_routes(app, connect, require_actor, audit,
                 "created_actor_type": "MIGRATION",
             })
             return "LEASE_PARTY", new_id
+        if category == "PARKING_LOT":
+            building = resolve_ref_entity(
+                db, job, "BUILDING", payload.get("building_key"))
+            if building is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "駐車区画の物件を解決できません")
+            new_id = insert(db, actor, "parking_lots", {
+                "lot_code": payload.get("lot_code"),
+                "building_id": building[1],
+                "monthly_rent": payload.get("monthly_rent"),
+                "status": payload.get("status") or "ACTIVE",
+                "notes": payload.get("notes"),
+            })
+            return "PARKING_LOT", new_id
+        if category == "PARKING_CONTRACT":
+            lot = resolve_ref_entity(
+                db, job, "PARKING_LOT", payload.get("lot_key"))
+            tenant = resolve_ref_entity(
+                db, job, "PARTY", payload.get("tenant_key"))
+            if lot is None or tenant is None:
+                raise _PostingFailure(
+                    "E-POST-TARGET", row["id"],
+                    "駐車場契約の区画／契約者を解決できません")
+            # Posting-time guard (defence in depth behind the
+            # validation E-DUP-BIZKEY): never land a second ACTIVE
+            # contract on a lot that already has one.
+            clash = db.execute(
+                """SELECT id FROM parking_contracts
+                   WHERE tenant_id=? AND parking_lot_id=?
+                     AND status='ACTIVE'""",
+                (TENANT_ID, lot[1])).fetchone()
+            if clash is not None:
+                raise _PostingFailure(
+                    "E-DUP-BIZKEY", row["id"],
+                    "同一区画に有効な駐車場契約が既に存在します")
+            new_id = insert(db, actor, "parking_contracts", {
+                "contract_code": payload.get("contract_code"),
+                "parking_lot_id": lot[1],
+                "tenant_party_id": tenant[1],
+                "start_date": payload.get("start_date"),
+                "end_date": payload.get("end_date"),
+                "monthly_rent": payload.get("monthly_rent"),
+                "status": payload.get("status") or "ACTIVE",
+                "notes": payload.get("notes"),
+            })
+            return "PARKING_CONTRACT", new_id
         raise _PostingFailure(
             "E-POST-TARGET", row["id"],
             f"object_category {category} の实体生成は未対応です")
@@ -3584,6 +3703,8 @@ def register_g106_routes(app, connect, require_actor, audit,
             elif _o["category"] == "LEASE":
                 contract_party_keys.update(
                     _n.get(k) for k in ("tenant_key", "guarantor_key"))
+            elif _o["category"] == "PARKING_CONTRACT":
+                contract_party_keys.add(_n.get("tenant_key"))
             elif _o["category"] == "LEASE_PARTY":
                 contract_party_keys.add(_n.get("party_key"))
         contract_party_keys.discard(None)
@@ -3704,6 +3825,40 @@ def register_g106_routes(app, connect, require_actor, audit,
                         outcome["errors"].append(
                             ("E-DUP-BIZKEY", "unit_number",
                              "部屋が既存实体と衝突しています"))
+
+        # FIX-C: parking lot business-key duplicates (the UNIT
+        # pattern): the same (building, lot_code) twice in one job,
+        # or a lot_code that already landed as an entity, is a hard
+        # E-DUP-BIZKEY. A row whose own root already exists is the
+        # idempotent / conflict path and is judged at posting.
+        for outcome in outcomes.values():
+            if outcome["category"] != "PARKING_LOT" \
+                    or outcome["errors"]:
+                continue
+            normalized = outcome["normalized"]
+            row = outcome["row"]
+            lot_code = normalized.get("lot_code")
+            building_key = normalized.get("building_key")
+            if lot_code is None or building_key is None:
+                continue
+            seen_key = ("PARKING_LOT", building_key, lot_code)
+            if seen_key in seen_codes \
+                    and seen_codes[seen_key] != row["source_record_key"]:
+                outcome["errors"].append(
+                    ("E-DUP-BIZKEY", "lot_code",
+                     "同一 job 内で区画が重複しています"))
+                continue
+            seen_codes.setdefault(seen_key, row["source_record_key"])
+            if resolved_target(outcome) is not None:
+                continue
+            existing = db.execute(
+                """SELECT id FROM parking_lots
+                   WHERE tenant_id=? AND lot_code=?""",
+                (TENANT_ID, lot_code)).fetchone()
+            if existing is not None:
+                outcome["errors"].append(
+                    ("E-DUP-BIZKEY", "lot_code",
+                     "区画コードが既存实体と衝突しています"))
 
         # W-MIRROR at validation time: when this job carries the
         # unit's SHARE group, the derived representative wins over the
@@ -4181,6 +4336,70 @@ def register_g106_routes(app, connect, require_actor, audit,
                         n.get("party_key")) is None:
                     _hold(outcome, "W-REF-UNRESOLVED", "party_key",
                           "当事者を解決できません")
+            elif category == "PARKING_LOT":
+                if outcome["errors"]:
+                    continue
+                if resolve_ref_entity(
+                        db, job, "BUILDING",
+                        n.get("building_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "building_key",
+                          "物件を解決できません")
+            elif category == "PARKING_CONTRACT":
+                if outcome["errors"]:
+                    continue
+                if resolve_ref_entity(
+                        db, job, "PARKING_LOT",
+                        n.get("lot_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "lot_key",
+                          "区画を解決できません")
+                if resolve_ref_entity(
+                        db, job, "PARTY",
+                        n.get("tenant_key")) is None:
+                    _hold(outcome, "W-REF-UNRESOLVED", "tenant_key",
+                          "契約者を解決できません")
+                if resolved_target(outcome) is None:
+                    existing = db.execute(
+                        """SELECT id FROM parking_contracts
+                           WHERE tenant_id=? AND contract_code=?""",
+                        (TENANT_ID,
+                         n.get("contract_code"))).fetchone()
+                    if existing is not None:
+                        outcome["errors"].append(
+                            ("E-DUP-BIZKEY", "contract_code",
+                             "契約コードが既存の駐車場契約と"
+                             "衝突しています"))
+                    # One ACTIVE contract per lot (the fixture form
+                    # of spec 3.2: 31 contracted lots, one contract
+                    # each): a second ACTIVE contract on the same
+                    # lot -- in this job or already landed -- is a
+                    # hard duplicate, judged on lot_key.
+                    lot_ref = resolve_ref_entity(
+                        db, job, "PARKING_LOT", n.get("lot_key"))
+                    if lot_ref is not None and not outcome["errors"]:
+                        clash = db.execute(
+                            """SELECT id FROM parking_contracts
+                               WHERE tenant_id=? AND parking_lot_id=?
+                                 AND status='ACTIVE'""",
+                            (TENANT_ID, lot_ref[1])).fetchone()
+                        if clash is not None:
+                            outcome["errors"].append(
+                                ("E-DUP-BIZKEY", "lot_key",
+                                 "同一区画に有効な駐車場契約が"
+                                 "既に存在します"))
+                    for other in outcomes.values():
+                        if other is outcome or other["errors"]:
+                            continue
+                        if other["category"] != "PARKING_CONTRACT":
+                            continue
+                        if other["row"]["id"] >= row["id"]:
+                            continue
+                        if other["normalized"].get("lot_key") \
+                                == n.get("lot_key"):
+                            outcome["errors"].append(
+                                ("E-DUP-BIZKEY", "lot_key",
+                                 "同一 job 内で同一区画への契約が"
+                                 "重複しています"))
+                            break
 
         # ---- B4 validation phase (spec section 7) ------------------
         opening_outcomes = [o for o in outcomes.values()
@@ -6054,8 +6273,9 @@ def register_g106_routes(app, connect, require_actor, audit,
             # MGMT_CONTRACT -> LEASE -> LEASE_PARTY (contract_units
             # children are handled in the B3 pass below).
             category_order = {"BUILDING": 0, "PARTY": 1, "UNIT": 2,
-                              "SHARE": 3, "MGMT_CONTRACT": 4, "LEASE": 5,
-                              "LEASE_PARTY": 6}
+                              "PARKING_LOT": 3, "SHARE": 4,
+                              "MGMT_CONTRACT": 5, "LEASE": 6,
+                              "LEASE_PARTY": 7, "PARKING_CONTRACT": 8}
             candidates.sort(key=lambda r: (
                 category_order.get(r["object_category"], 4), r["id"]))
             registered = 0
@@ -6166,7 +6386,8 @@ def register_g106_routes(app, connect, require_actor, audit,
                     entity_type, entity_id = resolved
                 elif category in ("BUILDING", "PARTY", "UNIT", "SHARE",
                                   "MGMT_CONTRACT", "LEASE",
-                                  "LEASE_PARTY") \
+                                  "LEASE_PARTY", "PARKING_LOT",
+                                  "PARKING_CONTRACT") \
                         and row["target_entity_id"] is None:
                     entity_type, entity_id = create_entity_for_row(
                         db, actor, job, row, share_units)
@@ -6872,10 +7093,10 @@ def register_g106_routes(app, connect, require_actor, audit,
     CELL_TEXT_LIMIT = 32_000
     SHEET_COUNT_LIMIT = 32
     CSV_WHITELIST = ({"M1", "M2", "M3", "M4", "M5", "M6"}
-                     | {"M5U", "M6P"}
+                     | {"M5U", "M6P", "M7", "M8"}
                      | {f"F{i}" for i in range(1, 12)})
     PARSEABLE_KINDS = {"M1", "M2", "M3", "M4",
-                       "M5", "M5U", "M6", "M6P"} \
+                       "M5", "M5U", "M6", "M6P", "M7", "M8"} \
         | {f"F{i}" for i in range(1, 12)}
 
     def parse_xlsx(content):
@@ -7582,7 +7803,8 @@ def register_g106_routes(app, connect, require_actor, audit,
     def d_master_structure(db, job):
         tables = {"BUILDING": "buildings", "PARTY": "parties", "UNIT": "units",
                   "SHARE": "ownership_shares", "MGMT_CONTRACT": "management_contracts",
-                  "LEASE": "leases"}
+                  "LEASE": "leases", "PARKING_LOT": "parking_lots",
+                  "PARKING_CONTRACT": "parking_contracts"}
         missing = []
         completeness = {}
         if job["track"] == "MASTER":
@@ -8436,7 +8658,9 @@ def register_g106_routes(app, connect, require_actor, audit,
                 tables = {"BUILDING": "buildings", "PARTY": "parties",
                           "UNIT": "units",
                           "MGMT_CONTRACT": "management_contracts",
-                          "LEASE": "leases"}
+                          "LEASE": "leases",
+                          "PARKING_LOT": "parking_lots",
+                          "PARKING_CONTRACT": "parking_contracts"}
                 table = tables.get(ref["entity_type"])
                 if table is None:
                     invalid("E-DISPOSITION-INPUT: entity_type が "
