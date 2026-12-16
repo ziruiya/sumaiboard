@@ -5223,12 +5223,40 @@ def add_g105_b4_schema(db):
     ensure_g105_b4_charge_types(db)
 
 
+# Spec charge-type dictionary (FIX-D, F-X2-5): the E09 initial fee
+# items with their default beneficiary / tax / flag attributes --
+# the same attribute set the sample seed (seed_rental) registers --
+# plus the two formally registered additions USAGE_DAMAGES
+# (PATCH-02-05) and GUARANTEE_FEE (CF-05-10).  Tuple shape:
+# (charge_code, charge_name, beneficiary_type, tax_category,
+#  refundable, recurring, settlement_eligible).
+SPEC_CHARGE_TYPES = (
+    ("RENT", "家賃", "OWNER", "EXEMPT", 0, 1, 1),
+    ("COMMON_FEE", "共益費", "OWNER", "EXEMPT", 0, 1, 1),
+    ("KEY_MONEY", "礼金", "OWNER", "EXEMPT", 0, 0, 1),
+    ("DEPOSIT", "敷金", "CUSTODY", "OUT_OF_SCOPE", 1, 0, 0),
+    ("RENEWAL", "更新料", "OWNER", "EXEMPT", 0, 0, 1),
+    ("RENEWAL_ADMIN", "更新事務手数料", "COMPANY", "TAXABLE", 0, 0, 0),
+    ("BROKERAGE", "仲介手数料", "COMPANY", "TAXABLE", 0, 0, 0),
+    ("MANAGEMENT", "管理料", "COMPANY", "TAXABLE", 0, 0, 0),
+    ("REPAIR", "修繕費", "COST_BEARER", "TAXABLE", 0, 0, 1),
+    ("USAGE_DAMAGES", "占有使用料", "OWNER", "EXEMPT", 0, 0, 1),
+    ("GUARANTEE_FEE", "保証料", "COMPANY", "EXEMPT", 0, 0, 1),
+)
+
+CHARGE_TYPE_BENEFICIARIES = ("OWNER", "COMPANY", "CUSTODY",
+                             "COST_BEARER")
+CHARGE_TYPE_TAX_CATEGORIES = ("EXEMPT", "TAXABLE", "OUT_OF_SCOPE")
+
+
 def ensure_g105_b4_charge_types(db):
     """Charge-type registration (PATCH-02-05 fee value domain +
-    CF-05-10 GUARANTEE_FEE): master rows per tenant; idempotent.
-    Runs at migration v23 AND from the every-boot startup gate,
-    because at migration time the tenants master / charge-type seed
-    rows do not exist yet (demo seeding runs afterwards)."""
+    CF-05-10 GUARANTEE_FEE + FIX-D spec dictionary): master rows per
+    tenant; idempotent (INSERT IGNORE on UNIQUE(tenant_id,
+    charge_code) -- an existing row is never rewritten).  Runs at
+    migration v23 AND from the every-boot startup gate, because at
+    migration time the tenants master / charge-type seed rows do
+    not exist yet (demo seeding runs afterwards)."""
     tenants = db.execute(
         """SELECT id AS tenant_id FROM tenants
            UNION SELECT DISTINCT tenant_id FROM charge_types"""
@@ -5236,18 +5264,19 @@ def ensure_g105_b4_charge_types(db):
     for row in tenants:
         tenant_id = row["tenant_id"] if isinstance(row, dict) \
             else row[0]
-        for code, name, beneficiary in (
-                ("USAGE_DAMAGES", "占有使用料", "OWNER"),
-                ("GUARANTEE_FEE", "保証料", "COMPANY")):
+        for code, name, beneficiary, tax, refundable, recurring, \
+                eligible in SPEC_CHARGE_TYPES:
             db.execute(
                 """INSERT IGNORE INTO charge_types
                    (tenant_id, charge_code, charge_name,
                     beneficiary_type, tax_category, refundable,
                     recurring, settlement_eligible, status,
                     created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'EXEMPT', 0, 0, 1, 'ACTIVE',
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE',
                            UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))""",
-                (tenant_id, code, name, beneficiary))
+                (tenant_id, code, name, beneficiary, tax, refundable,
+                 recurring, eligible))
+
 
 
 def verify_g105_b4_schema(db):
@@ -8014,7 +8043,7 @@ def register_rental_routes(app, connect, require_actor, audit):
                 for match in re.finditer(
                     r"(\w+) (BIGINT|INT|TINYINT|DATETIME|DATE|VARCHAR|TEXT|DECIMAL|BOOLEAN|JSON)"
                     r"(?:\((\d+)(?:,(\d+))?\))?( NOT NULL)?(?=,|\s*$)", TABLE_DEFINITIONS[table], re.M)}
-        for table in (*editable, "rent_charges", "payments", "payment_allocations",
+        for table in (*editable, "charge_types", "rent_charges", "payments", "payment_allocations",
                       "work_orders", "complaints", "inspections", "owner_settlements",
                       "settlement_lines", "owner_remittances")
     }
@@ -8802,6 +8831,44 @@ def register_rental_routes(app, connect, require_actor, audit):
                 """SELECT id, charge_code, charge_name FROM charge_types
                    WHERE tenant_id=? AND status='ACTIVE' ORDER BY id LIMIT ? OFFSET ?""", (TENANT_ID, limit, offset),
             ).fetchall()
+
+    @router.post("/charge-types", status_code=201,
+                 dependencies=[Depends(require_staff)])
+    def create_charge_type(payload: dict, actor=Depends(require_staff)):
+        # FIX-D (F-X2-5): charge-type creation path.  Gate follows the
+        # existing master-data creation convention (require_staff, the
+        # same gate as the GET above and the generic resource POSTs);
+        # the frozen specs do not name a narrower role for this master.
+        def create(db):
+            values = fields(
+                "charge_types", payload,
+                ("charge_code", "charge_name", "beneficiary_type",
+                 "tax_category", "refundable", "recurring",
+                 "settlement_eligible"),
+                create=True)
+            code = values["charge_code"]
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}", code):
+                invalid("費目コードは英大文字で始まる英数字・"
+                        "アンダースコア40字以内で指定してください")
+            if values["beneficiary_type"] not in \
+                    CHARGE_TYPE_BENEFICIARIES:
+                invalid("受益者種別が正しくありません"
+                        "（beneficiary_type）")
+            if values["tax_category"] not in \
+                    CHARGE_TYPE_TAX_CATEGORIES:
+                invalid("税区分が正しくありません（tax_category）")
+            if db.execute(
+                    """SELECT 1 FROM charge_types
+                       WHERE tenant_id=? AND charge_code=?""",
+                    (TENANT_ID, code)).fetchone():
+                conflict("同じ費目コードが既に登録されています")
+            values["status"] = "ACTIVE"
+            row_id = insert(db, actor, "charge_types", values)
+            audit(db, actor.user_id, "rental.charge_types.created",
+                  "charge_types", row_id, "登録")
+            return detail(db, "charge_types", row_id)
+        return write(create)
+
 
     def register_resource(table):
         dependencies = [Depends(require_staff)]
