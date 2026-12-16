@@ -326,6 +326,7 @@ ERROR_CATALOG = frozenset({
     "W-SEGMENT-OCCUPIED", "W-SEGMENT-OVERFLOW",
     "W-DECLARATION-UNKNOWN", "E-DECLARATION-MISSING",
     "E-REVALIDATION", "E-SEGMENT-OVERFLOW", "E-TRACK-MIX",
+    "E-OPENING-NONCANDIDATE",
     # B6 module A additions (operation_cases / go-live report)
     "E-CASE-TYPE", "E-CASE-OWNER", "E-CASE-REF", "E-CASE-DUE",
     "E-CASE-IMPACT", "E-CASE-CONFIRMATION", "E-CASE-CODE-DUP",
@@ -5057,6 +5058,127 @@ def register_g106_routes(app, connect, require_actor, audit,
         payloads = {r["id"]: _loads(r["normalized_payload"]) or {}
                     for r in rows}
 
+        def _source_amount(row, payload):
+            category = row["object_category"]
+            if category == "OPENING_BALANCE":
+                return int(payload.get("proven_amount") or 0)
+            if category == "DEPOSIT_HELD":
+                return (int(payload.get("received_amount") or 0)
+                        - int(payload.get("refunded_amount") or 0)
+                        - int(payload.get("transferred_amount") or 0))
+            if category == "ADVANCE_TAKEN_OVER":
+                return (int(payload.get("historical_paid_amount") or 0)
+                        + int(payload.get(
+                            "opening_receivable_amount") or 0))
+            if category == "REPAIR_PAYABLE_RESERVED":
+                return int(payload.get("deduction_amount") or 0)
+            if category == "UNRESOLVED":
+                return 0
+            return int(payload.get("amount") or 0)
+
+        # ---- FIX-B (F-X2-3) pre-landing atomicity gate -------------
+        # An OPENING job that claims completeness -- its plan declares
+        # REQUIRED scopes for OPENING categories, or the job carries
+        # declared_totals -- must land all-or-nothing (INV-D). Before
+        # any landing write, inside this same transaction:
+        #   (a) every staging row of the job must be a candidate: a
+        #       HELD / REJECTED row anywhere in the job stops the
+        #       posting, so a VALID row can never land ahead of a
+        #       held family (the X2 partial-landing shape);
+        #   (b) no row may carry an identity outside the plan's
+        #       REQUIRED OPENING identity scopes (scope completeness
+        #       itself is plan-level, judged across the plan's jobs);
+        #   (c) the declared totals (count / amount, in total and per
+        #       category, in the shapes job creation accepts) must
+        #       reconcile against ALL staging rows -- a VALID-flagged
+        #       row whose amount diverges from the declared canonical
+        #       totals stops the posting itself.
+        # Jobs that claim neither (partial-scope test jobs, the B1
+        # zero-candidate pass-through) keep the legacy subset
+        # behaviour. Failure raises _PostingFailure: the whole
+        # transaction rolls back and the job takes the re-enterable
+        # POST_FAILED form.
+        all_rows = db.execute(
+            """SELECT * FROM import_staging_rows
+               WHERE tenant_id=? AND job_id=? ORDER BY id""",
+            (TENANT_ID, job_id)).fetchall()
+        plan = None
+        if job["plan_id"]:
+            plan = db.execute(
+                """SELECT * FROM onboarding_plans
+                   WHERE tenant_id=? AND id=?""",
+                (TENANT_ID, job["plan_id"])).fetchone()
+        scopes = (_loads(plan["required_scopes"]) or {}) if plan else {}
+        required_opening = {
+            category: entry for category, entry in scopes.items()
+            if isinstance(entry, dict)
+            and entry.get("status") == "REQUIRED"
+            and category in OPENING_CATEGORIES}
+        declared_totals = _loads(job["declared_totals"]) or {}
+        if all_rows and (required_opening or declared_totals):
+            candidate_ids = {r["id"] for r in rows}
+            noncandidate = [r for r in all_rows
+                            if int(r["candidate_flag"]) != 1
+                            or r["id"] not in candidate_ids]
+            if noncandidate:
+                first = noncandidate[0]
+                raise _PostingFailure(
+                    "E-OPENING-NONCANDIDATE", first["id"],
+                    "E-OPENING-NONCANDIDATE: 完全性を宣言した OPENING "
+                    "job に未候補行（HELD／REJECTED）が残っています"
+                    f"（{first['object_category']} "
+                    f"{first['source_record_key']}）-- 落位は全か無かです")
+            # Identity completeness is NOT gated per job: it is a
+            # plan-level judgement (plan_completeness aggregates all
+            # jobs of a plan), a plan may be completed by several jobs,
+            # and declared identity_keys are not guaranteed to be
+            # literal source_record_keys. The posting gate enforces
+            # only (a) no non-candidate rows and (b) the declared-
+            # totals reconciliation below.
+            if declared_totals:
+                all_payloads = {
+                    r["id"]: _loads(r["normalized_payload"]) or {}
+                    for r in all_rows}
+                if declared_totals.get("count") is not None \
+                        and int(declared_totals["count"]) != len(all_rows):
+                    raise _PostingFailure(
+                        "E-CTRL-TOTAL", None,
+                        "E-CTRL-TOTAL: 宣言件数 "
+                        f"{declared_totals['count']} が staging 全行 "
+                        f"{len(all_rows)} 件と一致しません")
+                for category, n in \
+                        (declared_totals.get("counts") or {}).items():
+                    actual = sum(1 for r in all_rows
+                                 if r["object_category"] == category)
+                    if int(n) != actual:
+                        raise _PostingFailure(
+                            "E-CTRL-TOTAL", None,
+                            "E-CTRL-TOTAL: 宣言件数 "
+                            f"（{category}={n}）が staging "
+                            f"{actual} 件と一致しません")
+                total_amount = sum(
+                    _source_amount(r, all_payloads[r["id"]])
+                    for r in all_rows)
+                if declared_totals.get("amount") is not None \
+                        and int(declared_totals["amount"]) != total_amount:
+                    raise _PostingFailure(
+                        "E-CTRL-TOTAL", None,
+                        "E-CTRL-TOTAL: 宣言合計 "
+                        f"{declared_totals['amount']} が staging 全行の "
+                        f"金額合計 {total_amount} と一致しません")
+                for category, amt in \
+                        (declared_totals.get("amounts") or {}).items():
+                    actual = sum(
+                        _source_amount(r, all_payloads[r["id"]])
+                        for r in all_rows
+                        if r["object_category"] == category)
+                    if int(amt) != actual:
+                        raise _PostingFailure(
+                            "E-CTRL-TOTAL", None,
+                            "E-CTRL-TOTAL: 宣言合計 "
+                            f"（{category}={amt}）が staging 金額合計 "
+                            f"{actual} と一致しません")
+
         # ---- section 7.6 in-transaction revalidation (M-057) -------
         def _revalidate_account(row, account_code):
             account = find_fund_account(db, account_code)
@@ -5179,23 +5301,6 @@ def register_g106_routes(app, connect, require_actor, audit,
             return (f"{job['source_system']}:{job['source_namespace']}:"
                     f"{category}:{record}"), record
 
-        def _source_amount(row, payload):
-            category = row["object_category"]
-            if category == "OPENING_BALANCE":
-                return int(payload.get("proven_amount") or 0)
-            if category == "DEPOSIT_HELD":
-                return (int(payload.get("received_amount") or 0)
-                        - int(payload.get("refunded_amount") or 0)
-                        - int(payload.get("transferred_amount") or 0))
-            if category == "ADVANCE_TAKEN_OVER":
-                return (int(payload.get("historical_paid_amount") or 0)
-                        + int(payload.get(
-                            "opening_receivable_amount") or 0))
-            if category == "REPAIR_PAYABLE_RESERVED":
-                return int(payload.get("deduction_amount") or 0)
-            if category == "UNRESOLVED":
-                return 0
-            return int(payload.get("amount") or 0)
 
         def _make_obligation(row, payload, *, status, debit_status):
             contract = resolve_ref_entity(db, job, "MGMT_CONTRACT",
