@@ -6292,6 +6292,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                        AND status='ACTIVE'
                        AND registration_revoked_at IS NULL
                        ORDER BY id""", (TENANT_ID,)).fetchall()]
+            # FIX-F (F-04): gate coverage symmetric with
+            # settlements/generate -- the revoked-entity pre-check
+            # above runs first (same order as settlements/generate),
+            # then, while the first-month gate is closed, this
+            # operation is refused in the same form.
+            if g106_first_month_gate_blocks(db, "management_fee_generate"):
+                raise HTTPException(403, "E-GATE-CLOSED: first-month gate is closed for management_fee_generate")
             status = _month_status(db, month)
             if status in ("PREPARED", "CLOSED"):
                 return {"period_month": month, "results": [
