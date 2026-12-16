@@ -2775,6 +2775,66 @@ def account_list(actor: CurrentActor = Depends(require_actor)):
         ]}
 
 
+class AccountCreateInput(BaseModel):
+    employee_code: str
+    display_name: str
+    role: str
+    store_id: Optional[int] = None
+    initial_password: str
+
+
+@app.post("/api/accounts", status_code=201)
+def create_account(payload: AccountCreateInput,
+                   actor: CurrentActor = Depends(require_actor)):
+    # FIX-A (G1-07 X2 verdict, F-X2-1/F-X2-2/F-X2-6): the missing
+    # user-creation path. Creation is limited to the existing
+    # administrator (spec G1-01 section 2.3: the bootstrap
+    # administrator holds role "executive"; ACCOUNT_ROLES maps the
+    # legacy "administrator" alias to "executive"). The role set is
+    # exactly the existing account-management set used by
+    # PUT /api/accounts/{user_id}/role (hq_finance is reachable via
+    # the "finance"/"hq_staff" aliases). The new account starts
+    # ACTIVE with must_change_password=1 and no MFA enrolled, so the
+    # existing authentication pipeline (G1-01 section 4.3) forces a
+    # password change at first login and then MFA enrolment for the
+    # mandatory roles {executive, hq_finance, manager}. No
+    # separation-of-duties check is altered by this endpoint.
+    if _normalized_role(actor.account_role) != "executive":
+        raise HTTPException(403, "この操作を行う権限がありません")
+    roles = {"executive", "administrator", "hq_staff", "store_manager", "advisor", "finance", "hr"}
+    employee_code = (payload.employee_code or "").strip().upper()
+    display_name = (payload.display_name or "").strip()
+    if payload.role not in roles or (payload.role in ("advisor", "store_manager") and not payload.store_id):
+        raise HTTPException(422, "ロールまたは店舗を指定してください")
+    if not employee_code or len(employee_code) > 30:
+        raise HTTPException(422, "社員コードは1〜30文字で入力してください")
+    if not display_name or len(display_name) > 120:
+        raise HTTPException(422, "表示名は1〜120文字で入力してください")
+    with connect() as db:
+        validate_password(db, payload.initial_password)
+        if payload.store_id and not db.execute("SELECT id FROM stores WHERE id=?", (payload.store_id,)).fetchone():
+            raise HTTPException(422, "指定した店舗がありません")
+        if db.execute("SELECT id FROM users WHERE employee_code=?", (employee_code,)).fetchone():
+            raise HTTPException(409, "この社員コードは既に使用されています")
+        store_id = payload.store_id if payload.role in ("advisor", "store_manager") else None
+        encoded_pw = hash_secret(payload.initial_password)
+        now = now_jst()
+        user_id = db.execute(
+            """INSERT INTO users(name,role,store_id,employee_code,public_id,display_name,
+               password_hash,account_status,must_change_password,auth_epoch)
+               VALUES(?,?,?,?,?,?,?,?,1,1)""",
+            (display_name, payload.role, store_id, employee_code, str(uuid.uuid4()),
+             display_name, encoded_pw, "ACTIVE"),
+        ).lastrowid
+        db.execute("INSERT INTO password_history(user_id,password_hash,created_at) VALUES(?,?,?)",
+                   (user_id, encoded_pw, now))
+        audit(db, actor.user_id, "account.created", "user", user_id,
+              f"employee_code={employee_code}; role={payload.role}; store_id={store_id}")
+    return {"id": user_id, "employee_code": employee_code, "display_name": display_name,
+            "role": payload.role, "store_id": store_id, "account_status": "ACTIVE",
+            "must_change_password": True}
+
+
 class AccountStatusInput(BaseModel):
     account_status: str
     version: int
