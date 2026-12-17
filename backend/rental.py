@@ -9705,6 +9705,112 @@ def register_rental_routes(app, connect, require_actor, audit):
 
         return write(operation)
 
+    @router.post("/maintenance/recompose-terms-snapshot-fee-plan-keys")
+    def recompose_terms_snapshot_fee_plan_keys(payload: dict = None,
+                                               actor=Depends(require_staff)):
+        """FIX-K WS-1 (F-R5-04): the regular recomposition path for
+        terms versions whose embedded terms_snapshot lacks the
+        top-level fee_plan_id key (the g106 migration shape). Target
+        identification is by snapshot SHAPE only: the contract's
+        current terms version (resolved exactly like WS-B) whose
+        terms_snapshot has no top-level fee_plan_id. The recomposed
+        values are derived ONLY from the contract row's frozen
+        fee_plan_id / fee_plan_version. Before applying, the embedded
+        fee_plan_snapshot's plan_code / plan_version are verified
+        against the fee_plans row the contract row references; a
+        mismatch is skipped fail-closed with a counted reason
+        (FEE_PLAN_MISSING / PLAN_SNAPSHOT_MISMATCH / NO_TERMS_VERSION).
+        The application is a re-synthesis of the EXISTING version's
+        embedded snapshot (the two keys are added; every other
+        embedded element is unchanged) -- no new terms version is
+        created, the g102 amendment path is not used, and the contract
+        row is not modified. payee_party_id is NOT added (ruling K-1:
+        adding it would change the RW-8 proof structure). fee_segments'
+        required shape is not weakened. Re-running is a no-op."""
+
+        def operation(db):
+            today = date.today()
+            contracts = db.execute(
+                "SELECT * FROM management_contracts WHERE tenant_id=? ORDER BY id",
+                (TENANT_ID,),
+            ).fetchall()
+            recomposed, already_ok = [], 0
+            skipped = {}
+
+            def skip(contract_id, reason):
+                skipped.setdefault(reason, []).append(contract_id)
+
+            for raw in contracts:
+                contract = decode(dict(raw))
+                contract_id = contract["id"]
+                version_row = db.execute(
+                    """SELECT * FROM contract_terms_versions
+                       WHERE tenant_id=? AND contract_id=?
+                         AND version_status<>'SUPERSEDED'
+                         AND effective_from<=?
+                         AND (effective_to IS NULL OR effective_to>?)
+                       ORDER BY effective_from DESC, terms_version DESC
+                       LIMIT 1""",
+                    (TENANT_ID, contract_id, today, today),
+                ).fetchone()
+                if version_row is None:
+                    skip(contract_id, "NO_TERMS_VERSION")
+                    continue
+                terms_snapshot = version_row["terms_snapshot"]
+                if isinstance(terms_snapshot, str):
+                    terms_snapshot = json.loads(terms_snapshot)
+                if not isinstance(terms_snapshot, dict):
+                    terms_snapshot = {}
+                if terms_snapshot.get("fee_plan_id") is not None:
+                    already_ok += 1
+                    continue
+                plan = None
+                if contract.get("fee_plan_id") is not None:
+                    plan = db.execute(
+                        "SELECT * FROM fee_plans WHERE tenant_id=? AND id=?",
+                        (TENANT_ID, contract["fee_plan_id"]),
+                    ).fetchone()
+                if plan is None:
+                    skip(contract_id, "FEE_PLAN_MISSING")
+                    continue
+                embedded = terms_snapshot.get("fee_plan_snapshot")
+                if isinstance(embedded, dict) and embedded:
+                    if embedded.get("plan_code") != plan["plan_code"] or \
+                            int(embedded.get("plan_version") or 0) != \
+                            int(plan["plan_version"]):
+                        skip(contract_id, "PLAN_SNAPSHOT_MISMATCH")
+                        continue
+                fresh_snapshot = dict(terms_snapshot)
+                fresh_snapshot["fee_plan_id"] = contract["fee_plan_id"]
+                fresh_snapshot["fee_plan_version"] = \
+                    contract["fee_plan_version"]
+                update(db, actor, "contract_terms_versions",
+                       dict(version_row),
+                       {"terms_snapshot": json.dumps(fresh_snapshot,
+                                                     ensure_ascii=False)})
+                recomposed.append(contract_id)
+            result = {
+                "examined": len(contracts),
+                "recomposed": len(recomposed),
+                "already_has_fee_plan_id": already_ok,
+                "skipped": sum(len(ids) for ids in skipped.values()),
+                "skip_reasons": {reason: len(ids)
+                                 for reason, ids in skipped.items()},
+                "skipped_contract_ids": skipped,
+                "recomposed_contract_ids": recomposed,
+            }
+            audit(db, actor.user_id,
+                  "rental.maintenance.terms_snapshot_fee_plan_keys_recomposed",
+                  "management_contracts", None,
+                  f"examined={result['examined']} "
+                  f"recomposed={result['recomposed']} "
+                  f"already_has_fee_plan_id={already_ok} "
+                  f"skipped={result['skipped']} "
+                  f"skip_reasons={result['skip_reasons']}")
+            return result
+
+        return write(operation)
+
     def parking_charge_values(parking, contract, charge_type, month,
                               last_day):
         """FIX-I WS2 (F-R5-02): build a parking rent_charges row with the

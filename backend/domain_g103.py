@@ -7113,10 +7113,18 @@ def register_g103_routes(app, connect, require_actor, audit,
             if not snapshot.get("settlement_eligible", True):
                 continue
             detail = db.execute(
-                """SELECT allocation_date FROM payment_allocations
-                   WHERE tenant_id=? AND id=?""",
+                """SELECT p.received_date AS received_date
+                   FROM payment_allocations a
+                   JOIN payments p ON p.tenant_id=a.tenant_id
+                     AND p.id=a.payment_id
+                   WHERE a.tenant_id=? AND a.id=?""",
                 (TENANT_ID, alloc["id"])).fetchone()
-            eligible_month = max(_month_of(detail["allocation_date"]),
+            # FIX-K WS-2 (F-R5-05, ruling K-3 form (a)): the eligible
+            # month is a business-date attribution -- the month of the
+            # payment's received_date -- never the execution timestamp
+            # (allocation_date). allocation_date itself is NOT rewritten
+            # (history untouched); posting dates stay execution dates.
+            eligible_month = max(_month_of(detail["received_date"]),
                                  charge["service_month"])
             if eligible_month > month:
                 continue
@@ -8423,9 +8431,33 @@ def register_g103_routes(app, connect, require_actor, audit,
                 migration_batch_id=None))
             entry_id = None
             if values.get("bank_txn_id"):
-                # Bank line first: evidence link only, cash counted once
-                # at import/conversion (section 3.6 single-count rule).
+                # FIX-K WS-4 (F-R5-08, ruling K-6 form (i)): the refund
+                # books its EXPENSE_REFUND ledger entry in THIS
+                # transaction and binds it, exactly like the no-bank-txn
+                # branch below. The entry carries the bank fact identity
+                # in its reason (banktxn:{id}) -- the form the
+                # bank_evidence_consumed claim union reads -- so
+                # isolate_txn / convert_txn can never book the same bank
+                # fact a second time (section 3.6 single-count rule).
                 get(db, "bank_transactions", int(values["bank_txn_id"]))
+                if original["payer_fund_source"] != "DIRECT_PARTY" \
+                        and original["fund_account_id"]:
+                    account = get(db, "fund_accounts",
+                                  int(original["fund_account_id"]))
+                    entry_id = ledger103(
+                        db, actor, account_id=account["id"],
+                        contract_id=int(item["management_contract_id"]),
+                        category="COMPANY_FUNDS" if account["account_type"] == "COMPANY_FUNDS" else "OWNER_OTHER",
+                        entry_type="EXPENSE_REFUND", direction="IN",
+                        amount=int(values["amount"]), posting=_today_jst(),
+                        source_type="EXPENSE_REFUND", source_id=reversal_id,
+                        group=f"refund:{reversal_id}",
+                        reason=f"banktxn:{int(values['bank_txn_id'])}",
+                        accounting_month=accounting_month)
+                    db.execute(
+                        """UPDATE expense_payments SET fund_ledger_entry_id=?
+                           WHERE tenant_id=? AND id=?""",
+                        (entry_id, TENANT_ID, reversal_id))
             elif original["payer_fund_source"] != "DIRECT_PARTY" \
                     and original["fund_account_id"]:
                 account = get(db, "fund_accounts", int(original["fund_account_id"]))
@@ -14128,6 +14160,226 @@ def register_g103_routes(app, connect, require_actor, audit,
                     "evidence_ref": values["evidence_ref"]}
         return write(operation)
 
+
+    # ------------------------------------------------------------------
+    # FIX-K WS-4 correction path + WS-5 snapshot recomposition
+    # (WS-B-type authorised + audited maintenance operations)
+    # ------------------------------------------------------------------
+    @router.post("/maintenance/bind-expense-refund-ledger-entries")
+    def bind_expense_refund_ledger_entries(payload: dict = None,
+                                           actor=Depends(finance)):
+        """FIX-K WS-4 correction path (contract 7.4 + addendum B,
+        ruling K-8): for already-posted refund payments that still
+        have no bound fund ledger entry (identified by the 7.3
+        predicate -- payer_fund_source='COMPANY_FUNDS',
+        entry_kind='ACTUAL', fund_ledger_entry_id IS NULL, restricted
+        to refund rows, i.e. reversal_of_id IS NOT NULL; DIRECT_PARTY
+        is structurally excluded by the fund-source condition), book
+        the correction entry through the regular path
+        (source_type='EXPENSE_REFUND', source_id = the payment id, IN,
+        the original expense's fund category) and bind it in the same
+        transaction. Attribution is the original refund's
+        accounting_month; when that month is locked (PREPARED/CLOSED)
+        it is carried forward with the product's own _next_open_month
+        semantics and the carry is recorded in the audit / reason.
+        posting_date is the correction's execution date. The entry
+        carries the banktxn:{id} carrier (ruling K-6) whenever the
+        refund's bank_evidence_ref names one, so the bank fact cannot
+        be booked again via isolate/convert. No direct DB writes;
+        re-running is a no-op."""
+
+        def operation(db):
+            targets = db.execute(
+                """SELECT * FROM expense_payments WHERE tenant_id=?
+                     AND payer_fund_source='COMPANY_FUNDS'
+                     AND entry_kind='ACTUAL'
+                     AND fund_ledger_entry_id IS NULL
+                     AND reversal_of_id IS NOT NULL
+                   ORDER BY id""",
+                (TENANT_ID,)).fetchall()
+            corrected, carried = [], []
+            skipped = {}
+
+            def skip(payment_id, reason):
+                skipped.setdefault(reason, []).append(payment_id)
+
+            for payment in targets:
+                payment = dict(payment)
+                if not payment.get("fund_account_id"):
+                    skip(payment["id"], "NO_FUND_ACCOUNT")
+                    continue
+                item = db.execute(
+                    """SELECT * FROM expense_items WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, payment["expense_item_id"])).fetchone()
+                account = db.execute(
+                    """SELECT * FROM fund_accounts WHERE tenant_id=? AND id=?""",
+                    (TENANT_ID, payment["fund_account_id"])).fetchone()
+                if item is None or account is None:
+                    skip(payment["id"], "CONTEXT_MISSING")
+                    continue
+                base_month = payment["accounting_month"]
+                if isinstance(base_month, str):
+                    base_month = date.fromisoformat(base_month[:10])
+                base_month = base_month.replace(day=1)
+                target_month = base_month
+                reason_parts = []
+                ref = payment.get("bank_evidence_ref") or ""
+                if isinstance(ref, str) and ref.startswith("banktxn:"):
+                    reason_parts.append(ref)
+                if _month_status(db, base_month) in ("PREPARED", "CLOSED"):
+                    target_month = _next_open_month(db, base_month)
+                    carried.append(payment["id"])
+                    reason_parts.append(
+                        f"carried_from:{base_month.strftime('%Y-%m')} "
+                        f"(locked) to:{target_month.strftime('%Y-%m')}")
+                reason_parts.append(
+                    f"fixk-ws4-correction:payment:{payment['id']}")
+                lock_periods(db, [target_month])
+                entry_id = ledger103(
+                    db, actor, account_id=int(account["id"]),
+                    contract_id=int(item["management_contract_id"]),
+                    category="COMPANY_FUNDS" if account["account_type"] == "COMPANY_FUNDS" else "OWNER_OTHER",
+                    entry_type="EXPENSE_REFUND", direction="IN",
+                    amount=int(payment["paid_amount"]),
+                    posting=_today_jst(),
+                    source_type="EXPENSE_REFUND",
+                    source_id=int(payment["id"]),
+                    group=f"refund-correction:{payment['id']}",
+                    reason=" ".join(reason_parts),
+                    accounting_month=target_month)
+                db.execute(
+                    """UPDATE expense_payments SET fund_ledger_entry_id=?
+                       WHERE tenant_id=? AND id=?""",
+                    (entry_id, TENANT_ID, payment["id"]))
+                corrected.append(payment["id"])
+            result = {
+                "examined": len(targets),
+                "corrected": len(corrected),
+                "skipped": sum(len(ids) for ids in skipped.values()),
+                "skip_reasons": {r: len(ids) for r, ids in skipped.items()},
+                "skipped_payment_ids": skipped,
+                "corrected_payment_ids": corrected,
+                "carried_payment_ids": carried,
+            }
+            audit103(db, actor, "g103.maintenance.expense_refund_bindings",
+                     "expense_payments", None,
+                     note=f"examined={result['examined']} "
+                          f"corrected={result['corrected']} "
+                          f"skipped={result['skipped']} "
+                          f"skip_reasons={result['skip_reasons']} "
+                          f"carried={carried}")
+            return result
+
+        return write(operation)
+
+    @router.post("/maintenance/recompose-obligation-destination-kana")
+    def recompose_obligation_destination_kana(payload: dict = None,
+                                              actor=Depends(finance)):
+        """FIX-K WS-5 A.2 (F-R5-06 layer 2, ruling K-10 form beta):
+        recompose ONLY the two kana fields of an obligation's frozen
+        destination_snapshot from the payee's current ACTIVE
+        destination version (the version obligation generation would
+        select today). Targets: obligations whose snapshot lacks a
+        kana key or holds NULL for it, while the current ACTIVE
+        version holds a non-NULL value. Identity guard: the snapshot's
+        bank_code / branch_code / bank_account_type /
+        bank_account_number / bank_account_holder must ALL equal the
+        current ACTIVE version -- a mismatch is a destination change,
+        not a kana completion, and is skipped. Only UNEXECUTED
+        obligations are eligible (no generated file, no recorded
+        payment result). The audit records kana presence before/after;
+        every other snapshot element is unchanged; re-running is a
+        no-op. No direct DB writes."""
+
+        def operation(db):
+            obligations = db.execute(
+                "SELECT * FROM remittance_obligations WHERE tenant_id=? "
+                "ORDER BY id",
+                (TENANT_ID,)).fetchall()
+            recomposed = []
+            skipped = {}
+
+            def skip(obligation_id, reason):
+                skipped.setdefault(reason, []).append(obligation_id)
+
+            for raw in obligations:
+                obligation = dict(raw)
+                oid = obligation["id"]
+                snapshot = _json_of(obligation["destination_snapshot"],
+                                    {}) or {}
+                if snapshot.get("bank_name_kana") and \
+                        snapshot.get("branch_name_kana"):
+                    continue
+                executed = db.execute(
+                    """SELECT a.id FROM remittance_attempts a
+                       LEFT JOIN remittance_batches b
+                         ON b.tenant_id=a.tenant_id AND b.id=a.batch_id
+                       WHERE a.tenant_id=? AND a.obligation_id=?
+                         AND (a.result IS NOT NULL OR b.file_id IS NOT NULL)
+                       LIMIT 1""",
+                    (TENANT_ID, oid)).fetchone()
+                if executed is not None:
+                    skip(oid, "ALREADY_EXECUTED")
+                    continue
+                payee_id = snapshot.get("payee_party_id")
+                dest = None
+                if payee_id is not None:
+                    dest = db.execute(
+                        """SELECT * FROM remittance_destinations
+                           WHERE tenant_id=? AND payee_party_id=?
+                             AND status='ACTIVE'
+                             AND effective_from<=?
+                           ORDER BY effective_from DESC,
+                             destination_version DESC LIMIT 1""",
+                        (TENANT_ID, int(payee_id), date.today())).fetchone()
+                if dest is None:
+                    skip(oid, "NO_ACTIVE_DESTINATION")
+                    continue
+                if not dest["bank_name_kana"] or not dest["branch_name_kana"]:
+                    skip(oid, "KANA_STILL_MISSING")
+                    continue
+                guard_keys = ("bank_code", "branch_code",
+                              "bank_account_type", "bank_account_number",
+                              "bank_account_holder")
+                if any(str(snapshot.get(k) or "") != str(dest[k] or "")
+                       for k in guard_keys):
+                    skip(oid, "DESTINATION_IDENTITY_MISMATCH")
+                    continue
+                before = {"bank_name_kana": snapshot.get("bank_name_kana"),
+                          "branch_name_kana":
+                              snapshot.get("branch_name_kana")}
+                fresh = dict(snapshot)
+                fresh["bank_name_kana"] = dest["bank_name_kana"]
+                fresh["branch_name_kana"] = dest["branch_name_kana"]
+                update(db, actor, "remittance_obligations", obligation,
+                       {"destination_snapshot": json.dumps(
+                           fresh, ensure_ascii=False)})
+                audit103(db, actor,
+                         "g103.maintenance.obligation_destination_kana_recomposed",
+                         "remittance_obligations", oid,
+                         note=f"before:{json.dumps(before, ensure_ascii=False)} "
+                              f"after:bank_name_kana={dest['bank_name_kana']} "
+                              f"branch_name_kana={dest['branch_name_kana']} "
+                              f"destination_version={dest['destination_version']}")
+                recomposed.append(oid)
+            result = {
+                "examined": len(obligations),
+                "recomposed": len(recomposed),
+                "skipped": sum(len(ids) for ids in skipped.values()),
+                "skip_reasons": {r: len(ids) for r, ids in skipped.items()},
+                "skipped_obligation_ids": skipped,
+                "recomposed_obligation_ids": recomposed,
+            }
+            audit103(db, actor,
+                     "g103.maintenance.obligation_destination_kana_batch",
+                     "remittance_obligations", None,
+                     note=f"examined={result['examined']} "
+                          f"recomposed={result['recomposed']} "
+                          f"skipped={result['skipped']} "
+                          f"skip_reasons={result['skip_reasons']}")
+            return result
+
+        return write(operation)
 
     # ------------------------------------------------------------------
     # Section 12.1: cutover domain state machine
