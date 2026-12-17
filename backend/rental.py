@@ -112,7 +112,8 @@ TABLE_DEFINITIONS = {
         status VARCHAR(24) NOT NULL, UNIQUE (tenant_id, charge_code)
     """,
     "rent_charges": """
-        charge_code VARCHAR(40) NOT NULL, lease_id BIGINT NOT NULL, management_contract_id BIGINT NOT NULL,
+        charge_code VARCHAR(40) NOT NULL, lease_id BIGINT NULL, parking_contract_id BIGINT NULL,
+        management_contract_id BIGINT NOT NULL,
         charge_type_id BIGINT NOT NULL, service_month DATE NOT NULL, service_from DATE, service_to DATE,
         due_date DATE NOT NULL, amount BIGINT NOT NULL, tax_category VARCHAR(24) NOT NULL,
         tax_amount BIGINT NOT NULL, beneficiary_snapshot JSON NOT NULL, source_type VARCHAR(32) NOT NULL,
@@ -121,8 +122,12 @@ TABLE_DEFINITIONS = {
             (CASE WHEN source_type = 'MONTHLY_RECURRING' THEN service_month END) STORED,
         UNIQUE (tenant_id, charge_code),
         UNIQUE (tenant_id, lease_id, charge_type_id, recurring_month),
+        UNIQUE (tenant_id, parking_contract_id, charge_type_id, recurring_month),
         UNIQUE (tenant_id, source_type, source_reference),
-        INDEX (tenant_id, service_month)
+        CONSTRAINT ck_g107_fixi_charge_subject
+            CHECK ((lease_id IS NOT NULL) + (parking_contract_id IS NOT NULL) = 1),
+        INDEX (tenant_id, service_month),
+        INDEX (tenant_id, parking_contract_id)
     """,
     "fund_accounts": """
         account_code VARCHAR(40) NOT NULL, account_name VARCHAR(120) NOT NULL,
@@ -2173,7 +2178,8 @@ RELATIONSHIPS = {
         "tenant_party_id": "parties", "guarantor_party_id": "parties",
     },
     "rent_charges": {
-        "lease_id": "leases", "management_contract_id": "management_contracts", "charge_type_id": "charge_types",
+        "lease_id": "leases", "parking_contract_id": "parking_contracts",
+        "management_contract_id": "management_contracts", "charge_type_id": "charge_types",
     },
     "payments": {
         "payer_party_id": "parties", "fund_account_id": "fund_accounts",
@@ -7433,6 +7439,98 @@ def verify_g107_fixc_schema(db):
     return True
 
 
+# G1-07 FIX-I migration v37 (F-R5-02): the parking dimension of
+# rent_charges. A parking charge is a rent_charges row whose subject is a
+# parking contract instead of a lease: parking_contract_id is added,
+# lease_id becomes nullable, and CHECK ck_g107_fixi_charge_subject pins
+# the subject to exactly one of the two. Additive / relaxing only; no
+# existing row is rewritten (every existing row has lease_id NOT NULL,
+# so the CHECK holds for all of them).
+
+G107_FIXI_CHECK_NAME = "ck_g107_fixi_charge_subject"
+G107_FIXI_CHECK_EXPR = "(lease_id IS NOT NULL) + (parking_contract_id IS NOT NULL) = 1"
+G107_FIXI_UNIQUE_NAME = "uq_g107_fixi_parking_recurring"
+G107_FIXI_INDEX_NAME = "idx_g107_fixi_parking"
+
+
+def _g107_fixi_index_with_columns(db, columns, *, unique):
+    """True when rent_charges already carries an index over exactly
+    these columns (under any name -- a fresh build gets the objects
+    from TABLE_DEFINITIONS under MySQL's auto names, an upgraded build
+    gets them from this migration under the G107_FIXI names; creating a
+    second copy of the same index is avoided either way)."""
+    rows = db.execute(
+        """SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX
+           FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='rent_charges'
+           ORDER BY INDEX_NAME, SEQ_IN_INDEX""",
+    ).fetchall()
+    indexes = {}
+    for row in rows:
+        entry = indexes.setdefault(row["INDEX_NAME"],
+                                   [int(row["NON_UNIQUE"]), []])
+        entry[1].append(row["COLUMN_NAME"])
+    return any(cols == list(columns) and (not unique or non_unique == 0)
+               for non_unique, cols in indexes.values())
+
+
+def add_g107_fixi_schema(db):
+    """G1-07 FIX-I migration v37. Idempotent and re-entrant: every step
+    is guarded by information_schema so an interrupted run can resume."""
+    _g102_add_column(db, "rent_charges", "parking_contract_id",
+                     "parking_contract_id BIGINT NULL")
+    lease_col = _g102_column_type(db, "rent_charges", "lease_id")
+    if lease_col is not None and lease_col["IS_NULLABLE"] != "YES":
+        db.execute("ALTER TABLE rent_charges MODIFY COLUMN lease_id BIGINT NULL")
+    if not _g107_fixi_index_with_columns(
+            db, ("tenant_id", "parking_contract_id", "charge_type_id",
+                 "recurring_month"), unique=True):
+        db.execute(
+            f"ALTER TABLE rent_charges ADD UNIQUE KEY {G107_FIXI_UNIQUE_NAME} "
+            "(tenant_id, parking_contract_id, charge_type_id, recurring_month)")
+    if not _g107_fixi_index_with_columns(
+            db, ("tenant_id", "parking_contract_id"), unique=False):
+        db.execute(
+            f"ALTER TABLE rent_charges ADD INDEX {G107_FIXI_INDEX_NAME} "
+            "(tenant_id, parking_contract_id)")
+    _g102_ensure_check(db, "rent_charges", G107_FIXI_CHECK_NAME,
+                       G107_FIXI_CHECK_EXPR)
+
+
+def verify_g107_fixi_schema(db):
+    """Startup gate for the G1-07 FIX-I v37 objects (same discipline as
+    the FIX-C verify gate): column specs, the parking UNIQUE and the
+    subject CHECK (in place and ENFORCED) are verified on every startup."""
+    prefix = "G1-07 FIX-I migration v37 blocked: "
+    _g104_require_column_exact(db, "rent_charges", "parking_contract_id",
+                               "bigint", "YES")
+    _g104_require_column_exact(db, "rent_charges", "lease_id",
+                               "bigint", "YES")
+    _g104_require_unique(db, "rent_charges",
+                         ("tenant_id", "parking_contract_id",
+                          "charge_type_id", "recurring_month"))
+    row = db.execute(
+        """SELECT cc.CHECK_CLAUSE, tc.ENFORCED
+           FROM information_schema.CHECK_CONSTRAINTS cc
+           JOIN information_schema.TABLE_CONSTRAINTS tc
+             ON tc.CONSTRAINT_SCHEMA=cc.CONSTRAINT_SCHEMA
+            AND tc.CONSTRAINT_NAME=cc.CONSTRAINT_NAME
+           WHERE cc.CONSTRAINT_SCHEMA=DATABASE() AND cc.CONSTRAINT_NAME=?""",
+        (G107_FIXI_CHECK_NAME,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(prefix + f"missing CHECK {G107_FIXI_CHECK_NAME}")
+    if _g102_normalize_expr(row["CHECK_CLAUSE"]) != \
+            _g102_normalize_expr(G107_FIXI_CHECK_EXPR):
+        raise RuntimeError(
+            prefix + f"CHECK {G107_FIXI_CHECK_NAME} has clause "
+            f"{row['CHECK_CLAUSE']!r}, expected {G107_FIXI_CHECK_EXPR!r}")
+    if (row.get("ENFORCED") or "YES") != "YES":
+        raise RuntimeError(
+            prefix + f"CHECK {G107_FIXI_CHECK_NAME} is NOT ENFORCED")
+    return True
+
+
 def ensure_rental_schema(db):
     db.executescript(RENTAL_SCHEMA)
     db.execute(
@@ -7474,7 +7572,8 @@ def ensure_rental_schema(db):
                              (33, add_g106_b7_schema),
                              (34, add_g106_b8_schema),
                              (35, add_g106_b9_schema),
-                             (36, add_g107_fixc_schema)):
+                             (36, add_g107_fixc_schema),
+                             (37, add_g107_fixi_schema)):
         if version in applied:
             continue
         if migrate:
@@ -7522,6 +7621,7 @@ def ensure_rental_schema(db):
     verify_g106_b8_schema(db)
     verify_g106_b9_schema(db)
     verify_g107_fixc_schema(db)
+    verify_g107_fixi_schema(db)
     ensure_g105_b4_charge_types(db)
     reconcile_g104_stage2a_schema(db)
     reconcile_g104_stage2b_schema(db)
@@ -9405,6 +9505,107 @@ def register_rental_routes(app, connect, require_actor, audit):
             snapshot_terms_version_id=terms_version_id,
         )
 
+    @router.post("/maintenance/establish-lease-terms-v1")
+    def establish_lease_terms_v1(payload: dict = None,
+                                 actor=Depends(require_staff)):
+        """FIX-I WS1 (F-R5-01): the regular establishment path for the
+        initial (v1) lease terms of migrated leases. Scans every lease
+        of the tenant and calls the existing idempotent primitive
+        g102_ensure_terms_v1 scoped to leases, with the source fixed to
+        "MIGRATION" (the same value the original backfill used).
+        backfill_g102 is never re-run: the only writes are the missing
+        lease_terms_versions rows plus this audit row."""
+
+        def operation(db):
+            leases = db.execute(
+                "SELECT * FROM leases WHERE tenant_id=? ORDER BY id",
+                (TENANT_ID,),
+            ).fetchall()
+            established, already_present, ineligible = [], 0, 0
+            for lease in leases:
+                existing = db.execute(
+                    """SELECT id FROM lease_terms_versions
+                       WHERE tenant_id=? AND contract_id=? AND terms_version=1""",
+                    (TENANT_ID, lease["id"]),
+                ).fetchone()
+                if existing:
+                    already_present += 1
+                    continue
+                version_id = g102_ensure_terms_v1(
+                    db, "lease", lease, actor_id=actor.user_id,
+                    source="MIGRATION")
+                if version_id is None:
+                    ineligible += 1
+                else:
+                    established.append(lease["id"])
+            result = {
+                "examined": len(leases),
+                "established": len(established),
+                "already_present": already_present,
+                "ineligible": ineligible,
+                "established_lease_ids": established,
+            }
+            audit(db, actor.user_id,
+                  "rental.maintenance.lease_terms_v1_established",
+                  "lease_terms_versions", None,
+                  f"examined={result['examined']} "
+                  f"established={result['established']} "
+                  f"already_present={already_present} "
+                  f"ineligible={ineligible}")
+            return result
+
+        return write(operation)
+
+    def parking_charge_values(parking, contract, charge_type, month,
+                              last_day):
+        """FIX-I WS2 (F-R5-02): build a parking rent_charges row with the
+        same rule / tax / beneficiary semantics as charge_values, but the
+        subject is the parking contract: amount is the contract's fixed
+        monthly_rent (no proration), and due_date is the parking
+        contract's own start day clamped to the month end (the analogue
+        of a lease's payment_due_day clamp). The beneficiary snapshot
+        carries the subject identity (parking_contract_id + contract
+        code). Returns None when the attributed contract has no usable
+        RENT rule (counted as NO_CHARGE_RULE by the caller)."""
+        rule = contract["charge_rule_snapshot"].get(charge_type["charge_code"])
+        if not rule or rule["id"] != charge_type["id"] or \
+                rule["beneficiary_type"] not in {"OWNER", "COMPANY"}:
+            return None
+        snapshot = dict(rule)
+        if snapshot["beneficiary_type"] == "OWNER":
+            snapshot["owner_party_id"] = contract["owner_party_id"]
+        snapshot["parking_contract_id"] = parking["id"]
+        snapshot["contract_code"] = parking["contract_code"]
+        amount = parking["monthly_rent"]
+        tax_amount = 0
+        if rule["tax_category"] == "TAXABLE":
+            configured_rate = rule.get("tax_rate")
+            rate = Decimal("0.10") if configured_rate is None \
+                else Decimal(str(configured_rate))
+            numerator, denominator = rate.as_integer_ratio()
+            tax_amount = amount * numerator // (denominator + numerator)
+            snapshot["tax_rate"] = str(rate)
+        key = uuid.uuid4().hex
+        return dict(
+            charge_code=f"C-{key}", lease_id=None,
+            parking_contract_id=parking["id"],
+            management_contract_id=contract["id"],
+            charge_type_id=charge_type["id"], service_month=month,
+            service_from=month, service_to=last_day,
+            due_date=month.replace(
+                day=min(parking["start_date"].day, last_day.day)),
+            amount=amount, tax_category=rule["tax_category"],
+            tax_amount=tax_amount,
+            beneficiary_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            source_type="MONTHLY_RECURRING", source_reference=key,
+            status="UNPAID",
+            debtor_party_id=parking["tenant_party_id"],
+            debtor_lease_party_id=None,
+            creditor_party_id=contract["owner_party_id"],
+            creditor_source="ORIGINAL_LANDLORD",
+            snapshot_terms_version_id=None,
+        )
+
     @router.post("/charges/generate")
     def generate_charges(payload: dict, actor=Depends(require_staff)):
         if payload.keys() != {"service_month"}:
@@ -9437,6 +9638,7 @@ def register_rental_routes(app, connect, require_actor, audit):
                 ).fetchall()
             }
             generated = []
+            parking_generated = []
             generated_contracts = set()
             reasons = dict.fromkeys(
                 ("ALREADY_EXISTS", "NO_MANAGEMENT_CONTRACT", "NO_CHARGE_RULE",
@@ -9593,14 +9795,102 @@ def register_rental_routes(app, connect, require_actor, audit):
                     else:
                         generated.append(insert(db, actor, "rent_charges", values))
                         generated_contracts.add(values["management_contract_id"])
+            # FIX-I WS2 (F-R5-02): parking charges, in the same
+            # operation / transaction / audit as the lease charges
+            # above. A parking contract is generated only when it
+            # covers the whole month and the parking lot's building is
+            # covered, for every unit, by one single management
+            # contract; anything else is counted under a reason code,
+            # never silently dropped and never guessed.
+            parking_reasons = dict.fromkeys(
+                ("ALREADY_EXISTS", "NO_MANAGEMENT_CONTRACT",
+                 "PARTIAL_MANAGEMENT_COVERAGE", "PARTIAL_PARKING_COVERAGE",
+                 "NO_CHARGE_RULE"), 0,
+            )
+            rent_type = next((row for row in types
+                              if row["charge_code"] == "RENT"), None)
+            parking_rows = db.execute(
+                """SELECT pc.*, pl.building_id AS building_id,
+                          pl.lot_code AS lot_code
+                   FROM parking_contracts pc
+                   JOIN parking_lots pl
+                     ON pl.tenant_id=pc.tenant_id AND pl.id=pc.parking_lot_id
+                   WHERE pc.tenant_id=? AND pc.status='ACTIVE'
+                   ORDER BY pc.id""",
+                (TENANT_ID,),
+            ).fetchall()
+            parking_duplicates = {
+                (row["parking_contract_id"], row["charge_type_id"])
+                for row in db.execute(
+                    """SELECT parking_contract_id, charge_type_id
+                       FROM rent_charges
+                       WHERE tenant_id=? AND service_month=?
+                         AND source_type='MONTHLY_RECURRING'
+                         AND parking_contract_id IS NOT NULL""",
+                    (TENANT_ID, month),
+                ).fetchall()
+            }
+            for parking in parking_rows:
+                if parking["start_date"] > month or (
+                        parking["end_date"] is not None
+                        and parking["end_date"] < last_day):
+                    if parking["start_date"] <= last_day and (
+                            parking["end_date"] is None
+                            or parking["end_date"] >= month):
+                        parking_reasons["PARTIAL_PARKING_COVERAGE"] += 1
+                    continue
+                if rent_type is None:
+                    parking_reasons["NO_CHARGE_RULE"] += 1
+                    continue
+                if (parking["id"], rent_type["id"]) in parking_duplicates:
+                    parking_reasons["ALREADY_EXISTS"] += 1
+                    continue
+                unit_ids = [row["id"] for row in db.execute(
+                    "SELECT id FROM units WHERE tenant_id=? AND building_id=?",
+                    (TENANT_ID, parking["building_id"]),
+                ).fetchall()]
+                unit_locks(db, unit_ids)
+                contracts = []
+                attribution_block = None
+                for unit_id in unit_ids:
+                    found = management_for_period(
+                        db, unit_id, month, last_day, full_coverage=True)
+                    if found is None:
+                        attribution_block = "NO_MANAGEMENT_CONTRACT"
+                        break
+                    if isinstance(found, str):
+                        attribution_block = "PARTIAL_MANAGEMENT_COVERAGE"
+                        break
+                    contracts.append(found)
+                if attribution_block is None:
+                    if not contracts:
+                        attribution_block = "NO_MANAGEMENT_CONTRACT"
+                    elif len({c["id"] for c in contracts}) > 1:
+                        attribution_block = "PARTIAL_MANAGEMENT_COVERAGE"
+                if attribution_block is not None:
+                    parking_reasons[attribution_block] += 1
+                    continue
+                values = parking_charge_values(
+                    parking, contracts[0], rent_type, month, last_day)
+                if values is None:
+                    parking_reasons["NO_CHARGE_RULE"] += 1
+                    continue
+                parking_generated.append(
+                    insert(db, actor, "rent_charges", values))
+                generated_contracts.add(values["management_contract_id"])
             for _cid in sorted(generated_contracts):
                 g102_invalidate_skipped_month(db, actor, _cid, month)
             result = {"service_month": month, "generated_count": len(generated),
                       "skipped_count": sum(reasons.values()), "skip_reasons": reasons,
-                      "leases_without_management_contract": excluded_leases}
-            if generated:
+                      "leases_without_management_contract": excluded_leases,
+                      "parking_generated_count": len(parking_generated),
+                      "parking_generated_charge_ids": parking_generated,
+                      "parking_skipped_count": sum(parking_reasons.values()),
+                      "parking_skip_reasons": parking_reasons}
+            if generated or parking_generated:
+                all_generated = generated + parking_generated
                 audit(db, actor.user_id, "rental.charges.generated", "rent_charges", None,
-                      f"{month:%Y-%m} {len(generated)} 件 / 請求ID {generated[0]}〜{generated[-1]}")
+                      f"{month:%Y-%m} {len(all_generated)} 件 / 請求ID {all_generated[0]}〜{all_generated[-1]}")
             return result
 
         return write(operation)
@@ -9680,13 +9970,19 @@ def register_rental_routes(app, connect, require_actor, audit):
             restrictions.append("c.status IN ('UNPAID','PARTIALLY_PAID') AND c.amount>0")
         rows = db.execute(
             f"""SELECT c.*, t.charge_code AS charge_type_code, t.charge_name, l.lease_code,
-                       p.display_name AS tenant_name, COALESCE((SELECT SUM({allocation_sign})
+                       p.display_name AS tenant_name,
+                       pk.contract_code AS parking_contract_code,
+                       pl.lot_code AS parking_lot_code, COALESCE((SELECT SUM({allocation_sign})
                          FROM payment_allocations a WHERE a.tenant_id=c.tenant_id AND a.charge_id=c.id),0)
                          AS allocated_amount
                 FROM rent_charges c
                 JOIN charge_types t ON t.tenant_id=c.tenant_id AND t.id=c.charge_type_id
-                JOIN leases l ON l.tenant_id=c.tenant_id AND l.id=c.lease_id
-                JOIN parties p ON p.tenant_id=l.tenant_id AND p.id=l.tenant_party_id
+                LEFT JOIN leases l ON l.tenant_id=c.tenant_id AND l.id=c.lease_id
+                LEFT JOIN parties p ON p.tenant_id=l.tenant_id AND p.id=l.tenant_party_id
+                LEFT JOIN parking_contracts pk ON pk.tenant_id=c.tenant_id
+                     AND pk.id=c.parking_contract_id
+                LEFT JOIN parking_lots pl ON pl.tenant_id=pk.tenant_id
+                     AND pl.id=pk.parking_lot_id
                 WHERE {' AND '.join(restrictions)}
                 ORDER BY c.service_month DESC, c.id LIMIT ? OFFSET ?""",
             (*args, limit, offset),
@@ -10570,7 +10866,7 @@ def register_rental_routes(app, connect, require_actor, audit):
                FROM payment_allocations a
                JOIN rent_charges c ON c.tenant_id=a.tenant_id AND c.id=a.charge_id
                JOIN charge_types t ON t.tenant_id=c.tenant_id AND t.id=c.charge_type_id
-               JOIN leases l ON l.tenant_id=c.tenant_id AND l.id=c.lease_id
+               LEFT JOIN leases l ON l.tenant_id=c.tenant_id AND l.id=c.lease_id
                JOIN payments p ON p.tenant_id=a.tenant_id AND p.id=a.payment_id
                WHERE a.tenant_id=? AND c.management_contract_id=? AND a.allocation_date<=?
                  AND a.reversal_of_id IS NULL AND p.status<>'REVERSED' AND c.status<>'CANCELLED'
