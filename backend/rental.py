@@ -11118,6 +11118,7 @@ def register_rental_routes(app, connect, require_actor, audit):
         return db.execute(
             """SELECT a.id, a.amount, a.allocation_date, a.payment_id, c.service_month, c.beneficiary_snapshot,
                       t.charge_code AS charge_type_code, c.charge_code, l.unit_id
+               , p.received_date AS received_date
                FROM payment_allocations a
                JOIN rent_charges c ON c.tenant_id=a.tenant_id AND c.id=a.charge_id
                JOIN charge_types t ON t.tenant_id=c.tenant_id AND t.id=c.charge_type_id
@@ -11139,7 +11140,14 @@ def register_rental_routes(app, connect, require_actor, audit):
             code = source["charge_type_code"]
             rule = contract["charge_rule_snapshot"].get(code, {})
             charge_rule = decode(source)["beneficiary_snapshot"]
-            eligible_month = max(source["allocation_date"].replace(day=1), source["service_month"])
+            # FIX-L WS-E (P2-2, FIX-K WS-2 form (a) twin): eligible_month
+            # is a business-date attribution -- the month of the payment
+            # received_date -- never the execution timestamp
+            # (allocation_date). allocation_date itself is NOT rewritten.
+            _rd = source["received_date"]
+            _rd_month = (_rd.replace(day=1) if not isinstance(_rd, str)
+                         else date.fromisoformat(str(_rd)[:10]).replace(day=1))
+            eligible_month = max(_rd_month, source["service_month"])
             if code == "DEPOSIT" or not charge_rule.get("settlement_eligible", rule.get("settlement_eligible")) or eligible_month > month:
                 balances[charge_category(source)] -= source["amount"]
             else:

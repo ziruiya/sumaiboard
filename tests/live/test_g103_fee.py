@@ -657,4 +657,85 @@ status, body = exec1.call("PATCH", f"{G103}/fee-plans/{overlap_plan}",
 check("F26 unreferenced DRAFT version remains editable",
       status == 200, str(body)[:200])
 
+
+# --- FIXL-A: parking charge (lease_id NULL) in fee generation (F-R5-09) --
+# FIX-L WS-A: a parking charge (lease_id NULL, parking_contract_id set)
+# must not block fee generation; it stays in the segment scan and
+# contributes to the fee base under the frozen semantics, and is only
+# excluded from the seg_details lease_ids attribution record.
+_pk_building = int(sql("SELECT id FROM buildings ORDER BY id LIMIT 1"))
+_pk_party = int(sql("SELECT id FROM parties ORDER BY id LIMIT 1"))
+sql(f"""INSERT INTO parking_lots (tenant_id, lot_code, building_id,
+        monthly_rent, status, created_by, updated_by)
+        VALUES (1, 'FIXL-P1', {_pk_building}, 20000, 'ACTIVE', 4, 4)""")
+_pk_lot = int(sql("SELECT id FROM parking_lots WHERE lot_code='FIXL-P1'"))
+sql(f"""INSERT INTO parking_contracts (tenant_id, contract_code,
+        parking_lot_id, tenant_party_id, start_date, end_date,
+        monthly_rent, status, created_by, updated_by)
+        VALUES (1, 'FIXL-PK1', {_pk_lot}, {_pk_party}, '2026-01-01', NULL,
+                20000, 'ACTIVE', 4, 4)""")
+_pk_contract = int(sql(
+    "SELECT id FROM parking_contracts WHERE contract_code='FIXL-PK1'"))
+
+contractP = clone_contract("FIXL-P1")
+planP = make_plan("FIXLP1", 1, "0.050000")
+set_terms(contractP, planP, plan_snapshot(planP, "FIXLP1"))
+rent_charge_p = clone_charge(contractP, 100000, "2026-11-01", "FIXLP-RENT")
+park_charge_p = clone_charge(contractP, 20000, "2026-11-01", "FIXLP-PARK")
+sql(f"""UPDATE rent_charges SET lease_id=NULL,
+        parking_contract_id={_pk_contract} WHERE id={park_charge_p}""")
+_lease_p = int(sql(f"SELECT lease_id FROM rent_charges WHERE id={rent_charge_p}"))
+status, body = generate(contractP, "2026-11-01")
+check("FIXL-A1 parking-inclusive fee generation completes: fee = "
+      "(100000+20000) x 5% = 6000 (independent derivation)",
+      status == 200 and body["results"][0]["status"] == "GENERATED"
+      and body["results"][0]["amount"] == 6000, str(body)[:240])
+_root_p = body["results"][0]["accrual_id"] if status == 200 and \
+    body["results"][0].get("accrual_id") else None
+check("FIXL-A2 accrual exists for the parking-inclusive month "
+      "(baseline red form: TypeError blocks generation, 0 accruals)",
+      _root_p is not None
+      and sql(f"""SELECT COUNT(*) FROM management_fee_accruals
+                  WHERE management_contract_id={contractP}
+                    AND period_month='2026-11-01'""") != "0")
+if _root_p:
+    _fam_p = fee_family(_root_p)
+    _segs_p = _fam_p["basis_detail"]["segments"]
+    check("FIXL-A3 seg_details.lease_ids == the non-NULL lease_id set "
+          "exactly, while the parking charge stays in charge_ids",
+          len(_segs_p) == 1 and _segs_p[0]["lease_ids"] == [_lease_p]
+          and park_charge_p in _segs_p[0]["charge_ids"]
+          and rent_charge_p in _segs_p[0]["charge_ids"],
+          str(_segs_p)[:300])
+    check("FIXL-A4 parking fee contribution is NOT dropped: segment base "
+          "includes the parking amount (base=120000)",
+          len(_segs_p) == 1 and _segs_p[0]["base"] == 120000,
+          str(_segs_p)[:300])
+# Suite-layer amount proof: an identical contract WITHOUT the parking
+# charge yields 5000; the difference (1000) equals the independently
+# derived parking contribution 20000 x 5%.
+contractQ = clone_contract("FIXL-Q1")
+planQ = make_plan("FIXLQ1", 1, "0.050000")
+set_terms(contractQ, planQ, plan_snapshot(planQ, "FIXLQ1"))
+rent_charge_q = clone_charge(contractQ, 100000, "2026-11-01", "FIXLQ-RENT")
+status, body = generate(contractQ, "2026-11-01")
+check("FIXL-A5 parking-free twin fee = 100000 x 5% = 5000; difference "
+      "6000-5000 = 1000 == parking contribution 20000 x 5% (suite-layer "
+      "amount proof, section 3.3 layer 2)",
+      status == 200 and body["results"][0]["amount"] == 5000,
+      str(body)[:240])
+if status == 200 and body["results"][0].get("accrual_id"):
+    _fam_q = fee_family(body["results"][0]["accrual_id"])
+    _segs_q = _fam_q["basis_detail"]["segments"]
+    _lease_q = int(sql(
+        f"SELECT lease_id FROM rent_charges WHERE id={rent_charge_q}"))
+    check("FIXL-A6 parking-free contract basis_detail is the frozen "
+          "shape (single segment, base=100000, lease_ids=[rent lease], "
+          "charge_ids=[rent charge]) -- unchanged-range invariance",
+          len(_segs_q) == 1 and _segs_q[0]["base"] == 100000
+          and _segs_q[0]["lease_ids"] == [_lease_q]
+          and _segs_q[0]["charge_ids"] == [rent_charge_q],
+          str(_segs_q)[:300])
+
+
 finish()
