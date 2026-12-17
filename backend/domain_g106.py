@@ -3006,7 +3006,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                WHERE tenant_id=? AND plan_code=? AND plan_version=?""",
             (TENANT_ID, plan_code, plan_version)).fetchone()
 
-    def build_contract_snapshots(payload, plan):
+    def build_contract_snapshots(db, payload, plan):
         """Compose the section 6.1 terms snapshots from the fee plan
         version plus the contract's individual terms. Returns
         (fee_plan_snapshot, charge_rule_snapshot, missing) where
@@ -3040,15 +3040,15 @@ def register_g106_routes(app, connect, require_actor, audit,
             "minimum_fee": plan["minimum_fee"],
             "vacancy_exempt": bool(plan["vacancy_exempt"]),
         }
-        charge_snapshot = {
-            "settlement_cutoff_day": payload.get("settlement_cutoff_day"),
-            "remittance_day": payload.get("remittance_day"),
-            "proration_rule": payload.get("proration_rule"),
-            "deposit_custodian": payload.get("deposit_custodian"),
-            "rate_type": rate_type,
-            "rate_value": _num(rate_value),
-            "charge_scope": charge_scope,
-        }
+        # FIX-J WS-A (F-R5-03): per-charge-code rule form via the one
+        # shared derivation (rental.derive_charge_rule_snapshot --
+        # plan_snapshots semantics: every ACTIVE charge_types row of
+        # the tenant in id order, BROKERAGE gaining
+        # settlement_deduction_allowed=False; included_charge_types
+        # never filters). Dictionary supplied via the caller db.
+        from backend import rental as _rental_fixj
+        charge_snapshot = _rental_fixj.derive_charge_rule_snapshot(
+            db, TENANT_ID)
         missing = []
         for element in ("rate_type", "rate_value", "charge_scope",
                         "settlement_cutoff_day", "remittance_day",
@@ -3395,7 +3395,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                     "E-POST-TARGET", row["id"],
                     "管理契约の当事者／担当者／料率プランを解決できません")
             fee_snap, charge_snap, missing = build_contract_snapshots(
-                payload, plan)
+                db, payload, plan)
             if missing:
                 raise _PostingFailure(
                     "E-VALUE", row["id"],
@@ -4105,7 +4105,7 @@ def register_g106_routes(app, connect, require_actor, audit,
                           "（导入で新規プランは作りません）")
                 else:
                     _fee, _charge, _missing = build_contract_snapshots(
-                        n, plan)
+                        db, n, plan)
                     for element in _missing:
                         outcome["errors"].append(
                             ("E-VALUE", element,

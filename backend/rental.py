@@ -7973,6 +7973,39 @@ def rental_summary(db, today):
 router = APIRouter(prefix="/api/rental")
 
 
+
+def derive_charge_rule_snapshot(db, tenant_id):
+    """FIX-J (F-R5-03): the one derivation of the per-charge-code rule
+    form of charge_rule_snapshot, shared by plan_snapshots (normal
+    contract creation), the g106 migration synthesis in
+    domain_g106.build_contract_snapshots (WS-A) and the WS-B
+    recomposition maintenance endpoint. Semantics are exactly the
+    historical plan_snapshots derivation: every ACTIVE charge_types
+    row of the tenant in id order becomes
+    {charge_code: {id, beneficiary_type, tax_category, refundable,
+    recurring, settlement_eligible}} and the BROKERAGE entry alone
+    gains settlement_deduction_allowed=False. The fee plan's
+    included_charge_types never filters this derivation."""
+    rules = db.execute(
+        """SELECT id, charge_code, beneficiary_type, tax_category, refundable, recurring, settlement_eligible
+           FROM charge_types WHERE tenant_id=? AND status='ACTIVE' ORDER BY id""",
+        (tenant_id,),
+    ).fetchall()
+    charge_rules = {}
+    for rule in rules:
+        charge_rules[rule["charge_code"]] = {
+            "id": rule["id"],
+            "beneficiary_type": rule["beneficiary_type"],
+            "tax_category": rule["tax_category"],
+            "refundable": bool(rule["refundable"]),
+            "recurring": bool(rule["recurring"]),
+            "settlement_eligible": bool(rule["settlement_eligible"]),
+        }
+    if "BROKERAGE" in charge_rules:
+        charge_rules["BROKERAGE"]["settlement_deduction_allowed"] = False
+    return charge_rules
+
+
 def register_rental_routes(app, connect, require_actor, audit):
     def require_staff(actor=Depends(require_actor)):
         if actor.account_role not in {
@@ -8518,13 +8551,7 @@ def register_rental_routes(app, connect, require_actor, audit):
         if start < plan["effective_from"] or (plan["effective_to"] and start > plan["effective_to"]):
             invalid("管理契約の開始日が管理料プランの適用期間外です")
         snapshot = {key: str(plan[key]) if isinstance(plan[key], Decimal) else plan[key] for key in snapshot_fields}
-        rules = db.execute(
-            """SELECT id, charge_code, beneficiary_type, tax_category, refundable, recurring, settlement_eligible
-               FROM charge_types WHERE tenant_id=? AND status='ACTIVE' ORDER BY id""", (TENANT_ID,),
-        ).fetchall()
-        charge_rules = {rule.pop("charge_code"): decode(rule) for rule in rules}
-        if "BROKERAGE" in charge_rules:
-            charge_rules["BROKERAGE"]["settlement_deduction_allowed"] = False
+        charge_rules = derive_charge_rule_snapshot(db, TENANT_ID)
         return {
             "fee_plan_id": plan_id, "fee_plan_version": plan["plan_version"],
             "fee_plan_snapshot": json.dumps(snapshot),
@@ -9552,6 +9579,128 @@ def register_rental_routes(app, connect, require_actor, audit):
                   f"established={result['established']} "
                   f"already_present={already_present} "
                   f"ineligible={ineligible}")
+            return result
+
+        return write(operation)
+
+    @router.post("/maintenance/recompose-charge-rule-snapshots")
+    def recompose_charge_rule_snapshots(payload: dict = None,
+                                        actor=Depends(require_staff)):
+        """FIX-J WS-B (F-R5-03): the regular recomposition path for
+        already-posted management contracts whose charge_rule_snapshot
+        is in the fee-plan summary form (7 keys, no per-charge-code
+        entries -- the g106 migration shape before WS-A). A contract
+        is a target iff NONE of the keys of its charge_rule_snapshot
+        is a charge code of the tenant's charge_types (the shape
+        predicate fixed by the FIX-J pre-confirmation verdict ruling
+        5; the contract's origin is never consulted). The
+        recomposition derives the per-charge-code form with the one
+        shared derivation (derive_charge_rule_snapshot -- the
+        plan_snapshots semantics themselves) from the contract's fee
+        plan and the tenant's charge_types dictionary only, and
+        applies the identical derived value to BOTH the contract row
+        and the embedded charge_rule_snapshot of the contract's
+        current terms version (the version the row mirrors: the
+        non-SUPERSEDED version effective today, resolved with the
+        spec 3.2 / resolve_terms_version semantics). It is a
+        re-synthesis of the existing version's embedded snapshot --
+        no new terms version is created and the g102 amendment path
+        is not used. Contracts that cannot be derived or whose
+        current version cannot be identified are skipped fail-closed
+        with counted reasons; per-code-form contracts are untouched,
+        so a re-run is a no-op."""
+
+        def operation(db):
+            today = date.today()
+            contracts = db.execute(
+                "SELECT * FROM management_contracts WHERE tenant_id=? ORDER BY id",
+                (TENANT_ID,),
+            ).fetchall()
+            code_rows = db.execute(
+                "SELECT charge_code FROM charge_types WHERE tenant_id=? AND status='ACTIVE'",
+                (TENANT_ID,),
+            ).fetchall()
+            active_codes = {row["charge_code"] for row in code_rows}
+            recomposed, already_ok = [], 0
+            skipped = {}
+
+            def skip(contract_id, reason):
+                skipped.setdefault(reason, []).append(contract_id)
+
+            for raw in contracts:
+                contract = decode(dict(raw))
+                snapshot = contract.get("charge_rule_snapshot")
+                if isinstance(snapshot, str):
+                    snapshot = json.loads(snapshot)
+                if not isinstance(snapshot, dict):
+                    snapshot = {}
+                if any(key in active_codes for key in snapshot):
+                    already_ok += 1
+                    continue
+                contract_id = contract["id"]
+                if not active_codes:
+                    skip(contract_id, "NO_ACTIVE_CHARGE_TYPES")
+                    continue
+                plan = None
+                if contract.get("fee_plan_id") is not None:
+                    plan = db.execute(
+                        "SELECT * FROM fee_plans WHERE tenant_id=? AND id=?",
+                        (TENANT_ID, contract["fee_plan_id"]),
+                    ).fetchone()
+                if plan is None:
+                    skip(contract_id, "FEE_PLAN_MISSING")
+                    continue
+                if plan["status"] != "ACTIVE":
+                    skip(contract_id, "FEE_PLAN_NOT_ACTIVE")
+                    continue
+                derived = derive_charge_rule_snapshot(db, TENANT_ID)
+                if not derived:
+                    skip(contract_id, "NO_ACTIVE_CHARGE_TYPES")
+                    continue
+                version_row = db.execute(
+                    """SELECT * FROM contract_terms_versions
+                       WHERE tenant_id=? AND contract_id=?
+                         AND version_status<>'SUPERSEDED'
+                         AND effective_from<=?
+                         AND (effective_to IS NULL OR effective_to>?)
+                       ORDER BY effective_from DESC, terms_version DESC
+                       LIMIT 1""",
+                    (TENANT_ID, contract_id, today, today),
+                ).fetchone()
+                if version_row is None:
+                    skip(contract_id, "NO_CURRENT_TERMS_VERSION")
+                    continue
+                terms_snapshot = version_row["terms_snapshot"]
+                if isinstance(terms_snapshot, str):
+                    terms_snapshot = json.loads(terms_snapshot)
+                terms_snapshot = dict(terms_snapshot)
+                terms_snapshot["charge_rule_snapshot"] = derived
+                fresh = get(db, "management_contracts", contract_id)
+                update(db, actor, "management_contracts", fresh,
+                       {"charge_rule_snapshot": json.dumps(derived)})
+                update(db, actor, "contract_terms_versions",
+                       dict(version_row),
+                       {"terms_snapshot": json.dumps(terms_snapshot,
+                                                     ensure_ascii=False)})
+                recomposed.append(contract_id)
+            result = {
+                "examined": len(contracts),
+                "recomposed": len(recomposed),
+                "already_per_code_form": already_ok,
+                "skipped": sum(len(ids) for ids in skipped.values()),
+                "skip_reasons": {reason: len(ids)
+                                 for reason, ids in skipped.items()},
+                "skipped_contract_ids": skipped,
+                "recomposed_contract_ids": recomposed,
+            }
+            audit(db, actor.user_id,
+                  "rental.maintenance.charge_rule_snapshots_recomposed",
+                  "management_contracts", None,
+                  f"examined={result['examined']} "
+                  f"recomposed={result['recomposed']} "
+                  f"already_per_code_form={already_ok} "
+                  f"skipped={result['skipped']} "
+                  f"skip_reasons={result['skip_reasons']}")
             return result
 
         return write(operation)
