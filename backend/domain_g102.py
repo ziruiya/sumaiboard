@@ -1787,10 +1787,23 @@ def register_g102_routes(app, connect, require_actor, audit, normalize_role=None
         values = body_of(payload, (
             "payee_party_id", "bank_code", "branch_code",
             "bank_account_type", "bank_account_number", "bank_account_holder",
+            "bank_name_kana", "branch_name_kana",
             "evidence_file_id", "effective_from", "external_ref",
         ), required=("payee_party_id", "bank_code", "branch_code",
                      "bank_account_type", "bank_account_number",
                      "bank_account_holder", "effective_from"))
+        # FIX-K WS-5 A.1 (F-R5-06 layer 1, ruling K-9): the kana fields
+        # are OPTIONAL create fields, validated with the same kana
+        # convention the account-side identity-correction accepts
+        # (string, at most 30 chars -- the column width). Omitting them
+        # keeps the legacy behaviour (NULL). No PATCH is added:
+        # destination changes remain versioned (new version + confirm).
+        for _kana_field in ("bank_name_kana", "branch_name_kana"):
+            _kv = values.get(_kana_field)
+            if _kv is not None and not (isinstance(_kv, str)
+                                        and _kv.strip()
+                                        and len(_kv) <= 30):
+                invalid(f"{_kana_field} must be a string of at most 30 chars")
 
         def operation(db):
             if not _is_int(values["payee_party_id"]):

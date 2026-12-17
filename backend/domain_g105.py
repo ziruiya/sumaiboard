@@ -12353,7 +12353,23 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                         != int(doc["recipient_party_id"]):
                     conflict("提供開始直前の再校验で宛先が変化して"
                              "います。再生成が必要です（LC-55）")
-                stages = [b6_stage_for(c, b6_jst_today())
+                # FIX-K WS-3 (F-R5-07, ruling K-5 form A): the stage is
+                # re-evaluated as of the business date frozen in the
+                # case's extraction_snapshot at extraction time, never
+                # the execution date. A missing snapshot / as_of is
+                # fail-closed (explicit 409); there is NO silent
+                # fallback to the execution date.
+                _snap = case.get("extraction_snapshot")
+                if isinstance(_snap, str):
+                    _snap = json.loads(_snap) if _snap else {}
+                _as_of_raw = (_snap or {}).get("as_of")
+                if not _as_of_raw:
+                    conflict("LC-55 as_of missing (FIX-K WS-3 fail-closed)")
+                try:
+                    _as_of = date.fromisoformat(str(_as_of_raw)[:10])
+                except ValueError:
+                    conflict("LC-55 as_of invalid (FIX-K WS-3 fail-closed)")
+                stages = [b6_stage_for(c, _as_of)
                           for c in charges
                           if b5_charge_unpaid(db, c) > 0]
                 expected_type = "DUNNING_DEMAND" if any(
