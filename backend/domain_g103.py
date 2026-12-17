@@ -6055,7 +6055,13 @@ def register_g103_routes(app, connect, require_actor, audit,
                         if a["charge_id"] == charge["id"])
                 seg_base += base
                 charge_ids.append(charge["id"])
-                lease_ids.append(charge["lease_id"])
+                # FIX-L WS-A (F-R5-09): parking charges carry a NULL
+                # lease_id (migration 37 nullable FK); they stay in the
+                # segment scan and contribute to seg_base exactly as
+                # before, but are excluded from the lease_ids
+                # attribution record (non-NULL lease ids only).
+                if charge["lease_id"] is not None:
+                    lease_ids.append(charge["lease_id"])
             # M-27: grouping carries the segment's own basis_type and
             # rounding_rule; each group is rounded by ITS frozen rule.
             key = (seg_basis_type, str(plan["rate"]),
@@ -8859,13 +8865,17 @@ def register_g103_routes(app, connect, require_actor, audit,
         totals = computed["totals"]
         if existing is not None:
             settlement_id = int(existing["id"])
-            db.execute(
-                """DELETE FROM settlement_lines WHERE tenant_id=?
-                   AND settlement_id=?""", (TENANT_ID, settlement_id))
+            # FIX-L WS-B (F-R5-10): child rows first -- CANDIDATE
+            # deductions reference settlement_lines via FK, so deleting
+            # the lines first violates FK 1451. Predicate stays limited
+            # to CANDIDATE rows of THIS settlement only.
             db.execute(
                 """DELETE FROM management_fee_deductions WHERE tenant_id=?
                    AND settlement_id=? AND effective_status='CANDIDATE'""",
                 (TENANT_ID, settlement_id))
+            db.execute(
+                """DELETE FROM settlement_lines WHERE tenant_id=?
+                   AND settlement_id=?""", (TENANT_ID, settlement_id))
             fresh = get(db, "owner_settlements", settlement_id)
             update(db, actor, "owner_settlements", fresh, {
                 **totals,
@@ -14376,6 +14386,213 @@ def register_g103_routes(app, connect, require_actor, audit,
                           f"recomposed={result['recomposed']} "
                           f"skipped={result['skipped']} "
                           f"skip_reasons={result['skip_reasons']}")
+            return result
+
+        return write(operation)
+
+    # ------------------------------------------------------------------
+    # FIX-L WS-C: fee-deduction completion for FINALIZED REGULAR
+    # settlements (contract FIXL-CONTRACT-20261218 section 5, form
+    # alpha; verdict L-3/L-4/L-5). Authorised + audited maintenance
+    # operation. For each settlement matching the predicate
+    # (settlement_kind=REGULAR, status=FINALIZED, no MANAGEMENT_FEE
+    # line) whose month now has fee accruals, the fee is re-derived
+    # ONLY through the regular computation path
+    # (compute_settlement103 with the settlement snapshot fee_choices
+    # semantics), the MANAGEMENT_FEE lines are appended, deduction
+    # rows are created directly as EFFECTIVE under the same fee-family
+    # B-cap guard finalize applies, totals are recomputed, and a
+    # linked OPEN + unexecuted remittance obligation is corrected to
+    # the new payable in the same transaction. Locked periods
+    # (PREPARED/CLOSED) fail closed (skip + reason). Settlements that
+    # already carry any deduction row are out of scope (idempotent:
+    # a re-run is a no-op with zero targets). A guard breach refuses
+    # the whole operation (no partial application). The original
+    # calculation_snapshot is never overwritten: the correction is
+    # recorded as an addendum key plus audit rows. No direct DB
+    # writes; API only.
+    # ------------------------------------------------------------------
+    @router.post("/maintenance/complete-fee-deductions")
+    def complete_fee_deductions(payload: dict = None,
+                                actor=Depends(finance)):
+        def operation(db):
+            targets = db.execute(
+                """SELECT * FROM owner_settlements s WHERE s.tenant_id=?
+                     AND s.settlement_kind='REGULAR'
+                     AND s.status='FINALIZED'
+                     AND NOT EXISTS (SELECT 1 FROM settlement_lines l
+                       WHERE l.tenant_id=s.tenant_id
+                         AND l.settlement_id=s.id
+                         AND l.line_type='MANAGEMENT_FEE')
+                   ORDER BY s.id""", (TENANT_ID,)).fetchall()
+            corrected, details = [], []
+            skipped = {}
+
+            def skip(sid, reason):
+                skipped.setdefault(reason, []).append(sid)
+
+            plans = []
+            for raw in targets:
+                st = dict(raw)
+                sid = int(st["id"])
+                month_raw = st.get("accounting_month") or st["settlement_month"]
+                month = _check_month(month_raw, "settlement_month") \
+                    if isinstance(month_raw, str) else month_raw.replace(day=1)
+                if _month_status(db, month) in ("PREPARED", "CLOSED"):
+                    skip(sid, "PERIOD_LOCKED")
+                    continue
+                existing_ded = db.execute(
+                    """SELECT id FROM management_fee_deductions
+                       WHERE tenant_id=? AND settlement_id=? LIMIT 1""",
+                    (TENANT_ID, sid)).fetchone()
+                if existing_ded is not None:
+                    skip(sid, "HAS_DEDUCTION")
+                    continue
+                obligation = db.execute(
+                    """SELECT * FROM remittance_obligations
+                       WHERE tenant_id=? AND settlement_id=?
+                       ORDER BY id LIMIT 1""",
+                    (TENANT_ID, sid)).fetchone()
+                obligation = dict(obligation) if obligation else None
+                if obligation is not None:
+                    if obligation["status"] != "OPEN":
+                        skip(sid, "OBLIGATION_NOT_OPEN")
+                        continue
+                    attempt = db.execute(
+                        """SELECT id FROM remittance_attempts
+                           WHERE tenant_id=? AND obligation_id=? LIMIT 1""",
+                        (TENANT_ID, int(obligation["id"]))).fetchone()
+                    if attempt is not None:
+                        skip(sid, "OBLIGATION_EXECUTED_OR_BATCHED")
+                        continue
+                snapshot = _json_of(st["calculation_snapshot"], {}) or {}
+                settle_month = st["settlement_month"]
+                if isinstance(settle_month, str):
+                    settle_month = _check_month(settle_month,
+                                                "settlement_month")
+                computed = compute_settlement103(
+                    db, int(st["management_contract_id"]), settle_month,
+                    adjustment_inputs=snapshot.get("adjustment_inputs") or (),
+                    expense_choices=snapshot.get("expense_choices") or None,
+                    fee_choices=snapshot.get("fee_choices") or None,
+                    exclude_settlement_id=sid)
+                fee_lines = [l for l in computed["lines"]
+                             if l["line_type"] == "MANAGEMENT_FEE"]
+                if not fee_lines:
+                    skip(sid, "NO_FEE_ACCRUAL")
+                    continue
+                for line in fee_lines:
+                    root = get(db, "management_fee_accruals",
+                               int(line["source_id"]))
+                    family = fee_family(db, root)
+                    if int(line["amount"]) > family["B"]:
+                        invalid("控除累計が債権族 B を超えています"
+                                "（FIX-L WS-C guard・全体を拒否します）")
+                plans.append((st, computed, fee_lines, obligation))
+            for st, computed, fee_lines, obligation in plans:
+                sid = int(st["id"])
+                before = {"management_fee": int(st["management_fee"]),
+                          "payable_amount": int(st["payable_amount"])}
+                snapshot = _json_of(st["calculation_snapshot"], {}) or {}
+                new_totals = computed["totals"]
+                root_ids = []
+                for line in fee_lines:
+                    line_id = insert(db, actor, "settlement_lines", dict(
+                        settlement_id=sid, line_type=line["line_type"],
+                        unit_id=None, source_type=line["source_type"],
+                        source_id=line["source_id"],
+                        description=line["description"],
+                        amount=line["amount"], tax_amount=line["tax_amount"],
+                        source_month=line["source_month"],
+                        rule_snapshot=json.dumps(line["rule_snapshot"],
+                                                 ensure_ascii=False)
+                        if line["rule_snapshot"] is not None else None,
+                        adjustment_of_id=None))
+                    insert(db, actor, "management_fee_deductions", dict(
+                        root_accrual_id=line["source_id"],
+                        settlement_id=sid, settlement_line_id=line_id,
+                        amount=line["amount"], reversal_of_id=None,
+                        idempotency_key=f"ded:{sid}:{line['source_id']}",
+                        effective_status="EFFECTIVE"))
+                    root_ids.append(int(line["source_id"]))
+                # Totals derivation: the fee lines come from the
+                # regular computation path above; the payable is the
+                # original snapshot raw_payable reduced by the newly
+                # derived fee total, capped by the original available
+                # (components.available_end). Recomputing the pool via
+                # contract_available103 at correction time would count
+                # THIS settlement's own finalized payable and its own
+                # obligation hold against itself (double subtraction),
+                # so the frozen snapshot components are the correct
+                # basis -- the only missing fact at generation time
+                # was the fee accrual itself.
+                fee_total_new = sum(int(l["amount"]) for l in fee_lines)
+                components = snapshot.get("components") or {}
+                raw_old = components.get("raw_payable")
+                if raw_old is None:
+                    raw_old = (int(st["opening_available_balance"])
+                               + int(st["collected_income"])
+                               - int(st["management_fee"])
+                               - int(st["approved_expenses"])
+                               + int(st["adjustment_amount"]))
+                cap_old = components.get("available_end")
+                payable_new = max(int(raw_old) - fee_total_new, 0)
+                if cap_old is not None:
+                    payable_new = min(payable_new, max(int(cap_old), 0))
+                after = {"management_fee": fee_total_new,
+                         "payable_amount": payable_new}
+                obligation_change = None
+                if obligation is not None:
+                    obligation_change = {
+                        "obligation_id": int(obligation["id"]),
+                        "before": int(obligation["amount"]),
+                        "after": after["payable_amount"]}
+                snapshot["fixl_correction_addendum"] = {
+                    "kind": "FIXL_WSC_FEE_DEDUCTION_COMPLETION",
+                    "at": datetime.utcnow().isoformat() + "Z",
+                    "before_totals": before, "after_totals": after,
+                    "fee_root_ids": root_ids,
+                    "obligation_change": obligation_change}
+                fresh = get(db, "owner_settlements", sid)
+                update(db, actor, "owner_settlements", fresh, {
+                    "management_fee": after["management_fee"],
+                    "payable_amount": after["payable_amount"],
+                    "closing_available_balance": payable_new,
+                    "calculation_snapshot": json.dumps(
+                        snapshot, ensure_ascii=False)})
+                if obligation is not None:
+                    fresh_ob = get(db, "remittance_obligations",
+                                   int(obligation["id"]))
+                    update(db, actor, "remittance_obligations", fresh_ob,
+                           {"amount": after["payable_amount"]})
+                audit103(db, actor,
+                         "g103.maintenance.fee_deduction_completed",
+                         "owner_settlements", sid,
+                         note=f"before_fee={before['management_fee']} "
+                              f"after_fee={after['management_fee']} "
+                              f"before_payable={before['payable_amount']} "
+                              f"after_payable={after['payable_amount']} "
+                              f"fee_roots={root_ids} "
+                              f"obligation_change={obligation_change}")
+                corrected.append(sid)
+                details.append({"settlement_id": sid, "before": before,
+                                "after": after, "fee_root_ids": root_ids,
+                                "obligation_change": obligation_change})
+            result = {
+                "examined": len(targets), "corrected": len(corrected),
+                "skipped": sum(len(v) for v in skipped.values()),
+                "skip_reasons": {r: len(v) for r, v in skipped.items()},
+                "skipped_settlement_ids": skipped,
+                "corrected_settlement_ids": corrected,
+                "details": details}
+            audit103(db, actor,
+                     "g103.maintenance.fee_deduction_completion_batch",
+                     "owner_settlements", None,
+                     note=f"examined={result['examined']} "
+                          f"corrected={result['corrected']} "
+                          f"skipped={result['skipped']} "
+                          f"skip_reasons={result['skip_reasons']} "
+                          f"corrected_ids={corrected}")
             return result
 
         return write(operation)
