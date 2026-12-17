@@ -14172,9 +14172,9 @@ def register_g103_routes(app, connect, require_actor, audit,
         ruling K-8): for already-posted refund payments that still
         have no bound fund ledger entry (identified by the 7.3
         predicate -- payer_fund_source='COMPANY_FUNDS',
-        entry_kind='ACTUAL', fund_ledger_entry_id IS NULL, restricted
-        to refund rows, i.e. reversal_of_id IS NOT NULL; DIRECT_PARTY
-        is structurally excluded by the fund-source condition), book
+        entry_kind='ACTUAL', fund_ledger_entry_id IS NULL;
+        DIRECT_PARTY is structurally excluded by the fund-source
+        condition), book
         the correction entry through the regular path
         (source_type='EXPENSE_REFUND', source_id = the payment id, IN,
         the original expense's fund category) and bind it in the same
@@ -14194,7 +14194,6 @@ def register_g103_routes(app, connect, require_actor, audit,
                      AND payer_fund_source='COMPANY_FUNDS'
                      AND entry_kind='ACTUAL'
                      AND fund_ledger_entry_id IS NULL
-                     AND reversal_of_id IS NOT NULL
                    ORDER BY id""",
                 (TENANT_ID,)).fetchall()
             corrected, carried = [], []

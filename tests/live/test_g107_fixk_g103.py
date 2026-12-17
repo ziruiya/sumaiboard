@@ -467,6 +467,14 @@ check("FIXK1-01 endpoint exists and recomposes exactly the g106-shape "
       and body1.get("skipped") == sum(len(v) for v in skipped_ids.values())
       and k1c not in recomposed_ids,
       f"{status1} {body1}")
+# NOTE (WS-1 / FEE_PLAN_MISSING): the FEE_PLAN_MISSING skip branch of
+# the recomposition endpoint is unreachable with normal data --
+# management_contracts.fee_plan_id is NOT NULL with a foreign key, so
+# a contract row without a fee plan cannot exist (fixture attempts
+# fail with MySQL ERROR 1048). The branch is kept for symmetry with
+# the FIX-J WS-B endpoint and so that the skip-reason accounting
+# stays complete (FEE_PLAN_MISSING / PLAN_SNAPSHOT_MISMATCH /
+# NO_TERMS_VERSION); it is not exercised by a fixture in this suite.
 check("FIXK1-02 fail-closed skips are counted with distinct reasons: "
       "PLAN_SNAPSHOT_MISMATCH (WS1B) and NO_TERMS_VERSION (WS1D); "
       "their snapshots are unchanged",
@@ -880,13 +888,17 @@ check("FIXK4-10 locked original month is carried forward per "
       and carry_entry.startswith("2026-11-01")
       and "carried_from:2026-10" in carry_entry,
       f"{status} {body} entry={carry_entry}")
-# Full-set closure scan over the suite data set (7.3 predicate).
+# Full-set closure scan over the suite data set (contract 7.3 literal
+# predicate: payer_fund_source='COMPANY_FUNDS' AND entry_kind='ACTUAL'
+# AND fund_ledger_entry_id IS NULL; DIRECT_PARTY is structurally
+# excluded by the fund-source condition. No refund-row refinement.)
 null_bindings = sql1(
     "SELECT GROUP_CONCAT(id) FROM expense_payments WHERE tenant_id=1 "
     "AND payer_fund_source='COMPANY_FUNDS' AND entry_kind='ACTUAL' "
-    "AND fund_ledger_entry_id IS NULL AND reversal_of_id IS NOT NULL")
-check("FIXK4-11 closure scan: the 7.3 predicate over the whole suite "
-      "data set returns 0 rows after the corrections",
+    "AND fund_ledger_entry_id IS NULL")
+check("FIXK4-11 closure scan: the contract 7.3 literal predicate "
+      "over the whole suite data set returns 0 rows after the "
+      "corrections",
       null_bindings in ("", "NULL", None), f"{null_bindings}")
 
 # ===========================================================================
