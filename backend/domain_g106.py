@@ -369,6 +369,7 @@ ERROR_CATALOG = frozenset({
     "E-PORTAL-QUALIFICATION", "E-PORTAL-INVITATION",
     "E-PORTAL-INVITATION-EXPIRED", "E-PORTAL-SUCCESSION",
     "E-PORTAL-PARTY", "E-PORTAL-BINDING", "E-PORTAL-DELIVERY-TARGET",
+    "E-PORTAL-PACKAGE",
     "E-PORTAL-PAPER-BULK", "E-PORTAL-PAPER-EVIDENCE",
     "E-PORTAL-FILE-INTEGRITY",
     # B8 module B additions (section 15 data-return export)
@@ -14346,6 +14347,14 @@ def register_g106_routes(app, connect, require_actor, audit,
                         "bound to a deliverable document instance for "
                         "this landlord, so no delivery attempt can be "
                         "registered")
+            if not instance["package_hash"]:
+                # FIX-P / FIXO-F1 (P-6 form a): explicit fail-closed
+                # guard -- a NULL package_hash must be refused here,
+                # never fall through to the document_deliveries
+                # package_hash NOT NULL constraint as a DB error.
+                invalid("E-PORTAL-PACKAGE: the document instance has "
+                        "no issued package (package_hash is NULL), so "
+                        "no delivery attempt can be registered")
             # C-07-2 open form: the stored body is integrity-checked
             # BEFORE any delivery attempt is registered; a missing or
             # digest-mismatched body is a 422 and leaves no attempt.

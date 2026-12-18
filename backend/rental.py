@@ -12,12 +12,33 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 from pymysql.err import IntegrityError, OperationalError
 
 from backend.deployment_context import deployment_tenant_id
 
 TENANT_ID = deployment_tenant_id()
 JST = ZoneInfo("Asia/Tokyo")
+
+
+class ChargeTypeCreateInput(BaseModel):
+    """FIX-P P-7 (FIX-D OpenAPI follow-up): typed request schema for
+    POST /api/rental/charge-types so the FastAPI-generated schema (the
+    contract surface; no standalone OpenAPI document exists in this
+    repo) names the accepted fields. Strict types preserve the
+    endpoint's existing acceptance semantics exactly: fields() below
+    still performs the full validation (unknown keys, code pattern,
+    beneficiary / tax-category membership, duplicate code) on the
+    dumped payload, extra keys included (extra="allow" keeps them
+    visible to fields(), which rejects them as before)."""
+    model_config = ConfigDict(extra="allow")
+    charge_code: StrictStr
+    charge_name: StrictStr
+    beneficiary_type: StrictStr
+    tax_category: StrictStr
+    refundable: StrictBool
+    recurring: StrictBool
+    settlement_eligible: StrictBool
 
 # Tables are declared in dependency order so reset can drop them in reverse order.
 TABLE_DEFINITIONS = {
@@ -9049,14 +9070,15 @@ def register_rental_routes(app, connect, require_actor, audit):
 
     @router.post("/charge-types", status_code=201,
                  dependencies=[Depends(require_staff)])
-    def create_charge_type(payload: dict, actor=Depends(require_staff)):
+    def create_charge_type(payload: ChargeTypeCreateInput,
+                           actor=Depends(require_staff)):
         # FIX-D (F-X2-5): charge-type creation path.  Gate follows the
         # existing master-data creation convention (require_staff, the
         # same gate as the GET above and the generic resource POSTs);
         # the frozen specs do not name a narrower role for this master.
         def create(db):
             values = fields(
-                "charge_types", payload,
+                "charge_types", payload.model_dump(),
                 ("charge_code", "charge_name", "beneficiary_type",
                  "tax_category", "refundable", "recurring",
                  "settlement_eligible"),
