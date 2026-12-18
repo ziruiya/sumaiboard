@@ -488,16 +488,24 @@ clone_charge(contractZ, 85000, "2026-11-01", "FIXLC-Z")
 status, body = settle_generate(contractZ, "2026-11-01")
 stlZ = body["id"]
 finalize(stlZ)
-fee_generate(contractZ, "2026-11-01")
+status, body = fee_generate(contractZ, "2026-11-01")
+rootZ = body["results"][0]["accrual_id"]
 status, body = finance.call("POST", MAINT, {})
-check("FIXLC-12 settlement without an obligation: fee line completes "
-      "with no obligation correction (payable stays capped at 0)",
-      status == 200 and stlZ in body["corrected_settlement_ids"]
+status_f, famZ = finance.call("GET", f"{G103}/management-fees/{rootZ}")
+check("FIXLC-12 settlement without an obligation and without fee "
+      "backing: not a correction target (skip NO_FEE_ACCRUAL), no fee "
+      "line is created and the root keeps B = 4250",
+      status == 200 and stlZ not in body["corrected_settlement_ids"]
+      and (body["skipped_settlement_ids"].get("NO_FEE_ACCRUAL")
+           == [stlZ])
       and sql(f"""SELECT COUNT(*) FROM settlement_lines
                   WHERE settlement_id={stlZ}
-                    AND line_type='MANAGEMENT_FEE'""") == "1"
+                    AND line_type='MANAGEMENT_FEE'""") == "0"
+      and sql(f"""SELECT COUNT(*) FROM management_fee_deductions
+                  WHERE settlement_id={stlZ}""") == "0"
       and sql(f"""SELECT COUNT(*) FROM remittance_obligations
-                  WHERE settlement_id={stlZ}""") == "0", str(body)[:240])
+                  WHERE settlement_id={stlZ}""") == "0"
+      and status_f == 200 and famZ["B"] == 4250, str(body)[:240])
 # Side-effect scope: audit rows exist for the batch and the target.
 check("FIXLC-13 audit trail: fee_deduction_completion audit events "
       "recorded in audit_events",

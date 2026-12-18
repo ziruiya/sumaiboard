@@ -459,8 +459,8 @@ stl = body["id"]
 finance.call("POST", f"{G103}/settlements/{stl}/submit", {})
 exec1.call("POST", f"{G103}/settlements/{stl}/approve", {})
 finance.call("POST", f"{G103}/settlements/{stl}/finalize", {})
-check("F07 EX-02 after the second month: cumulative B = 5500",
-      sum(fee_family(r)["B"] for r in roots2.values()) == 5500)
+check("F07 EX-02 after the second month: cumulative B = 12750",
+      sum(fee_family(r)["B"] for r in roots2.values()) == 12750)
 status, body = finance.call("POST", f"{G103}/settlements/generate", {
     "management_contract_id": contract2, "period_month": "2027-01-01",
     "fee_choices": {str(roots2["2026-11-01"]): 1250,
@@ -472,8 +472,10 @@ exec1.call("POST", f"{G103}/settlements/{stl}/approve", {})
 finance.call("POST", f"{G103}/settlements/{stl}/finalize", {})
 total_a = sum(fee_family(r)["A"] for r in roots2.values())
 total_b = sum(fee_family(r)["B"] for r in roots2.values())
-check("F08 EX-02 cumulative A = R = 12750 and B = 0",
-      total_a == 12750 and total_b == 0, f"A={total_a} B={total_b}")
+total_r = sum(fee_family(r)["R"] for r in roots2.values())
+check("F08 EX-02 cumulative A = 12750, R = 0 and B = 12750",
+      total_a == 12750 and total_r == 0 and total_b == 12750,
+      f"A={total_a} R={total_r} B={total_b}")
 status, body = generate(contract2, "2026-12-01")
 check("F09 EX-02 re-generation after deductions stays NO_DIFFERENCE",
       body["results"][0]["status"] == "NO_DIFFERENCE", str(body)[:200])
