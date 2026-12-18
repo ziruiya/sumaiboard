@@ -9811,6 +9811,189 @@ def register_rental_routes(app, connect, require_actor, audit):
 
         return write(operation)
 
+    @router.post("/maintenance/recompose-terms-snapshot-fee-plan-version")
+    def recompose_terms_snapshot_fee_plan_version(payload: dict = None,
+                                                  actor=Depends(require_staff)):
+        """FIX-M WS-M2 (F-R5-11): the regular recomposition path that
+        re-points terms snapshots (and the management-contract mirror)
+        from one fee plan version to the next version of the same
+        plan_code (default FP-G107 plan_version 1 -> 2). Target
+        identification is by snapshot SHAPE only: the contract's
+        current terms version (resolved exactly like WS-B/WS-1: the
+        non-SUPERSEDED version effective TODAY -- execution-date
+        resolution, FIX-M review filing 2) whose terms_snapshot
+        references the from-version BOTH by fee_plan_id pointing at
+        the from-version row AND by the embedded fee_plan_snapshot's
+        plan_code / plan_version matching it; a snapshot where only
+        one side matches is skipped fail-closed with a counted reason
+        (PLAN_SNAPSHOT_MISMATCH). Preconditions are verified
+        fail-closed BEFORE any write (whole refusal, no partial
+        application): the to-version row exists, is ACTIVE, its
+        included_charge_types is exactly ["RENT"], its amount-related
+        columns equal the from-version's, and every target contract's
+        start_date lies within the to-version's effective period
+        (FIX-M review filing 1; the plan_snapshots shape requirement).
+        The recomposition is a re-synthesis of the EXISTING version's
+        embedded snapshot: fee_plan_id / fee_plan_version are
+        re-pointed and the embedded fee_plan_snapshot is re-derived
+        from the to-version fee_plans row in the snapshot_fields form
+        (no hand input, no edited copy of the old embedding); every
+        other embedded element is preserved byte-identically, and the
+        management contract row's mirror (the same three keys) is set
+        to the same values in the same transaction. No new terms
+        version is created and the g102 amendment path is not used.
+        Re-running is a no-op (already re-pointed contracts are out of
+        the target predicate)."""
+
+        def operation(db):
+            body = payload or {}
+            plan_code = body.get("plan_code") or "FP-G107"
+            from_version = int(body.get("from_version") or 1)
+            to_version = int(body.get("to_version") or 2)
+            rows = db.execute(
+                """SELECT * FROM fee_plans WHERE tenant_id=?
+                   AND plan_code=? AND plan_version IN (?, ?)
+                   ORDER BY plan_version""",
+                (TENANT_ID, plan_code, from_version, to_version),
+            ).fetchall()
+            plans = {int(r["plan_version"]): decode(dict(r)) for r in rows}
+            v_from = plans.get(from_version)
+            v_to = plans.get(to_version)
+            if v_from is None:
+                invalid(f"付け替え元の fee plan {plan_code} v{from_version} が存在しません")
+            if v_to is None:
+                invalid(f"付け替え先の fee plan {plan_code} v{to_version} が存在しません")
+            if v_to["status"] != "ACTIVE":
+                invalid(f"付け替え先の fee plan {plan_code} v{to_version} が ACTIVE ではありません")
+            if v_to.get("included_charge_types") != ["RENT"]:
+                invalid("付け替え先の fee plan の included_charge_types が [\"RENT\"] ではありません")
+            amount_fields = ("rate", "calculation_basis", "tax_inclusive",
+                             "tax_rate", "vacancy_exempt", "rounding_rule",
+                             "minimum_fee")
+            differing = [key for key in amount_fields
+                         if str(v_from[key]) != str(v_to[key])]
+            if differing:
+                invalid("付け替え先の fee plan の金額関連列が付け替え元と一致しません"
+                        f"（{', '.join(differing)}）")
+            today = date.today()
+            contracts = db.execute(
+                "SELECT * FROM management_contracts WHERE tenant_id=? ORDER BY id",
+                (TENANT_ID,),
+            ).fetchall()
+            targets, already_v2, not_target = [], 0, 0
+            skipped = {}
+
+            def skip(contract_id, reason):
+                skipped.setdefault(reason, []).append(contract_id)
+
+            for raw in contracts:
+                contract = decode(dict(raw))
+                contract_id = contract["id"]
+                version_row = db.execute(
+                    """SELECT * FROM contract_terms_versions
+                       WHERE tenant_id=? AND contract_id=?
+                         AND version_status<>'SUPERSEDED'
+                         AND effective_from<=?
+                         AND (effective_to IS NULL OR effective_to>?)
+                       ORDER BY effective_from DESC, terms_version DESC
+                       LIMIT 1""",
+                    (TENANT_ID, contract_id, today, today),
+                ).fetchone()
+                if version_row is None:
+                    skip(contract_id, "NO_TERMS_VERSION")
+                    continue
+                terms_snapshot = version_row["terms_snapshot"]
+                if isinstance(terms_snapshot, str):
+                    terms_snapshot = json.loads(terms_snapshot)
+                if not isinstance(terms_snapshot, dict):
+                    terms_snapshot = {}
+                embedded = terms_snapshot.get("fee_plan_snapshot")
+                if isinstance(embedded, str):
+                    try:
+                        embedded = json.loads(embedded)
+                    except ValueError:
+                        embedded = None
+                if not isinstance(embedded, dict):
+                    embedded = {}
+                ref_id = terms_snapshot.get("fee_plan_id")
+                ref_is_from = ref_id is not None and int(ref_id) == int(v_from["id"])
+                ref_is_to = ref_id is not None and int(ref_id) == int(v_to["id"])
+                emb_is_from = embedded.get("plan_code") == plan_code and \
+                    int(embedded.get("plan_version") or 0) == from_version
+                emb_is_to = embedded.get("plan_code") == plan_code and \
+                    int(embedded.get("plan_version") or 0) == to_version
+                if ref_is_to and emb_is_to:
+                    already_v2 += 1
+                    continue
+                if not (ref_is_from and emb_is_from):
+                    if ref_is_from or emb_is_from or ref_is_to or emb_is_to:
+                        skip(contract_id, "PLAN_SNAPSHOT_MISMATCH")
+                    else:
+                        not_target += 1
+                    continue
+                if contract.get("fee_plan_id") is not None and \
+                        int(contract["fee_plan_id"]) != int(ref_id):
+                    skip(contract_id, "MIRROR_MISMATCH")
+                    continue
+                targets.append((contract, dict(version_row), terms_snapshot))
+            for contract, _vrow, _snap in targets:
+                start = contract["start_date"]
+                if start < v_to["effective_from"] or \
+                        (v_to["effective_to"] and start > v_to["effective_to"]):
+                    invalid("対象契約の開始日が付け替え先 fee plan の有効期間外です"
+                            f"（contract {contract['id']}）")
+            fresh_embedded = {
+                key: str(v_to[key]) if isinstance(v_to[key], Decimal) else v_to[key]
+                for key in snapshot_fields}
+            recomposed = []
+            for contract, version_row, terms_snapshot in targets:
+                contract_id = contract["id"]
+                fresh_snapshot = dict(terms_snapshot)
+                fresh_snapshot["fee_plan_id"] = v_to["id"]
+                fresh_snapshot["fee_plan_version"] = to_version
+                fresh_snapshot["fee_plan_snapshot"] = fresh_embedded
+                update(db, actor, "contract_terms_versions",
+                       version_row,
+                       {"terms_snapshot": json.dumps(fresh_snapshot,
+                                                     ensure_ascii=False)})
+                update(db, actor, "management_contracts",
+                       contract,
+                       {"fee_plan_id": v_to["id"],
+                        "fee_plan_version": to_version,
+                        "fee_plan_snapshot": json.dumps(fresh_embedded,
+                                                        ensure_ascii=False)})
+                recomposed.append(contract_id)
+            result = {
+                "examined": len(contracts),
+                "recomposed": len(recomposed),
+                "already_v2": already_v2,
+                "not_target": not_target,
+                "skipped": sum(len(ids) for ids in skipped.values()),
+                "skip_reasons": {reason: len(ids)
+                                 for reason, ids in skipped.items()},
+                "skipped_contract_ids": skipped,
+                "recomposed_contract_ids": recomposed,
+                "plan_ref_before": {"id": v_from["id"],
+                                    "plan_code": plan_code,
+                                    "plan_version": from_version},
+                "plan_ref_after": {"id": v_to["id"],
+                                   "plan_code": plan_code,
+                                   "plan_version": to_version},
+            }
+            audit(db, actor.user_id,
+                  "rental.maintenance.terms_snapshot_fee_plan_version_recomposed",
+                  "management_contracts", None,
+                  f"examined={result['examined']} "
+                  f"recomposed={result['recomposed']} "
+                  f"already_v2={already_v2} "
+                  f"not_target={not_target} "
+                  f"skipped={result['skipped']} "
+                  f"skip_reasons={result['skip_reasons']} "
+                  f"plan {plan_code} v{from_version}->v{to_version}")
+            return result
+
+        return write(operation)
+
     def parking_charge_values(parking, contract, charge_type, month,
                               last_day):
         """FIX-I WS2 (F-R5-02): build a parking rent_charges row with the
