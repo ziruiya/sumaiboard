@@ -8639,6 +8639,142 @@ def register_g103_routes(app, connect, require_actor, audit,
         return hashlib.sha256(json.dumps(
             canonical, sort_keys=True, default=str).encode()).hexdigest()
 
+
+    def fee_backing_exclusion103(db, root, backed_charge_ids):
+        """FIX-N (F-R5-13 component A): per-charge fee exclusion for
+        charges NOT backed by the settlement basis.
+
+        The operative predicate is membership in the settlement basis:
+        a charge counts as backed only when an allocation belonging to
+        contract_available103's eligible_allocations (for THIS
+        settlement month) points at it. Sub-cases of "not backed":
+        (i) no allocation exists yet (unreceived -- L-102 type);
+        (ii) an allocation exists but is not part of the eligible set
+        for this month (attribution deferred / eligible month later --
+        L-104 type).
+
+        basis_detail persists charge_ids and SEGMENT-level bases only
+        (not per-charge bases), so each charge's base is recomputed
+        deterministically from the charge row facts (amount x service
+        overlap) with the same apportionment logic as compute_fee_f,
+        and verified against the recorded segment base_exact. Returns
+        (excluded_fee, detail); excluded_fee is None when the
+        recomputation cannot be performed (fail-closed: the caller
+        deducts nothing for this root and records the reason)."""
+        detail = {"root_id": int(root["id"]), "charges": []}
+        basis = _json_of(root["basis_detail"], None)
+        if not isinstance(basis, dict):
+            detail["fail_closed"] = "NO_BASIS_DETAIL"
+            return None, detail
+        if basis.get("minimum_applied"):
+            detail["fail_closed"] = "MINIMUM_APPLIED"
+            return None, detail
+        segments = basis.get("segments") or []
+        groups = basis.get("groups") or []
+        if not segments or not groups:
+            detail["fail_closed"] = "NO_SEGMENTS_OR_GROUPS"
+            return None, detail
+        month_raw = root["period_month"]
+        month = _check_month(month_raw, "period_month")             if isinstance(month_raw, str) else month_raw.replace(day=1)
+        month_end = _month_end103(month)
+        charges = {int(c["id"]): c for c in db.execute(
+            """SELECT c.* FROM rent_charges c WHERE c.tenant_id=?
+                 AND c.management_contract_id=? AND c.service_month=?""",
+            (TENANT_ID, int(root["management_contract_id"]),
+             month)).fetchall()}
+        alloc_net = {}
+        for alloc in db.execute(
+                """SELECT a.* FROM payment_allocations a
+                   JOIN rent_charges c ON c.tenant_id=a.tenant_id
+                     AND c.id=a.charge_id
+                   WHERE a.tenant_id=? AND c.management_contract_id=?
+                     AND c.service_month=?""",
+                (TENANT_ID, int(root["management_contract_id"]),
+                 month)).fetchall():
+            signed = int(alloc["amount"])                 if alloc["reversal_of_id"] is None                 else -abs(int(alloc["amount"]))
+            alloc_net[int(alloc["charge_id"])] =                 alloc_net.get(int(alloc["charge_id"]), 0) + signed
+
+        def _round_by_rule(frac, rule):
+            n, d = frac.numerator, frac.denominator
+            if rule == "CEIL":
+                return -((-n) // d)
+            if rule == "ROUND":
+                if n >= 0:
+                    return (2 * n + d) // (2 * d)
+                return -((2 * (-n) + d) // (2 * d))
+            return n // d
+
+        group_by_key = {}
+        for g in groups:
+            group_by_key[(g["basis_type"], str(g["rate"]),
+                          int(g["fee_plan_version"]))] = g
+        unbacked_base, backed_base = {}, {}
+        per_charge = {}
+        for seg in segments:
+            key = (seg["basis_type"], str(seg["rate"]),
+                   int(seg["fee_plan_version"]))
+            if key not in group_by_key:
+                detail["fail_closed"] = "GROUP_NOT_FOUND"
+                return None, detail
+            seg_from = date.fromisoformat(seg["from"])
+            seg_to = date.fromisoformat(seg["to"])
+            seg_total = _Fraction(0)
+            for cid_raw in seg["charge_ids"]:
+                cid = int(cid_raw)
+                charge = charges.get(cid)
+                if charge is None:
+                    detail["fail_closed"] = "CHARGE_MISSING"
+                    return None, detail
+                svc_from = charge["service_from"] or month
+                svc_to = charge["service_to"] or month_end
+                if svc_to < month or svc_from > month_end:
+                    svc_from, svc_to = month, month_end
+                svc_days = (svc_to - svc_from).days + 1
+                if svc_days <= 0:
+                    contribution = _Fraction(0)
+                else:
+                    ov_from = max(svc_from, seg_from)
+                    ov_to = min(svc_to + _timedelta(days=1), seg_to)
+                    ov_days = (ov_to - ov_from).days
+                    if ov_days <= 0:
+                        contribution = _Fraction(0)
+                    elif seg["basis_type"] == "CONTRACT_RENT":
+                        contribution = _Fraction(
+                            int(charge["amount"]) * ov_days, svc_days)
+                    else:
+                        contribution = _Fraction(
+                            alloc_net.get(cid, 0) * ov_days, svc_days)
+                seg_total += contribution
+                backed = cid in backed_charge_ids
+                target = backed_base if backed else unbacked_base
+                target[key] = target.get(key, _Fraction(0)) + contribution
+                entry = per_charge.setdefault(cid, {
+                    "charge_id": cid, "backed": backed,
+                    "base": _Fraction(0)})
+                entry["base"] += contribution
+            if seg_total != _Fraction(seg["base_exact"]):
+                detail["fail_closed"] = "SEGMENT_BASE_MISMATCH"
+                detail["segment_base_recorded"] = seg["base_exact"]
+                detail["segment_base_recomputed"] =                     f"{seg_total.numerator}/{seg_total.denominator}"
+                return None, detail
+        excluded = backed_fee = 0
+        for key, g in group_by_key.items():
+            rate = _Fraction(g["rate"])
+            excluded += _round_by_rule(
+                unbacked_base.get(key, _Fraction(0)) * rate,
+                g["rounding_rule"])
+            backed_fee += _round_by_rule(
+                backed_base.get(key, _Fraction(0)) * rate,
+                g["rounding_rule"])
+        detail["charges"] = [
+            {"charge_id": e["charge_id"], "backed": e["backed"],
+             "base_exact": f"{e['base'].numerator}/{e['base'].denominator}"}
+            for e in (per_charge[c] for c in sorted(per_charge))]
+        detail["excluded_fee"] = excluded
+        detail["backed_fee_derived"] = backed_fee
+        detail["rounded_fee_recorded"] = basis.get("rounded_fee")
+        return excluded, detail
+
     def compute_settlement103(db, contract_id, month, *,
                               adjustment_inputs=(), expense_choices=None,
                               fee_choices=None, exclude_settlement_id=None):
@@ -8678,11 +8814,75 @@ def register_g103_routes(app, connect, require_actor, audit,
                AND period_month<=? ORDER BY id""",
             (TENANT_ID, contract_id, month)).fetchall()
         fee_choices = fee_choices or {}
+        # FIX-N (F-R5-13 component A): a charge counts as backed only
+        # when an allocation of THIS settlement's eligible basis
+        # (contract_available103 eligible_allocations) points at it.
+        # Backing is judged against the settlement basis as a whole:
+        # a charge is backed when an allocation group (payment x
+        # charge, net of reversals) exists whose eligible month --
+        # max(received month, service month), the FIX-K WS-2 business
+        # attribution -- is not later than the settlement month.
+        # Remaining/consumption is NOT part of the predicate: an
+        # allocation already captured by an earlier settlement still
+        # backs its charge (its fee portion was deductible then, and
+        # the still-undeducted remainder of the root must not be
+        # excluded a second time). This mirrors the eligibility half
+        # of contract_available103 exactly.
+        backed_charge_ids = set()
+        for _grp in db.execute(
+                """SELECT a.charge_id,
+                       COALESCE(SUM(CASE WHEN a.reversal_of_id IS NULL
+                           THEN a.amount ELSE -ABS(a.amount)
+                           END), 0) AS net,
+                       (SELECT p.received_date FROM payment_allocations a2
+                          JOIN payments p ON p.tenant_id=a2.tenant_id
+                            AND p.id=a2.payment_id
+                         WHERE a2.tenant_id=a.tenant_id
+                           AND a2.id=MIN(a.id)) AS received_date
+                   FROM payment_allocations a
+                   JOIN rent_charges c ON c.tenant_id=a.tenant_id
+                     AND c.id=a.charge_id
+                   WHERE a.tenant_id=? AND c.management_contract_id=?
+                   GROUP BY a.payment_id, a.charge_id""",
+                (TENANT_ID, contract_id)).fetchall():
+            if int(_grp["net"]) <= 0:
+                continue
+            _charge = get(db, "rent_charges", int(_grp["charge_id"]))
+            if _charge["status"] == "CANCELLED":
+                continue
+            _snap = _json_of(_charge["beneficiary_snapshot"], {}) or {}
+            if _snap.get("beneficiary_type") != "OWNER":
+                continue
+            if not _snap.get("settlement_eligible", True):
+                continue
+            _eligible_month = max(_month_of(_grp["received_date"]),
+                                  _charge["service_month"])
+            if _eligible_month <= month:
+                backed_charge_ids.add(int(_grp["charge_id"]))
+        fee_backing_details = []
         for root in roots:
             family = fee_family(db, root)
             if family["B"] > 0:
+                # The deductible is B minus the fee attributable to
+                # unbacked charges (identically: backed-charge fee
+                # derivation minus R already EFFECTIVE-deducted, in
+                # the plain no-correction/no-W/no-L case). Unbacked
+                # portions create no deduction line and stay in the
+                # root (carry-over); the cap applies AFTER the
+                # exclusion, in the original min() order, and never
+                # resurrects an excluded portion. Fail-closed
+                # (exclusion not recomputable): deduct nothing.
+                excluded, bdetail = fee_backing_exclusion103(
+                    db, root, backed_charge_ids)
+                bdetail["B"] = family["B"]
+                if excluded is None:
+                    deductible = 0
+                else:
+                    deductible = max(0, family["B"] - excluded)
+                bdetail["deductible_before_cap"] = deductible
+                fee_backing_details.append(bdetail)
                 cap = fee_choices.get(str(root["id"])) or fee_choices.get(root["id"])
-                amount = min(family["B"], int(cap)) if cap is not None else family["B"]
+                amount = min(deductible, int(cap)) if cap is not None else deductible
                 if amount <= 0:
                     continue
                 fee_candidates.append({"root_id": int(root["id"]),
@@ -8820,6 +9020,7 @@ def register_g103_routes(app, connect, require_actor, audit,
                 "expense_holds": avail["expense_holds"],
                 "remittance_holds": avail["remittance_holds"],
                 "available_end": avail["available"], "raw_payable": raw},
+            "fee_backing": fee_backing_details,
             "gate": {"unverifiable_freeze": avail["unverifiable_freeze"]},
             "expense_choices": {str(k): v for k, v in choices.items()},
             "fee_choices": {str(k): v for k, v in fee_choices.items()},
