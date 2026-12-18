@@ -12221,6 +12221,118 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
+    # ================================================================
+    # FIX-O WS-O1 (F-R5-12): package binding at B6 issuance.
+    # Spec G1-04 4.3: package_hash is determined in the ISSUE
+    # transaction. The binding reuses the g104 canonical form and
+    # the g104 PDF builder (module-level functions of domain_g104);
+    # the stored-file write is the B6-side equivalent of the g104
+    # _store_instance_pdf (which lives inside register_g104_routes
+    # and cannot be shared). The binding NEVER rewrites
+    # content_snapshot / content_hash / approval_hash /
+    # second_confirmer fields.
+    # ================================================================
+    def b6_package_verify(doc, *, self_confirmed=False):
+        """P3-1 split (FIX-O review filing): approval_hash invariance.
+        Normal form (confirmation precedes issuance): the stored
+        approval_hash must still equal the value derived at
+        confirmation time from content_hash + second confirmer, and
+        content_hash must still be the hash of the frozen snapshot.
+        Self-confirmation form (DUNNING_DEMAND, confirm role ==
+        issue role): the approval_hash was recorded inside the
+        issue operation itself; verify it equals the value derived
+        canonically from document_id + content_hash + confirmer,
+        and that the binding does not rewrite it. Confirm=NONE
+        types carry approval_hash as-is (NULL included); no value
+        is ever invented."""
+        content = doc["content_snapshot"]
+        if isinstance(content, str):
+            try:
+                parsed = json.loads(content) if content else {}
+            except ValueError:
+                invalid("content_snapshot ga kaishaku dekimasen "
+                        "(FIX-O package binding precondition)")
+        else:
+            parsed = content
+        if b5_hash(b5_canon(parsed)) != doc["content_hash"]:
+            invalid("content_hash ga toketsu snapshot to icchi shimasen "
+                    "(FIX-O binding verification)")
+        if self_confirmed:
+            expected = b5_hash(b5_canon({
+                "document_id": int(doc["id"]),
+                "content_hash": doc["content_hash"],
+                "confirmer_id": int(doc["second_confirmer_id"])}))
+            if doc["approval_hash"] != expected:
+                invalid("self-confirm approval_hash derivation mismatch "
+                        "(FIX-O P3-1)")
+        elif doc["second_confirmer_id"] is not None:
+            expected = b5_hash(
+                f"{doc['content_hash']}:{int(doc['second_confirmer_id'])}")
+            if doc["approval_hash"] != expected:
+                invalid("approval_hash changed since confirmation "
+                        "(FIX-O binding verification)")
+
+    def b6_bind_package(db, actor, doc, issued_at, issued_by, *,
+                        self_confirmed=False):
+        from backend.domain_g104 import (
+            _build_instance_pdf_bytes, canonical_json, canonical_sha256)
+        b6_package_verify(doc, self_confirmed=self_confirmed)
+        year = (issued_at + timedelta(hours=9)).year
+        db.execute(
+            """INSERT INTO doc_number_sequences
+               (tenant_id, fiscal_year, last_seq, created_by, updated_by)
+               VALUES (?, ?, 0, ?, ?)
+               ON DUPLICATE KEY UPDATE fiscal_year=fiscal_year""",
+            (TENANT_ID, year, actor.user_id, actor.user_id))
+        seq_row = db.execute(
+            """SELECT * FROM doc_number_sequences
+               WHERE tenant_id=? AND fiscal_year=? FOR UPDATE""",
+            (TENANT_ID, year)).fetchone()
+        next_seq = int(seq_row["last_seq"]) + 1
+        update(db, actor, "doc_number_sequences", seq_row,
+               {"last_seq": next_seq})
+        doc_number = f"DOC-{year}-{next_seq:06d}"
+        inst = dict(doc)
+        inst["issued_at"] = issued_at
+        inst["issued_by"] = issued_by
+        pdf, digest = _build_instance_pdf_bytes(inst, doc_number)
+        _pdf2, digest2 = _build_instance_pdf_bytes(inst, doc_number)
+        if digest != digest2:
+            invalid("正式ファイルの再導出照合が一致しません（FIX-O）")
+        storage_dir = os.environ.get("ATTACHMENT_STORAGE_DIR",
+                                     "/app/attachments")
+        os.makedirs(storage_dir, exist_ok=True)
+        stamp = issued_at.strftime("%Y%m%d%H%M%S%f")
+        storage_key = (f"g105/instances/{doc['id']}-{stamp}-"
+                       f"{uuid.uuid4().hex[:8]}.pdf")
+        path = os.path.join(storage_dir, storage_key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(pdf)
+        file_id = insert(db, actor, "stored_files", dict(
+            storage_key=storage_key,
+            original_name=f"{doc_number}.pdf",
+            mime_type="application/pdf",
+            size_bytes=len(pdf),
+            sha256=digest,
+            uploaded_by=actor.user_id,
+            status="ACTIVE"))
+        manifest = {
+            "doc_number": doc_number,
+            "document_type": doc["document_type"],
+            "legal_class": doc["legal_class"],
+            "template_version_id": doc["template_version_id"],
+            "recipient_party_id": doc["recipient_party_id"],
+            "content_hash": doc["content_hash"],
+            "approval_hash": doc["approval_hash"],
+            "file_id": file_id,
+            "file_sha256": digest,
+        }
+        package_hash = canonical_sha256(manifest)
+        if package_hash != b5_hash(b5_canon(manifest)):
+            invalid("canonical 形の対照が一致しません（FIX-O）")
+        return doc_number, file_id, canonical_json(manifest), package_hash
+
     @router.post("/documents/{document_id}/issue")
     def b6_issue_document(document_id: int, payload: dict = None,
                           actor=Depends(require_actor)):
@@ -12233,6 +12345,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
         def operation(db):
             doc = get(db, "document_instances", document_id, lock=True)
             matrix = B6_DOCUMENT_MATRIX[doc["document_type"]]
+            self_confirmed = False
             if doc["status"] != "DRAFT":
                 conflict("DRAFT の文書のみ発行できます")
             if matrix["confirm"] != "NONE" and \
@@ -12242,6 +12355,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 # 兼ねる) - the issue act records the confirmation.
                 if doc["document_type"] == "DUNNING_DEMAND" and \
                         matrix["confirm"] == matrix["issue"]:
+                    self_confirmed = True
                     update(db, actor, "document_instances", doc, dict(
                         second_confirmer_id=actor.user_id,
                         second_confirmed_at=datetime.utcnow(),
@@ -12277,9 +12391,21 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                         int(doc["lease_id"]) != int(deposit["lease_id"]):
                     invalid("文書の lease 主体が精算対象 lease と"
                             "一致しません")
+            # FIX-O WS-O1: bind the package in the SAME transaction
+            # as the ISSUED transition. Any binding failure fails the
+            # whole issuance and the document stays DRAFT; no path
+            # produces an ISSUED document without a package.
+            issued_at = datetime.utcnow()
+            doc_number, file_id, manifest_json, package_hash = \
+                b6_bind_package(db, actor, doc, issued_at,
+                                actor.user_id,
+                                self_confirmed=self_confirmed)
             update(db, actor, "document_instances", doc, dict(
+                doc_number=doc_number, file_id=file_id,
+                package_manifest=manifest_json,
+                package_hash=package_hash,
                 status="ISSUED", issued_by=actor.user_id,
-                issued_at=datetime.utcnow()))
+                issued_at=issued_at))
             audit105(db, actor, "g105.b6.document.issue",
                      "document_instances", document_id)
             return {"id": document_id, "status": "ISSUED"}
@@ -12305,6 +12431,13 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             doc = get(db, "document_instances", document_id, lock=True)
             if doc["status"] != "ISSUED":
                 conflict("ISSUED の文書のみ提供開始できます")
+            if not doc["package_hash"]:
+                # FIX-O WS-O3: no issued package -> fail-closed.
+                # Binding legacy documents is the WS-O2 maintenance
+                # path's job; the business path never repairs silently
+                # and never books content_hash as a package_hash.
+                conflict("発行パッケージ（package_hash）がない文書は"
+                         "提供できません（FIX-O WS-O3）")
             consent_id = None
             if method == "ELECTRONIC":
                 # Spec 12.2 (F-B6-1): electronic provision requires a
@@ -12390,8 +12523,7 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                                      destination_snapshot=b5_canon({
                                          "recipient_party_id": int(
                                              doc["recipient_party_id"])}),
-                                     package_hash=doc["package_hash"]
-                                     or doc["content_hash"],
+                                     package_hash=doc["package_hash"],
                                      consent_id=consent_id,
                                      authorized_at=datetime.utcnow(),
                                      method_type=method,

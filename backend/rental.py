@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import random
 import re
 import uuid
@@ -9990,6 +9991,159 @@ def register_rental_routes(app, connect, require_actor, audit):
                   f"skipped={result['skipped']} "
                   f"skip_reasons={result['skip_reasons']} "
                   f"plan {plan_code} v{from_version}->v{to_version}")
+            return result
+
+        return write(operation)
+
+    @router.post("/g105/maintenance/bind-issued-package")
+    def bind_issued_package(payload: dict = None,
+                            actor=Depends(require_staff)):
+        """FIX-O WS-O2 (F-R5-12): the regular binding path for legacy
+        documents that reached ISSUED without a package (package_hash
+        NULL). Targets are identified by SHAPE only: status='ISSUED'
+        AND package_hash IS NULL. Per document, fail-closed
+        preconditions (any failure skips the document with a counted
+        reason, never a partial binding, never an overwrite):
+        (1) content_snapshot parses and its canonical hash equals
+        content_hash, (2) status re-confirmed ISSUED under row lock,
+        (3) package_manifest / file_id / doc_number all still unset.
+        The binding is composed ONLY from the row's frozen values
+        (approval_hash carried as-is, NULL included; no invented
+        values): official file rendered from the frozen snapshot
+        with re-derivation check, doc_number from the shared
+        sequence, manifest in the g104 issue form, package_hash =
+        canonical_sha256(manifest). NEVER rewritten: status /
+        issued_by / issued_at / content_snapshot / content_hash /
+        approval_hash / second_confirmer fields / revision_no.
+        Existing delivery rows are never rewritten. The audit row
+        records that this binding happened through the maintenance
+        (backfill) path, with execution time and actor -- it never
+        pretends the package existed at issuance time. Idempotent:
+        bound documents leave the target predicate, so a re-run is
+        a 0-target no-op."""
+
+        def operation(db):
+            from backend import domain_g104 as _g104
+            rows = db.execute(
+                """SELECT id FROM document_instances
+                   WHERE tenant_id=? AND status='ISSUED'
+                     AND package_hash IS NULL ORDER BY id""",
+                (TENANT_ID,)).fetchall()
+            bound = []
+            skipped = {}
+
+            def skip(doc_id, reason):
+                skipped.setdefault(reason, []).append(doc_id)
+
+            for raw in rows:
+                doc_id = int(raw["id"])
+                doc = get(db, "document_instances", doc_id, lock=True)
+                if doc["status"] != "ISSUED" or doc["package_hash"]:
+                    skip(doc_id, "NOT_TARGET_ANYMORE")
+                    continue
+                if doc["package_manifest"] is not None or \
+                        doc["file_id"] is not None or \
+                        doc["doc_number"] is not None:
+                    skip(doc_id, "PARTIALLY_BOUND")
+                    continue
+                content = doc["content_snapshot"]
+                if isinstance(content, str):
+                    try:
+                        parsed = json.loads(content) if content else {}
+                    except ValueError:
+                        skip(doc_id, "SNAPSHOT_UNPARSEABLE")
+                        continue
+                else:
+                    parsed = content
+                if _g104.canonical_sha256(parsed) != doc["content_hash"] \
+                        and hashlib.sha256(json.dumps(
+                            parsed, ensure_ascii=False,
+                            sort_keys=True).encode("utf-8")).hexdigest() \
+                        != doc["content_hash"]:
+                    skip(doc_id, "CONTENT_HASH_MISMATCH")
+                    continue
+                issued_at = doc["issued_at"]
+                year = (issued_at + timedelta(hours=9)).year \
+                    if isinstance(issued_at, datetime) else \
+                    datetime.utcnow().year
+                db.execute(
+                    """INSERT INTO doc_number_sequences
+                       (tenant_id, fiscal_year, last_seq, created_by,
+                        updated_by)
+                       VALUES (?, ?, 0, ?, ?)
+                       ON DUPLICATE KEY UPDATE fiscal_year=fiscal_year""",
+                    (TENANT_ID, year, actor.user_id, actor.user_id))
+                seq_row = db.execute(
+                    """SELECT * FROM doc_number_sequences
+                       WHERE tenant_id=? AND fiscal_year=?
+                       FOR UPDATE""",
+                    (TENANT_ID, year)).fetchone()
+                next_seq = int(seq_row["last_seq"]) + 1
+                update(db, actor, "doc_number_sequences", seq_row,
+                       {"last_seq": next_seq})
+                doc_number = f"DOC-{year}-{next_seq:06d}"
+                pdf, digest = _g104._build_instance_pdf_bytes(
+                    dict(doc), doc_number)
+                _pdf2, digest2 = _g104._build_instance_pdf_bytes(
+                    dict(doc), doc_number)
+                if digest != digest2:
+                    skip(doc_id, "FILE_REDERIVATION_MISMATCH")
+                    continue
+                storage_dir = os.environ.get(
+                    "ATTACHMENT_STORAGE_DIR", "/app/attachments")
+                os.makedirs(storage_dir, exist_ok=True)
+                stamp = datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+                storage_key = (f"g105/instances/{doc_id}-{stamp}-"
+                               f"{uuid.uuid4().hex[:8]}.pdf")
+                path = os.path.join(storage_dir, storage_key)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as handle:
+                    handle.write(pdf)
+                file_id = insert(db, actor, "stored_files", dict(
+                    storage_key=storage_key,
+                    original_name=f"{doc_number}.pdf",
+                    mime_type="application/pdf",
+                    size_bytes=len(pdf),
+                    sha256=digest,
+                    uploaded_by=actor.user_id,
+                    status="ACTIVE"))
+                manifest = {
+                    "doc_number": doc_number,
+                    "document_type": doc["document_type"],
+                    "legal_class": doc["legal_class"],
+                    "template_version_id": doc["template_version_id"],
+                    "recipient_party_id": doc["recipient_party_id"],
+                    "content_hash": doc["content_hash"],
+                    "approval_hash": doc["approval_hash"],
+                    "file_id": file_id,
+                    "file_sha256": digest,
+                }
+                package_hash = _g104.canonical_sha256(manifest)
+                update(db, actor, "document_instances", doc, dict(
+                    doc_number=doc_number, file_id=file_id,
+                    package_manifest=_g104.canonical_json(manifest),
+                    package_hash=package_hash))
+                bound.append(doc_id)
+            result = {
+                "examined": len(rows),
+                "bound": len(bound),
+                "bound_document_ids": bound,
+                "skipped": sum(len(v) for v in skipped.values()),
+                "skip_reasons": {r: len(v) for r, v in skipped.items()},
+                "skipped_document_ids": skipped,
+                "binding_path": "FIX-O WS-O2 maintenance backfill",
+            }
+            audit(db, actor.user_id,
+                  "rental.maintenance.issued_package_bound",
+                  "document_instances", None,
+                  f"examined={result['examined']} "
+                  f"bound={result['bound']} "
+                  f"bound_ids={bound} "
+                  f"skipped={result['skipped']} "
+                  f"skip_reasons={result['skip_reasons']} "
+                  f"path=FIX-O-WS-O2-backfill "
+                  f"at={datetime.utcnow().isoformat()}Z "
+                  f"by={actor.user_id}")
             return result
 
         return write(operation)
