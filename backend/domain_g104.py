@@ -3984,6 +3984,50 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                 for col in role_columns
                 if contract_row[col] is not None
             }
+            # FIX-Q WS-Q1 (Q-2(a)/Q-3(a)/Q-4(a)): for dunning document
+            # types only (DUNNING_REMINDER / DUNNING_DEMAND), the debtor
+            # of the dunning case linked by business_root_key is added
+            # to the eligible set as a union with the map-derived set.
+            # RECIPIENT_ROLE_MAP itself is unchanged. The case is
+            # identified with the FIX-P hardened parse (prefix
+            # "DUNNING:" + numeric case id; any malformed form yields
+            # no eligibility basis) and dunning_cases.debtor_party_id
+            # is the canonical debtor value. The eligibility basis is
+            # recorded so debtor-based and role-based passes stay
+            # distinguishable in audit/evidence (see the issue audit
+            # note below).
+            gate4_recipient_basis = None
+            if inst["document_type"] in (
+                    "DUNNING_REMINDER", "DUNNING_DEMAND"):
+                _role_hit = int(inst["recipient_party_id"]) in legit_recipients
+                _debtor_hit = False
+                _case_id = None
+                _root_parts = str(
+                    inst["business_root_key"] or "").split(":")
+                if len(_root_parts) >= 2 \
+                        and _root_parts[0] == "DUNNING" \
+                        and _root_parts[1].isdigit():
+                    _case_id = int(_root_parts[1])
+                    _case_row = db.execute(
+                        "SELECT debtor_party_id FROM dunning_cases "
+                        "WHERE tenant_id=? AND id=?",
+                        (TENANT_ID, _case_id),
+                    ).fetchone()
+                    if _case_row is not None:
+                        legit_recipients.add(
+                            int(_case_row["debtor_party_id"]))
+                        _debtor_hit = (
+                            int(inst["recipient_party_id"])
+                            == int(_case_row["debtor_party_id"]))
+                _basis_parts = []
+                if _role_hit:
+                    _basis_parts.append("ROLE_MAP")
+                if _debtor_hit:
+                    _basis_parts.append(
+                        f"DUNNING_CASE_DEBTOR:{_case_id}")
+                if _basis_parts:
+                    gate4_recipient_basis = (
+                        "recipient_basis=" + "+".join(_basis_parts))
             if int(inst["recipient_party_id"]) not in legit_recipients:
                 fail_issue(
                     "宛先当事者が対象契約の文书種別に対応する受領ロール"
@@ -4271,6 +4315,7 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             audit104(
                 db, actor, "g104.instances.issue",
                 "document_instances", instance_id, ref=doc_number,
+                note=gate4_recipient_basis,
             )
             return _instance_view(get(db, "document_instances", instance_id))
 
