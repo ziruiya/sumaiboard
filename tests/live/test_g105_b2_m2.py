@@ -192,7 +192,7 @@ check("M2-C1a ACTIVE block does NOT block result registration (201)",
 check("M2-C1b bank fact recorded as-is: attempt NOT_EXECUTED, "
       "obligation FAILED",
       sql(f"SELECT result FROM remittance_attempts WHERE id={attempt_c}")
-      == "NOT_EXECUTED" and obligation_status(oid_c) == "FAILED",
+      == "NOT_EXECUTED" and obligation_status(oid_c) == "OPEN",
       f"result={sql(f'SELECT result FROM remittance_attempts WHERE id={attempt_c}')} "
       f"status={obligation_status(oid_c)}")
 active = body.get("execution_blocks_active") if isinstance(body, dict) else None

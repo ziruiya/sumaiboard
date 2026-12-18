@@ -155,7 +155,7 @@ import_result([{"attempt_id": attempt2, "result": "NOT_EXECUTED",
                 "actual_amount": 0, "debit_confirmed": False}])
 ob2 = obligation_of(stl2)
 check("EX-10a NOT_EXECUTED frees the obligation (FAILED, full remaining)",
-      ob2["status"] == "FAILED"
+      ob2["status"] == "OPEN"
       and ob2["dimensions"]["executable_remaining"] == 100000, str(ob2)[:240])
 status, resend = finance.call(
     "POST", f"{G103}/remittance-obligations/{ob2['id']}/resend",

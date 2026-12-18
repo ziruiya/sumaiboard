@@ -10352,7 +10352,10 @@ def register_g103_routes(app, connect, require_actor, audit,
             new_status = "UNKNOWN"
         elif attempts is not None and attempts["result"] == "NOT_EXECUTED" \
                 and dims["fulfilled"] == 0 and dims["difference_open"] == 0:
-            new_status = "FAILED"
+            # FIX-P WS-P3 (F-X4-04, P-5 form a): NOT_EXECUTED is a
+            # final no-debit result, not an obligation failure; the
+            # obligation stays OPEN (spec 7.2) with its hold intact.
+            new_status = "OPEN"
         else:
             new_status = "OPEN"
         if new_status != status:
@@ -11172,6 +11175,111 @@ def register_g103_routes(app, connect, require_actor, audit,
     RESULT_MARK_MAP = {"1": "SUCCEEDED", "2": "NOT_EXECUTED",
                        "3": "RETURNED", "9": "UNKNOWN"}
 
+    # ---- FIX-P WS-P2 (F-X4-03, P-3 form a): UNKNOWN guard linkage ----
+    # Result registration that finalises an attempt as UNKNOWN must, in
+    # the SAME transaction, generate the two artifacts the consumer
+    # side already counts (g103 first-month gate, g106 d_blocking_count,
+    # rental.py entrance references): an ACTIVE execution_block with
+    # reason REMITTANCE_UNKNOWN_UNVERIFIED (idempotent, actor SYSTEM =
+    # set_by None, the g105 set_execution_block / g106 OPENING
+    # semantics) and a BLOCKING operation_case bound to the obligation.
+    # Final qualification of that UNKNOWN (SUCCEEDED / NOT_EXECUTED /
+    # RETURNED) releases the block and progresses the case to RESOLVED
+    # with a disposition record, in the same transaction. Registration
+    # itself is never blocked; consumers are untouched.
+    def fixp_unknown_block(db, actor, obligation_id, basis_ref):
+        existing = db.execute(
+            """SELECT * FROM execution_blocks WHERE tenant_id=?
+               AND obligation_id=? AND reason=?
+               AND status='ACTIVE'""",
+            (TENANT_ID, obligation_id,
+             "REMITTANCE_UNKNOWN_UNVERIFIED")).fetchone()
+        if existing is not None:
+            return existing
+        row_id = insert(db, actor, "execution_blocks", dict(
+            block_id=db.execute(
+                "SELECT COALESCE(MAX(block_id),0)+1 AS n FROM "
+                "execution_blocks WHERE tenant_id=?",
+                (TENANT_ID,)).fetchone()["n"],
+            obligation_id=int(obligation_id),
+            reason="REMITTANCE_UNKNOWN_UNVERIFIED", status="ACTIVE",
+            basis_ref=basis_ref, set_by=None, set_at=datetime.utcnow(),
+            released_by=None, released_at=None, release_reason=None,
+            successor_obligation_id=None, created_actor_type="SYSTEM"))
+        return get(db, "execution_blocks", row_id)
+
+    def fixp_unknown_case(db, actor, obligation_id):
+        existing = db.execute(
+            """SELECT * FROM operation_cases WHERE tenant_id=?
+               AND case_type='POST_UNKNOWN'
+               AND ref_object_type='REMITTANCE_OBLIGATION'
+               AND ref_object_id=?
+               AND status IN ('OPEN', 'IN_PROGRESS', 'ESCALATED')
+               ORDER BY id LIMIT 1""",
+            (TENANT_ID, int(obligation_id))).fetchone()
+        if existing is not None:
+            return existing
+        code_base = f"UNK-{int(obligation_id)}"
+        code = code_base
+        suffix = 1
+        while db.execute(
+                """SELECT 1 FROM operation_cases
+                   WHERE tenant_id=? AND case_code=?""",
+                (TENANT_ID, code)).fetchone() is not None:
+            suffix += 1
+            code = f"{code_base}-{suffix}"
+        row_id = insert(db, actor, "operation_cases", dict(
+            case_code=code, case_type="POST_UNKNOWN",
+            ref_object_type="REMITTANCE_OBLIGATION",
+            ref_object_id=int(obligation_id),
+            owner_user_id=actor.user_id, due_date=None, status="OPEN",
+            closure_basis=None, go_live_impact="BLOCKING",
+            customer_confirmation=None))
+        audit103(db, actor, "g103.operation_cases.post_unknown_opened",
+                 "operation_cases", row_id,
+                 ref=f"obligation:{int(obligation_id)}",
+                 note="FIX-P WS-P2: UNKNOWN result registered")
+        return get(db, "operation_cases", row_id)
+
+    def fixp_unknown_sync(db, actor, obligation, prior_result, result,
+                          evidence_id):
+        obligation_id = int(obligation["id"])
+        if result == "UNKNOWN":
+            fixp_unknown_block(db, actor, obligation_id,
+                               f"evidence:{evidence_id}")
+            fixp_unknown_case(db, actor, obligation_id)
+            return
+        if prior_result == "UNKNOWN" and result in (
+                "SUCCEEDED", "NOT_EXECUTED", "RETURNED"):
+            basis = (f"FIX-P WS-P2: UNKNOWN finally qualified as "
+                     f"{result} (evidence {evidence_id})")
+            block = db.execute(
+                """SELECT * FROM execution_blocks WHERE tenant_id=?
+                   AND obligation_id=? AND reason=?
+                   AND status='ACTIVE'""",
+                (TENANT_ID, obligation_id,
+                 "REMITTANCE_UNKNOWN_UNVERIFIED")).fetchone()
+            if block is not None:
+                update(db, actor, "execution_blocks", block, dict(
+                    status="RELEASED", released_by=None,
+                    released_at=datetime.utcnow(),
+                    release_reason=basis))
+            case = db.execute(
+                """SELECT * FROM operation_cases WHERE tenant_id=?
+                   AND case_type='POST_UNKNOWN'
+                   AND ref_object_type='REMITTANCE_OBLIGATION'
+                   AND ref_object_id=?
+                   AND status IN ('OPEN', 'IN_PROGRESS', 'ESCALATED')
+                   ORDER BY id LIMIT 1""",
+                (TENANT_ID, obligation_id)).fetchone()
+            if case is not None:
+                update(db, actor, "operation_cases", case, dict(
+                    status="RESOLVED", closure_basis=basis))
+                audit103(db, actor,
+                         "g103.operation_cases.post_unknown_resolved",
+                         "operation_cases", int(case["id"]),
+                         ref=f"obligation:{obligation_id}", note=basis)
+
     def apply_result_line(db, actor, attempt, result, actual_amount,
                           value_date, bank_reference, debit_confirmed,
                           evidence_id, extra_debit=False,
@@ -11383,6 +11491,8 @@ def register_g103_routes(app, connect, require_actor, audit,
                 "bank_debit_date": value_date,
                 "accounting_month": _month_of(_today_jst())})
         dims = refresh_obligation_status(db, actor, obligation)
+        fixp_unknown_sync(db, actor, obligation, attempt["result"],
+                          result, evidence_id)
         return {"attempt_id": int(attempt["id"]), "result": result,
                 "dimensions": dims}
 

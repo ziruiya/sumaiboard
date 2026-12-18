@@ -11990,6 +11990,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
     def b6_stage_gate(document_id, stage):
         with connect() as db:
             doc = get(db, "document_instances", document_id)
+        if doc["document_type"] not in B6_DOCUMENT_MATRIX:
+            invalid("document_type は B6 啓用対象外です")
         matrix = B6_DOCUMENT_MATRIX[doc["document_type"]]
         return doc, matrix[stage]
 
@@ -12189,7 +12191,11 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             doc = get(db, "document_instances", document_id)
             return b6_doc_view(db, doc)
 
-    @router.post("/documents/{document_id}/confirm")
+    @router.post("/documents/{document_id}/confirm",
+                 responses={422: {"description": "制御された拒否："
+                                   "B6 対象外種別の文書・入力不正"
+                                   "（FIX-P WS-P1、invalid）"},
+                            409: {"description": "状態前提との競合"}})
     def b6_confirm_document(document_id: int, payload: dict = None,
                             actor=Depends(require_actor)):
         _doc, required = b6_stage_gate(document_id, "confirm")
@@ -12333,7 +12339,11 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
             invalid("canonical 形の対照が一致しません（FIX-O）")
         return doc_number, file_id, canonical_json(manifest), package_hash
 
-    @router.post("/documents/{document_id}/issue")
+    @router.post("/documents/{document_id}/issue",
+                 responses={422: {"description": "制御された拒否："
+                                   "B6 対象外種別の文書・入力不正"
+                                   "（FIX-P WS-P1、invalid）"},
+                            409: {"description": "状態前提との競合"}})
     def b6_issue_document(document_id: int, payload: dict = None,
                           actor=Depends(require_actor)):
         _doc, required = b6_stage_gate(document_id, "issue")
@@ -12344,6 +12354,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
 
         def operation(db):
             doc = get(db, "document_instances", document_id, lock=True)
+            if doc["document_type"] not in B6_DOCUMENT_MATRIX:
+                invalid("document_type は B6 啓用対象外です")
             matrix = B6_DOCUMENT_MATRIX[doc["document_type"]]
             self_confirmed = False
             if doc["status"] != "DRAFT":
@@ -12412,7 +12424,11 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
 
         return write(operation)
 
-    @router.post("/documents/{document_id}/provide")
+    @router.post("/documents/{document_id}/provide",
+                 responses={422: {"description": "制御された拒否："
+                                   "B6 対象外種別の文書・入力不正"
+                                   "（FIX-P WS-P1、invalid）"},
+                            409: {"description": "状態前提との競合"}})
     def b6_provide_document(document_id: int, payload: dict = None,
                             actor=Depends(require_actor)):
         _doc, required = b6_stage_gate(document_id, "provide")
@@ -12469,8 +12485,17 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                                         "DUNNING_DEMAND"):
                 # LC-55: re-validate unpaid amount, recipient and
                 # stage immediately before provision starts.
-                case_id = int(str(doc["business_root_key"]).split(
-                    ":")[1])
+                # FIX-P WS-P4 secondary item (reproduced on the
+                # candidate stack): a DUNNING root key whose case
+                # segment is missing or non-numeric previously fell
+                # through to ValueError/IndexError -> HTTP 500.
+                # Creation checks the "DUNNING:" prefix only, so the
+                # parse point carries the same invalid() guard form.
+                _root_parts = str(doc["business_root_key"]).split(":")
+                if len(_root_parts) < 2 or not _root_parts[1].isdigit():
+                    invalid("business_root_key の case 参照が不正です"
+                            "（DUNNING:<case_id>:... 形式）")
+                case_id = int(_root_parts[1])
                 case = get(db, "dunning_cases", case_id, lock=True)
                 charges = b6_case_charges(db, case)
                 view = b6_case_view(db, case)
