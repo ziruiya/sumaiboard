@@ -12354,6 +12354,72 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
 
         def operation(db):
             doc = get(db, "document_instances", document_id, lock=True)
+            # FIX-Q Q-5(b) / filing P3-1: at the head of the operation
+            # (immediately after the document load, before the
+            # DUNNING_DEMAND self-confirmation write and before the
+            # package binding), enforce for dunning document types
+            # only (DUNNING_REMINDER / DUNNING_DEMAND) the same
+            # recipient eligibility as g104 Gate 4: the union of the
+            # target contract's OPERATIONAL role columns
+            # (owner_party_id / principal_party_id) and the debtor of
+            # the dunning case linked by business_root_key
+            # (FIX-P hardened parse: prefix "DUNNING:" + numeric case
+            # id; dunning_cases.debtor_party_id is canonical; a
+            # malformed key or missing case yields no basis).
+            # Ineligible recipients are refused with invalid() (422),
+            # the B6 controlled-error form consistent with Gate 4's
+            # fail_issue=422, with a message to the same effect as
+            # RW3-M01. On refusal no state transition, package binding
+            # or delivery row occurs and the document stays DRAFT.
+            # Non-dunning B6 types are untouched by this check.
+            b6_recipient_basis = None
+            if doc["document_type"] in (
+                    "DUNNING_REMINDER", "DUNNING_DEMAND"):
+                _legit = set()
+                if doc["management_contract_id"] is not None:
+                    _crow = db.execute(
+                        "SELECT * FROM management_contracts "
+                        "WHERE tenant_id=? AND id=?",
+                        (TENANT_ID, doc["management_contract_id"]),
+                    ).fetchone()
+                    if _crow is not None:
+                        for _col in ("owner_party_id",
+                                     "principal_party_id"):
+                            if _crow[_col] is not None:
+                                _legit.add(int(_crow[_col]))
+                _role_hit = int(doc["recipient_party_id"]) in _legit
+                _debtor_hit = False
+                _case_id = None
+                _root_parts = str(
+                    doc["business_root_key"] or "").split(":")
+                if len(_root_parts) >= 2 \
+                        and _root_parts[0] == "DUNNING" \
+                        and _root_parts[1].isdigit():
+                    _case_id = int(_root_parts[1])
+                    _case_row = db.execute(
+                        "SELECT debtor_party_id FROM dunning_cases "
+                        "WHERE tenant_id=? AND id=?",
+                        (TENANT_ID, _case_id),
+                    ).fetchone()
+                    if _case_row is not None:
+                        _legit.add(int(_case_row["debtor_party_id"]))
+                        _debtor_hit = (
+                            int(doc["recipient_party_id"])
+                            == int(_case_row["debtor_party_id"]))
+                if int(doc["recipient_party_id"]) not in _legit:
+                    invalid(
+                        "宛先当事者が当該文書の dunning case の債務者"
+                        "でも対象契約の受領ロールでもありません"
+                        "（FIX-Q Q-5／RW3-M01 同旨）")
+                _basis_parts = []
+                if _role_hit:
+                    _basis_parts.append("ROLE_MAP")
+                if _debtor_hit:
+                    _basis_parts.append(
+                        f"DUNNING_CASE_DEBTOR:{_case_id}")
+                if _basis_parts:
+                    b6_recipient_basis = (
+                        "recipient_basis=" + "+".join(_basis_parts))
             if doc["document_type"] not in B6_DOCUMENT_MATRIX:
                 invalid("document_type は B6 啓用対象外です")
             matrix = B6_DOCUMENT_MATRIX[doc["document_type"]]
@@ -12419,7 +12485,8 @@ def register_g105_routes(app, connect, require_actor, audit, normalize_role=None
                 status="ISSUED", issued_by=actor.user_id,
                 issued_at=issued_at))
             audit105(db, actor, "g105.b6.document.issue",
-                     "document_instances", document_id)
+                     "document_instances", document_id,
+                     note=b6_recipient_basis)
             return {"id": document_id, "status": "ISSUED"}
 
         return write(operation)
