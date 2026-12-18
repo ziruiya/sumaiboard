@@ -294,7 +294,7 @@ status, body = finance.call(
     "POST", f"{G103}/remittance-obligations/{ob5['id']}/resend",
     {"amount": 1, "transfer_date": "2026-11-27"})
 check("EX-22b UNKNOWN obligation refuses any new attempt",
-      status == 422, str(status))
+      status == 409, str(status))
 status, queue = finance.call("GET", f"{G103}/remittance-results/exceptions")
 check("EX-22c UNKNOWN sits in the exception queue (no auto resend)",
       any(a["id"] == attempt5 for a in queue["unknown_attempts"]),
