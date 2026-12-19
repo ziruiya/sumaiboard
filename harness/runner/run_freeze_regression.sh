@@ -142,7 +142,7 @@ shape_env() { # $1=shape
       APP_CONTAINER=sumaiboard-g107freeze-app
       MYSQL_CONTAINER=sumaiboard-g107freeze-mysql
       STORE_CONTAINER=sumaiboard-g107freeze-anchorstore
-      APP_PORT=18499; STORE_PORT=19531
+      APP_PORT=18499; STORE_PORT=19531; STORE_RELAY_PORT=19631
       DB_NAME=sb_g104; DB_USER=sb_g104; DB_PASS=g104test-password
       MYSQL_ROOT_PASSWORD=freeze-root-password
       DEPLOYMENT_ID=sumaiboard-g107freeze
@@ -155,7 +155,7 @@ shape_env() { # $1=shape
       APP_CONTAINER=sumaiboard-g107fixa-app
       MYSQL_CONTAINER=sumaiboard-g107fixa-mysql
       STORE_CONTAINER=sumaiboard-g107fixa-anchorstore
-      APP_PORT=18599; STORE_PORT=19532
+      APP_PORT=18599; STORE_PORT=19532; STORE_RELAY_PORT=19632
       DB_NAME=sb_g104; DB_USER=sb_g104; DB_PASS=g104test-password
       MYSQL_ROOT_PASSWORD=freeze-root-password
       DEPLOYMENT_ID=sumaiboard-g107fixa
@@ -168,7 +168,7 @@ shape_env() { # $1=shape
       APP_CONTAINER=sumaiboard-g107fixd-app
       MYSQL_CONTAINER=sumaiboard-g107fixd-mysql
       STORE_CONTAINER=sumaiboard-g107fixd-anchorstore
-      APP_PORT=18699; STORE_PORT=19533
+      APP_PORT=18699; STORE_PORT=19533; STORE_RELAY_PORT=19633
       DB_NAME=sb_g104; DB_USER=sb_g104; DB_PASS=g104test-password
       MYSQL_ROOT_PASSWORD=freeze-root-password
       DEPLOYMENT_ID=sumaiboard-g107fixd
@@ -181,7 +181,7 @@ shape_env() { # $1=shape
       APP_CONTAINER=g103test-app
       MYSQL_CONTAINER=g103test-mysql
       STORE_CONTAINER=""
-      APP_PORT=18299; STORE_PORT=""
+      APP_PORT=18299; STORE_PORT=""; STORE_RELAY_PORT=""
       DB_NAME=sb_g103; DB_USER=sb_g103; DB_PASS=g103test-password
       MYSQL_ROOT_PASSWORD=g103test-root-password
       DEPLOYMENT_ID=sumaiboard-g103test
@@ -190,7 +190,7 @@ shape_env() { # $1=shape
       ;;
   esac
   export FREEZE_PROJECT APP_IMAGE APP_CONTAINER MYSQL_CONTAINER \
-    STORE_CONTAINER APP_PORT STORE_PORT DB_NAME DB_USER DB_PASS \
+    STORE_CONTAINER APP_PORT STORE_PORT STORE_RELAY_PORT DB_NAME DB_USER DB_PASS \
     MYSQL_ROOT_PASSWORD DEPLOYMENT_ID COMPOSE_FILE PUBLIC_SAMPLE_MODE
 }
 

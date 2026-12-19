@@ -51,9 +51,12 @@ harness/
   `vendor-private.b64` must never be committed.
 - **Anchor topology**: `anchor_store.py` binds 127.0.0.1 only, so the
   anchorstore container shares the app container's network namespace
-  (`network_mode: service:app`); the app reaches it at
-  `127.0.0.1:<STORE_PORT>`, and the app service publishes that port on
-  the host loopback for host-side consumers (suites, liveness proof).
+  (`network_mode: service:app`) and the app reaches it at
+  `127.0.0.1:<STORE_PORT>`. The same container runs `store_relay.py`
+  (all interfaces, STORE_PORT+100) forwarding to the store, and the
+  app service publishes the relay port on the host loopback as
+  STORE_PORT, so host-side consumers (suites, liveness proof) reach
+  the same store.
 - **Stack forms differ per shape** (PUBLIC_SAMPLE_MODE): the main
   and g103 shapes run the public sample form (true); the fixa shape
   runs the non-public demo form (false, its user-management
