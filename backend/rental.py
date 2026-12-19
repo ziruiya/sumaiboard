@@ -10170,6 +10170,28 @@ def register_rental_routes(app, connect, require_actor, audit):
 
         return write(operation)
 
+    def opening_coverage_contract(db, lease_id):
+        """FIX-T (F-RUN010-01): the management contract covering a
+        lease for opening-deposit maintenance placement. This is a
+        verbatim copy of the query semantics of domain_g106.py
+        coverage_contract (the opening-path coverage rule): the
+        contract bound by the latest management_contract_units row
+        for the lease unit wins (ORDER BY cu.valid_from DESC,
+        cu.id DESC LIMIT 1), with no date predicate and no status
+        predicate. Returns the contract row or None. Local to
+        rental.py so the dependency direction is not reversed;
+        coverage_contract itself is unchanged."""
+        return db.execute(
+            """SELECT mc.* FROM management_contracts mc
+               JOIN management_contract_units cu
+                 ON cu.tenant_id=mc.tenant_id
+                 AND cu.management_contract_id=mc.id
+               JOIN leases l ON l.tenant_id=cu.tenant_id
+                 AND l.unit_id=cu.unit_id
+               WHERE mc.tenant_id=? AND l.id=?
+               ORDER BY cu.valid_from DESC, cu.id DESC LIMIT 1""",
+            (TENANT_ID, lease_id)).fetchone()
+
     @router.post("/maintenance/place-opening-deposit")
     def place_opening_deposit(payload: dict = None,
                               actor=Depends(require_staff)):
@@ -10181,11 +10203,22 @@ def register_rental_routes(app, connect, require_actor, audit):
         custodian_type + agreed_amount + received_amount only);
         management_contract_id and custodian_party_id are DERIVED
         from product facts, never taken from the payload:
-        coverage via management_for_period at the lease start date
-        (the sync_expected_deposit precedent), custodian party via
+        coverage via the opening-path coverage rule (FIX-T,
+        F-RUN010-01): the management contract bound by the LATEST
+        management_contract_units row for the lease unit
+        (ORDER BY valid_from DESC, id DESC -- the coverage_contract
+        rule of the opening import path, with no date predicate and
+        no status predicate), custodian party via
         the G1-02 backfill rule (OWNER -> the lease unit's
         owner_party_id; a value that cannot be derived stays NULL
-        and is recorded, never guessed). Per target, fail-closed
+        and is recorded, never guessed). The coverage derivation
+        follows the opening path because this endpoint completes an
+        opening row that was not placed: the contract bound is the
+        one the opening placement itself would have bound (the
+        latest coverage row), not a period evaluation at the lease
+        start date -- that evaluation is structurally unsatisfiable
+        when contract/coverage start after the lease start
+        (F-RUN010-01). Per target, fail-closed
         preconditions under the lease row lock; any failure skips
         that target with a counted reason from the closed set
         (TARGET_NOT_FOUND / ALREADY_PLACED / NO_COVERAGE_CONTRACT /
@@ -10240,9 +10273,7 @@ def register_rental_routes(app, connect, require_actor, audit):
                 if existing:
                     skip(lease_id, "ALREADY_PLACED")
                     continue
-                contract = management_for_period(
-                    db, lease["unit_id"], lease["start_date"],
-                    lease["start_date"])
+                contract = opening_coverage_contract(db, lease_id)
                 if contract is None or isinstance(contract, str):
                     skip(lease_id, "NO_COVERAGE_CONTRACT")
                     continue
