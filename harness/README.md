@@ -49,6 +49,12 @@ harness/
   `anchor/setup_anchor_tokens.py` into a runtime directory outside
   the repository (files mode 0o600). `anchor-tokens.txt` and
   `vendor-private.b64` must never be committed.
+- **fixd topology** (`stack/docker-compose.fixd.yml`): the fixd
+  suite hardcodes the app on host port 19599 and a seed probe from
+  inside the app container to MySQL at 127.0.0.1:15016, across
+  `docker restart` of the app. MySQL therefore owns the network
+  namespace (port 15016); app and anchorstore share it, and the
+  published ports live on the mysql service.
 - **DB grants**: after each stack boots, the runner grants the
   `PROCESS` privilege to the app DB user. The post-unknown resolution
   protocol reads `information_schema.innodb_trx` to establish its

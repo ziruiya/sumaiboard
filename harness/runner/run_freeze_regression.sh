@@ -168,12 +168,12 @@ shape_env() { # $1=shape
       APP_CONTAINER=sumaiboard-g107fixd-app
       MYSQL_CONTAINER=sumaiboard-g107fixd-mysql
       STORE_CONTAINER=sumaiboard-g107fixd-anchorstore
-      APP_PORT=18699; STORE_PORT=19533; STORE_RELAY_PORT=19633
+      APP_PORT=19599; STORE_PORT=19533; STORE_RELAY_PORT=19633
       DB_NAME=sb_g104; DB_USER=sb_g104; DB_PASS=g104test-password
       MYSQL_ROOT_PASSWORD=freeze-root-password
       DEPLOYMENT_ID=sumaiboard-g107fixd
       PUBLIC_SAMPLE_MODE=true
-      COMPOSE_FILE=$REPO_DIR/harness/stack/docker-compose.freeze.yml
+      COMPOSE_FILE=$REPO_DIR/harness/stack/docker-compose.fixd.yml
       ;;
     g103)
       FREEZE_PROJECT=g103test
