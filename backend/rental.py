@@ -10170,6 +10170,149 @@ def register_rental_routes(app, connect, require_actor, audit):
 
         return write(operation)
 
+    @router.post("/maintenance/place-opening-deposit")
+    def place_opening_deposit(payload: dict = None,
+                              actor=Depends(require_staff)):
+        """FIX-S WS-S1 (F-X4-02): maintenance placement path for an
+        opening deposit row that the opening import (F4, spec 3.3)
+        deliberately did not place -- the OWNER-held deposit whose
+        coverage contract custodian differs (the L-303 shape).
+        Targets are enumerated in the payload (lease_id +
+        custodian_type + agreed_amount + received_amount only);
+        management_contract_id and custodian_party_id are DERIVED
+        from product facts, never taken from the payload:
+        coverage via management_for_period at the lease start date
+        (the sync_expected_deposit precedent), custodian party via
+        the G1-02 backfill rule (OWNER -> the lease unit's
+        owner_party_id; a value that cannot be derived stays NULL
+        and is recorded, never guessed). Per target, fail-closed
+        preconditions under the lease row lock; any failure skips
+        that target with a counted reason from the closed set
+        (TARGET_NOT_FOUND / ALREADY_PLACED / NO_COVERAGE_CONTRACT /
+        AMOUNT_MISMATCH / CUSTODIAN_OUT_OF_DOMAIN /
+        COMPANY_CUSTODY_OUT_OF_SCOPE / DUPLICATE_CONFLICT) and
+        writes nothing. Deliberately NO coverage-contract
+        deposit_custodian consistency check: that predicate is what
+        excluded the row at opening, and re-applying it would block
+        this complement permanently; the registry (payload) is the
+        authority for custodian_type, guarded fail-closed by the
+        amount match, coverage existence, absence of an existing
+        row and the value domain. COMPANY custody is out of scope
+        (its opening form binds a fund segment; that is opening
+        import scope, not a maintenance placement). The placed row
+        takes the opening form: status HELD, refunded/transferred 0,
+        applied_amount 0, migration_batch_id NULL (S-4: the row does
+        not pretend to belong to a completed opening batch; its
+        provenance is this audit row). No fund_ledger_entries /
+        opening_fund_segments rows are created (formula-6 neutral),
+        and existing deposits rows are never updated or deleted
+        (insert only). Idempotent: a re-run finds the row and skips
+        every target as ALREADY_PLACED."""
+
+        def operation(db):
+            targets = (payload or {}).get("targets") or []
+            placed = []
+            skipped = {}
+
+            def skip(lease_id, reason):
+                skipped.setdefault(reason, []).append(lease_id)
+
+            for target in targets:
+                if not isinstance(target, dict):
+                    continue
+                lease_id = target.get("lease_id")
+                custodian_type = target.get("custodian_type")
+                agreed = target.get("agreed_amount")
+                received = target.get("received_amount")
+                lease = None
+                if isinstance(lease_id, int):
+                    lease = db.execute(
+                        """SELECT * FROM leases WHERE tenant_id=?
+                           AND id=? FOR UPDATE""",
+                        (TENANT_ID, lease_id)).fetchone()
+                if lease is None:
+                    skip(lease_id, "TARGET_NOT_FOUND")
+                    continue
+                existing = db.execute(
+                    """SELECT id FROM deposits WHERE tenant_id=?
+                       AND lease_id=? FOR UPDATE""",
+                    (TENANT_ID, lease_id)).fetchall()
+                if existing:
+                    skip(lease_id, "ALREADY_PLACED")
+                    continue
+                contract = management_for_period(
+                    db, lease["unit_id"], lease["start_date"],
+                    lease["start_date"])
+                if contract is None or isinstance(contract, str):
+                    skip(lease_id, "NO_COVERAGE_CONTRACT")
+                    continue
+                if not isinstance(agreed, int) or \
+                        not isinstance(received, int) or \
+                        agreed != lease["deposit_amount"] or \
+                        received < 0 or received > agreed:
+                    skip(lease_id, "AMOUNT_MISMATCH")
+                    continue
+                if custodian_type not in ("COMPANY", "OWNER", "OTHER"):
+                    skip(lease_id, "CUSTODIAN_OUT_OF_DOMAIN")
+                    continue
+                if custodian_type == "COMPANY":
+                    skip(lease_id, "COMPANY_CUSTODY_OUT_OF_SCOPE")
+                    continue
+                custodian_party_id = None
+                if custodian_type == "OWNER":
+                    unit = db.execute(
+                        """SELECT owner_party_id FROM units
+                           WHERE tenant_id=? AND id=?""",
+                        (TENANT_ID, lease["unit_id"])).fetchone()
+                    if unit is not None:
+                        custodian_party_id = unit["owner_party_id"]
+                try:
+                    deposit_id = insert(db, actor, "deposits", dict(
+                        lease_id=lease_id,
+                        management_contract_id=contract["id"],
+                        custodian_type=custodian_type,
+                        agreed_amount=agreed,
+                        received_amount=received,
+                        refunded_amount=0,
+                        transferred_amount=0,
+                        status="HELD",
+                        applied_amount=0,
+                        custodian_party_id=custodian_party_id,
+                        migration_batch_id=None))
+                except IntegrityError:
+                    skip(lease_id, "DUPLICATE_CONFLICT")
+                    continue
+                placed.append({
+                    "lease_id": lease_id,
+                    "deposit_id": deposit_id,
+                    "management_contract_id": contract["id"],
+                    "custodian_party_id": custodian_party_id,
+                })
+            result = {
+                "examined": len(targets),
+                "placed": len(placed),
+                "placed_deposits": placed,
+                "skipped": sum(len(v) for v in skipped.values()),
+                "skip_reasons": {r: len(v) for r, v in skipped.items()},
+                "skipped_targets": skipped,
+                "placement_path": "FIX-S maintenance placement",
+            }
+            audit(db, actor.user_id,
+                  "rental.maintenance.opening_deposit_placed",
+                  "deposits", None,
+                  f"examined={result['examined']} "
+                  f"placed={result['placed']} "
+                  f"placed_deposits={placed} "
+                  f"skipped={result['skipped']} "
+                  f"skip_reasons={result['skip_reasons']} "
+                  f"skipped_targets={skipped} "
+                  f"path=FIX-S maintenance placement "
+                  f"at={datetime.utcnow().isoformat()}Z "
+                  f"by={actor.user_id}")
+            return result
+
+        return write(operation)
+
     def parking_charge_values(parking, contract, charge_type, month,
                               last_day):
         """FIX-I WS2 (F-R5-02): build a parking rent_charges row with the
