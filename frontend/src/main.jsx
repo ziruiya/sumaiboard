@@ -15,6 +15,23 @@ import { todayJst } from "./jst-date.js";
 const COPY = {
   ja: {
     summaryOriginal: "原文",
+    anchorStatusTitle: "監査锚定の状態",
+    anchorStatusSub: "外部チェックポイントによる監査チェーンの锚定状態と検出限界（規格 §17.3）",
+    anchorLastCheckpoint: "最後のチェックポイント",
+    anchorCurrentMax: "現在の最大 seq",
+    anchorUnanchoredTail: "未锚定尾部のイベント数",
+    anchorVerification: "検証結果",
+    anchorAlert: "告警",
+    anchorSuspended: "锚定停止中",
+    anchorActiveChannel: "有効チャネル",
+    anchorGuaranteedRange: "保証範囲（backend 表示）",
+    anchorExposureWindow: "露出窓（backend 表示）",
+    anchorTailNotGuaranteed: "未锚定尾部は検出保証の対象外です",
+    anchorLimit1: "保証できるのは已锚定区間だけです：最後の外部チェックポイント以前のイベントの削除・改竄は独立検証で検出できます。",
+    anchorLimit2: "未锚定尾部（最後のチェックポイントより後のイベント）の削除は、他の独立証拠がない限り検出を保証しません。",
+    anchorLimit3: "锚定間隔はそのまま露出窓です。锚定は日次＋月締め確定時＋重大処置時に行います。間隔が長いほど、保証の及ばない尾部は長くなります。",
+    anchorLimitNote: "この限界は手冊と運営画面の双方に明示される運用前提であり、限界を超える保証を述べてはなりません。",
+    anchorLoadFailed: "锚定状態を取得できませんでした。",
     resetPanelTitle: "パスワード再設定",
     stage_inquiry: "反響",
     negotiationVisit: "訪問予定",
@@ -313,6 +330,23 @@ const COPY = {
   },
   zh: {
     summaryOriginal: "原文",
+    anchorStatusTitle: "审计锚定状态",
+    anchorStatusSub: "通过外部检查点的审计链锚定状态与检测界限（规格 §17.3）",
+    anchorLastCheckpoint: "最后一个检查点",
+    anchorCurrentMax: "当前最大 seq",
+    anchorUnanchoredTail: "未锚定尾部事件数",
+    anchorVerification: "验证结果",
+    anchorAlert: "告警",
+    anchorSuspended: "锚定已停止",
+    anchorActiveChannel: "有效通道",
+    anchorGuaranteedRange: "保证范围（后端显示）",
+    anchorExposureWindow: "暴露窗口（后端显示）",
+    anchorTailNotGuaranteed: "未锚定尾部不在检测保证范围内",
+    anchorLimit1: "能够保证的只有已锚定区间：最后一个外部检查点之前的事件的删除、篡改可通过独立验证检测。",
+    anchorLimit2: "未锚定尾部（最后一个检查点之后的事件）的删除，除非有其他独立证据，否则不保证能够检测。",
+    anchorLimit3: "锚定间隔即为暴露窗口。锚定按每日＋月结确定时＋重大处置时进行。间隔越长，不在保证范围内的尾部就越长。",
+    anchorLimitNote: "此界限是在手册与运营画面双方明示的运用前提，不得作出超出界限的保证。",
+    anchorLoadFailed: "无法取得锚定状态。",
     resetPanelTitle: "密码重置",
     stage_inquiry: "咨询",
     negotiationVisit: "计划拜访",
@@ -2847,6 +2881,48 @@ function ImportResultTable({ rows, t, importReason }) {
       <td>{t(row.status === "READY" ? "previewReady" : `importStatus${row.status}`)}</td><td>{importReason(row.reason)}</td>
     </tr>)}</tbody></table></div>;
 }
+function AnchorStatusPanel({ t, accountRole }) {
+  const canAccess = ["executive", "administrator", "hq_finance", "hq_staff", "finance", "manager", "store_manager"].includes(accountRole);
+  const [status, setStatus] = useState(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!canAccess) return;
+    let cancelled = false;
+    apiFetch(`${API_BASE}/api/rental/g106/anchors/status`, { credentials: "include" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("anchor status unavailable");
+        const result = await response.json();
+        if (!cancelled) setStatus(result);
+      })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [canAccess]);
+  if (!canAccess) return null;
+  const limit = status?.detection_limit || {};
+  return <section className="panel anchor-status-panel"><div className="panel-head"><div><div className="eyebrow">{t("controls")}</div><h2>{t("anchorStatusTitle")}</h2></div><ShieldCheck size={17} className="green-text"/></div>
+    <p className="config-note">{t("anchorStatusSub")}</p>
+    {failed && <p className="config-error" role="alert">{t("anchorLoadFailed")}</p>}
+    {status && <div className="anchor-status-grid">
+      <p>{t("anchorLastCheckpoint")}：{status.last_checkpoint_seq ?? "—"}（{status.last_checkpoint_channel || "—"}）</p>
+      <p>{t("anchorCurrentMax")}：{status.current_max_seq ?? "—"}</p>
+      <p>{t("anchorUnanchoredTail")}：{status.unanchored_tail_events ?? "—"}</p>
+      <p>{t("anchorVerification")}：{status.verification_result || "—"}</p>
+      <p>{t("anchorAlert")}：{status.alert ? String(status.alert) : "—"}</p>
+      <p>{t("anchorSuspended")}：{status.suspended ? "YES" : "NO"}</p>
+      <p>{t("anchorActiveChannel")}：{status.active_channel || "—"}</p>
+      <p>{t("anchorGuaranteedRange")}：{limit.guaranteed_range || "—"}</p>
+      <p>{t("anchorExposureWindow")}：{limit.exposure_window || "—"}</p>
+      {limit.unanchored_tail_guaranteed === false && <p>{t("anchorTailNotGuaranteed")}</p>}
+    </div>}
+    <div className="anchor-limit-notice">
+      <p>{t("anchorLimit1")}</p>
+      <p>{t("anchorLimit2")}</p>
+      <p>{t("anchorLimit3")}</p>
+      <p>{t("anchorLimitNote")}</p>
+    </div>
+  </section>;
+}
+
 function SettingsPage({ data, t, role, locale, onLocaleChange, onReset, onConfigSaved, preferences, onSavePreferences, sampleMode, api }) {
   return <div className="admin-page settings-page"><PageTitle eyebrow={t("systemPreferences")} title={t("settings")} sub={t("settingsSub")}/>
     <div className="settings-grid"><section className="panel setting-card"><div className="setting-icon"><Users size={19}/></div><div><h2>{t("role")}</h2><p>{t("currentRole")}：{roleLabel(locale, role)}。{t("roleDescription")}</p>
@@ -2863,6 +2939,7 @@ function SettingsPage({ data, t, role, locale, onLocaleChange, onReset, onConfig
     {!sampleMode && <DataCorrectionPanel accountRole={data.account_role} t={t} locale={locale}/>}
     {!sampleMode && api && <CompanySettingsPanel api={api} t={t} accountRole={data.account_role}/>}
     {!sampleMode && api && <MfaSettingsPanel api={api} t={t} accountRole={data.account_role}/>}
+    {!sampleMode && api && <AnchorStatusPanel t={t} accountRole={data.account_role}/>}
     <OperationsPanel accountRole={data.account_role} locale={locale} t={t}/>
     <section className="panel config-panel"><div className="panel-head"><div><div className="eyebrow">{t("versionedOperations")}</div><h2>{t("systemConfig")}</h2></div><ShieldCheck size={17} className="green-text"/></div>
       {role === "hq_finance" ? <SystemConfigPanel role={role} locale={locale} t={t} onSaved={onConfigSaved}/> :

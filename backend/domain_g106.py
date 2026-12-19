@@ -189,7 +189,7 @@ import zipfile
 from datetime import date, datetime, timedelta
 from fractions import Fraction
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pymysql.err import IntegrityError, OperationalError
 
 from backend.deployment_context import deployment_tenant_id
@@ -542,7 +542,8 @@ def f11_payload_amount(source_payload):
 def register_g106_routes(app, connect, require_actor, audit,
                          normalize_role=None,
                          g104_check_provision_gate=None,
-                         g104_issue_execution_receipt=None):
+                         g104_issue_execution_receipt=None,
+                         step_up_check=None):
     def role_of(actor):
         if normalize_role is not None:
             return normalize_role(actor.account_role)
@@ -14561,11 +14562,12 @@ def register_g106_routes(app, connect, require_actor, audit,
     # integrity, export state machine and designated-downloader
     # authorisation). Tables data_classification_registry /
     # export_packages arrive with migration v34 (road A); this block
-    # only consumes them. Step-up: register_g106_routes receives no
-    # step_up_check from main.py, so the download path reads and
-    # consumes auth_sessions.step_up_at directly -- the same store,
-    # 10-minute TTL and single-use consumption semantics as the
-    # domain_g103 injected check (spec 15.3 connection point).
+    # only consumes them. Step-up: register_g106_routes receives the
+    # standard step_up_check from main.py (the same injected check as
+    # domain_g103, FIX-R WS-R2), and the download path applies it to
+    # the requesting session itself -- the same store, 10-minute TTL,
+    # single-use consumption and session binding as the domain_g103
+    # injected check (spec 15.3 connection point).
     # =================================================================
 
     finance_dep = require_roles("hq_finance")
@@ -15379,7 +15381,7 @@ def register_g106_routes(app, connect, require_actor, audit,
         return write(finalize)
 
     @router.post("/export-packages/{pkg_id}/download")
-    def download_export_package(pkg_id: int,
+    def download_export_package(pkg_id: int, request: Request,
                                 actor=Depends(require_actor)):
         from fastapi.responses import Response
 
@@ -15422,21 +15424,16 @@ def register_g106_routes(app, connect, require_actor, audit,
                 raise HTTPException(
                     403, "E-EXPORT-QUALIFICATION: ダウンロード者の"
                     "在籍・役割が再検証を通過しませんでした")
-            session = db.execute(
-                """SELECT id FROM auth_sessions
-                   WHERE user_id=? AND revoked_at IS NULL
-                     AND step_up_at IS NOT NULL
-                     AND step_up_at > DATE_ADD(UTC_TIMESTAMP(),
-                         INTERVAL 9 HOUR) - INTERVAL 10 MINUTE
-                   ORDER BY step_up_at DESC LIMIT 1""",
-                (actor.user_id,)).fetchone()
-            if session is None:
+            # FIX-R WS-R2 (F-X5J-03): the step-up check is bound to
+            # THIS request's session via the standard injected check
+            # (main.py _g103_step_up_check): it validates only the
+            # requesting session's step_up_at (10-minute TTL) and
+            # consumes that session's step_up_at only. Another
+            # session's step-up neither authorises nor is consumed.
+            if step_up_check is None or not step_up_check(request):
                 raise HTTPException(
                     403, "E-EXPORT-STEPUP: 有効なステップアップ"
                     "認証が必要です")
-            db.execute(
-                "UPDATE auth_sessions SET step_up_at=NULL WHERE id=?",
-                (session["id"],))
             archive = db.execute(
                 """SELECT * FROM stored_files
                    WHERE tenant_id=? AND id=?""",
