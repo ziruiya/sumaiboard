@@ -49,6 +49,7 @@ services:
       ANCHOR_READ_TOKEN: ${ANCHOR_READ_TOKEN}
       VENDOR_NOTICE_PUBLIC_KEY: ${VENDOR_NOTICE_PUBLIC_KEY:-}
       BUILD_REVISION: ${BUILD_REVISION:-}
+      G104_TEST_EXECUTOR_PLUGIN: /tests-live/g104_test_executor.py
       REFERRAL_STORAGE_DIR: /app/private_storage/referral-documents
       ATTACHMENT_STORAGE_DIR: /app/attachments
       BACKUP_DIR: /app/backups
@@ -58,6 +59,7 @@ services:
       - backups:/app/backups
       - apprun:/app/run
       - appsecrets:/app/secrets
+      - ${REPO_DIR}/tests/live/g104_test_executor.py:/tests-live/g104_test_executor.py:ro
   mysql:
     image: mysql:8.0
     container_name: ${MYSQL_CONTAINER}

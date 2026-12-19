@@ -49,6 +49,13 @@ harness/
   `anchor/setup_anchor_tokens.py` into a runtime directory outside
   the repository (files mode 0o600). `anchor-tokens.txt` and
   `vendor-private.b64` must never be committed.
+- **Delivery executor plugin**: the g104-generation stacks (freeze
+  and fixd composes) mount `tests/live/g104_test_executor.py` into
+  the app container read-only and set `G104_TEST_EXECUTOR_PLUGIN` to
+  it, exactly as the plugin's own docstring prescribes; without it
+  the delivery execute entry point is fail-closed (RW3-M02) and the
+  FIX-O delivery checks cannot pass. The g103-generation stack does
+  not use this mechanism.
 - **fixd topology** (`stack/docker-compose.fixd.yml`): the fixd
   suite hardcodes the app on host port 19599 and a seed probe from
   inside the app container to MySQL at 127.0.0.1:15016, across
