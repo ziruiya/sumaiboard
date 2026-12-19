@@ -83,6 +83,8 @@ while time.time() < deadline:
                 data=json.dumps({"account_id": 2}).encode(),
                 method="POST")
             req.add_header("Content-Type", "application/json")
+            req.add_header("X-Requested-With", "XMLHttpRequest")
+            req.add_header("Origin", f"http://127.0.0.1:{port}")
             try:
                 with urllib.request.urlopen(req, timeout=10) as r:
                     if r.status == 200:
