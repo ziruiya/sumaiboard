@@ -145,6 +145,7 @@ shape_env() { # $1=shape
       DB_NAME=sb_g104; DB_USER=sb_g104; DB_PASS=g104test-password
       MYSQL_ROOT_PASSWORD=freeze-root-password
       DEPLOYMENT_ID=sumaiboard-g107freeze
+      PUBLIC_SAMPLE_MODE=true
       COMPOSE_FILE=$REPO_DIR/harness/stack/docker-compose.freeze.yml
       ;;
     fixa)
@@ -157,6 +158,7 @@ shape_env() { # $1=shape
       DB_NAME=sb_g104; DB_USER=sb_g104; DB_PASS=g104test-password
       MYSQL_ROOT_PASSWORD=freeze-root-password
       DEPLOYMENT_ID=sumaiboard-g107fixa
+      PUBLIC_SAMPLE_MODE=false
       COMPOSE_FILE=$REPO_DIR/harness/stack/docker-compose.freeze.yml
       ;;
     fixd)
@@ -169,6 +171,7 @@ shape_env() { # $1=shape
       DB_NAME=sb_g104; DB_USER=sb_g104; DB_PASS=g104test-password
       MYSQL_ROOT_PASSWORD=freeze-root-password
       DEPLOYMENT_ID=sumaiboard-g107fixd
+      PUBLIC_SAMPLE_MODE=true
       COMPOSE_FILE=$REPO_DIR/harness/stack/docker-compose.freeze.yml
       ;;
     g103)
@@ -181,12 +184,13 @@ shape_env() { # $1=shape
       DB_NAME=sb_g103; DB_USER=sb_g103; DB_PASS=g103test-password
       MYSQL_ROOT_PASSWORD=g103test-root-password
       DEPLOYMENT_ID=sumaiboard-g103test
+      PUBLIC_SAMPLE_MODE=true
       COMPOSE_FILE=$REPO_DIR/harness/stack/docker-compose.g103test.yml
       ;;
   esac
   export FREEZE_PROJECT APP_IMAGE APP_CONTAINER MYSQL_CONTAINER \
     STORE_CONTAINER APP_PORT STORE_PORT DB_NAME DB_USER DB_PASS \
-    MYSQL_ROOT_PASSWORD DEPLOYMENT_ID COMPOSE_FILE
+    MYSQL_ROOT_PASSWORD DEPLOYMENT_ID COMPOSE_FILE PUBLIC_SAMPLE_MODE
 }
 
 suite_env() { # $1=shape: env for g104harness-bound suites

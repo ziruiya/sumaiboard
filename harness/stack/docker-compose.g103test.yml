@@ -31,7 +31,7 @@ services:
       DB_USER: sb_g103
       DB_PASSWORD: g103test-password
       DEMO_MODE: "true"
-      PUBLIC_SAMPLE_MODE: "false"
+      PUBLIC_SAMPLE_MODE: "true"
       DEPLOYMENT_PROFILE: sample
       DEPLOYMENT_ID: sumaiboard-g103test
       DEPLOYMENT_TENANT_ID: "1"

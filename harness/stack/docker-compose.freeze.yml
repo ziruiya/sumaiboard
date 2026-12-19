@@ -30,7 +30,7 @@ services:
       DB_USER: ${DB_USER}
       DB_PASSWORD: ${DB_PASS}
       DEMO_MODE: "true"
-      PUBLIC_SAMPLE_MODE: "false"
+      PUBLIC_SAMPLE_MODE: "${PUBLIC_SAMPLE_MODE:-false}"
       DEPLOYMENT_PROFILE: sample
       DEPLOYMENT_ID: ${DEPLOYMENT_ID}
       DEPLOYMENT_TENANT_ID: "1"

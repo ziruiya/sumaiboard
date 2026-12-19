@@ -49,6 +49,12 @@ harness/
   `anchor/setup_anchor_tokens.py` into a runtime directory outside
   the repository (files mode 0o600). `anchor-tokens.txt` and
   `vendor-private.b64` must never be committed.
+- **Stack forms differ per shape** (PUBLIC_SAMPLE_MODE): the main
+  and g103 shapes run the public sample form (true); the fixa shape
+  runs the non-public demo form (false, its user-management
+  operations are refused in public sample mode); the fixd shape runs
+  the public form. Guest login exists only in the public sample form,
+  so suites using it cannot run on the fixa shape.
 - **Product vs harness separation** is by path: product diffs are
   compared with `harness/` excluded from the numstat scope. A
   harness-only change does not bump the product version.
