@@ -1,0 +1,50 @@
+# Core-29 regression suites (the FIX-S freeze record, section 5,
+# baseline set): suite-id <TAB> file <TAB> stack-shape.
+# Order: g103 group, g106 group, g107 FIX-A..H group.
+g103-schema	test_g103_schema.py	g103
+g103-accounts	test_g103_accounts.py	g103
+g103-alloc	test_g103_alloc.py	g103
+g103-close	test_g103_close.py	g103
+g103-cutover	test_g103_cutover.py	g103
+g103-expense	test_g103_expense.py	g103
+g103-fee	test_g103_fee.py	g103
+g103-import	test_g103_import.py	g103
+g103-meter	test_g103_meter.py	g103
+g103-remit	test_g103_remit.py	g103
+g103-settle	test_g103_settle.py	g103
+g106-b1	test_g106_b1.py	main
+g106-b2	test_g106_b2.py	main
+g106-b3	test_g106_b3.py	main
+g106-b4	test_g106_b4.py	main
+g106-b5	test_g106_b5.py	main
+g106-b7	test_g106_b7.py	main
+g106-b8	test_g106_b8.py	main
+g106-b9	test_g106_b9.py	main
+g106-b9im15	test_g106_b9_im15.py	main
+g106-head	test_g106_head.py	main
+fixa	test_g107_fixa.py	fixa
+fixb	test_g107_fixb.py	main
+fixc	test_g107_fixc.py	main
+fixd	test_g107_fixd.py	fixd
+fixe	test_g107_fixe.py	main
+fixf	test_g107_fixf.py	main
+fixg	test_g106_fixg.py	main
+fixh	test_g107_fixh.py	main
+# FIX-series permanent suites, in batch chronological order
+# (FIX-I .. FIX-T), all on the main stack shape.
+fixi	test_g107_fixi.py	main
+fixip	test_g107_fixi_parking.py	main
+fixj	test_g107_fixj.py	main
+fixjb	test_g107_fixjb.py	main
+fixk-g103	test_g107_fixk_g103.py	main
+fixk-ws3	test_g107_fixk_ws3.py	main
+fixlb	test_g107_fixlb.py	main
+fixlc	test_g107_fixlc.py	main
+fixle	test_g107_fixle.py	main
+fixm	test_g107_fixm.py	main
+fixn	test_g107_fixn.py	main
+fixo	test_fixo.py	main
+fixp	test_fixp.py	main
+fixq	test_fixq.py	main
+fixs	test_fixs.py	main
+fixt	test_fixt.py	main

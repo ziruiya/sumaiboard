@@ -1,0 +1,82 @@
+# G1-03 test stack (g103test shape): app + mysql.
+# Container names, ports, DB name/user/password and DEPLOYMENT_ID are
+# hardcoded in the G1-03 suites (tests/live/b4harness.py and the
+# test_g103_*.py files) and in tests/live/test_g103_schema.py, which
+# also reads MYSQL_ROOT_PASSWORD and DB_PASSWORD from the deployed
+# copy of this file at /root/build/g103/docker-compose.g103test.yml
+# and boots image sumaiboard-g103test-app:latest for its upgrade
+# phase. Do not change the fixed values without changing the suites.
+name: g103test
+services:
+  app:
+    build:
+      context: ${REPO_DIR}
+      dockerfile: harness/stack/Dockerfile.faketime
+      args:
+        PRODUCT_IMAGE: ${PRODUCT_IMAGE}
+    image: sumaiboard-g103test-app:latest
+    container_name: g103test-app
+    restart: "no"
+    cpus: ${APP_CPUS:-0.5}
+    mem_limit: 1g
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18299:8000"
+    environment:
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: sb_g103
+      DB_USER: sb_g103
+      DB_PASSWORD: g103test-password
+      DEMO_MODE: "true"
+      PUBLIC_SAMPLE_MODE: "false"
+      DEPLOYMENT_PROFILE: sample
+      DEPLOYMENT_ID: sumaiboard-g103test
+      DEPLOYMENT_TENANT_ID: "1"
+      DEPLOYMENT_NAME: sumaiboard-g103test
+      PUBLIC_ORIGIN: http://127.0.0.1:18299
+      MFA_ENCRYPTION_KEY: ""
+      FAKETIME: ${FAKETIME:-2026-11-30 12:00:00}
+      BUILD_REVISION: ${BUILD_REVISION:-}
+      REFERRAL_STORAGE_DIR: /app/private_storage/referral-documents
+      ATTACHMENT_STORAGE_DIR: /app/attachments
+      BACKUP_DIR: /app/backups
+    volumes:
+      - refdocs:/app/private_storage/referral-documents
+      - attach:/app/attachments
+      - backups:/app/backups
+      - apprun:/app/run
+      - appsecrets:/app/secrets
+  mysql:
+    image: mysql:8.0
+    container_name: g103test-mysql
+    restart: "no"
+    cpus: 1.0
+    mem_limit: 1g
+    ports:
+      - "127.0.0.1:13306:3306"
+    environment:
+      MYSQL_DATABASE: sb_g103
+      MYSQL_USER: sb_g103
+      MYSQL_PASSWORD: g103test-password
+      MYSQL_ROOT_PASSWORD: g103test-root-password
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+volumes:
+  mysql-data:
+  refdocs:
+  attach:
+  backups:
+  apprun:
+  appsecrets:

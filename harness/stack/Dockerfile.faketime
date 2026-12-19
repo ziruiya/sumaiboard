@@ -1,0 +1,12 @@
+# Derived verification image: the product image plus libfaketime, so
+# the harness stacks can pin the application clock (the FAKETIME env is
+# set per stack in the compose files). The product image is built from
+# the repository Dockerfile by the runner and passed as a build arg.
+ARG PRODUCT_IMAGE=sumaiboard-freeze-product:local
+FROM ${PRODUCT_IMAGE}
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libfaketime \
+ && rm -rf /var/lib/apt/lists/*
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 \
+    FAKETIME_NO_CACHE=1
