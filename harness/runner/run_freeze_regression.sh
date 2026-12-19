@@ -211,6 +211,12 @@ suite_env() { # $1=shape: env for g104harness-bound suites
   esac
 }
 
+grant_process() { # app DB user needs PROCESS to see innodb_trx
+  docker exec "$MYSQL_CONTAINER" mysql -uroot -p"$MYSQL_ROOT_PASSWORD" \
+    -e "GRANT PROCESS ON *.* TO '$DB_USER'@'%'; FLUSH PRIVILEGES;" \
+    >> "$DRIVER" 2>&1
+}
+
 run_suite() { # $1=id $2=file $3=shape
   local id=$1 file=$2 shape=$3
   local slog="$EVIDENCE_DIR/logs/$id.log"
@@ -234,6 +240,14 @@ run_suite() { # $1=id $2=file $3=shape
     docker compose -p "$FREEZE_PROJECT" -f "$COMPOSE_FILE" down -v >> "$DRIVER" 2>&1
     return
   fi
+  if ! grant_process; then
+    log "GRANT PROCESS FAILED $id"
+    echo "GRANT-PROCESS-FAILED" > "$slog"
+    printf "%s\t0\t0\tgrant-failed\n" "$id" >> "$SUMMARY"
+    docker compose -p "$FREEZE_PROJECT" -f "$COMPOSE_FILE" down -v >> "$DRIVER" 2>&1
+    return
+  fi
+  log "db grants OK $id (PROCESS for $DB_USER)"
   : > "$slog"
   if [ -n "$STORE_PORT" ]; then
     if anchor_proof "$STORE_PORT"; then

@@ -49,6 +49,12 @@ harness/
   `anchor/setup_anchor_tokens.py` into a runtime directory outside
   the repository (files mode 0o600). `anchor-tokens.txt` and
   `vendor-private.b64` must never be committed.
+- **DB grants**: after each stack boots, the runner grants the
+  `PROCESS` privilege to the app DB user. The post-unknown resolution
+  protocol reads `information_schema.innodb_trx` to establish its
+  termination proof and stays fail-closed (proof_pending) without
+  visibility of other sessions' transactions; the g106-b1 IM-E03
+  checks exercise exactly that path.
 - **Anchor topology**: `anchor_store.py` binds 127.0.0.1 only, so the
   anchorstore container shares the app container's network namespace
   (`network_mode: service:app`) and the app reaches it at
