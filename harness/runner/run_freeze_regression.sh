@@ -41,6 +41,7 @@ if [ $? -ne 0 ]; then log "PRODUCT IMAGE BUILD FAILED"; echo "BUILD FAILED" >> "
 log "product image built: $PRODUCT_IMAGE"
 export PRODUCT_IMAGE
 export BUILD_REVISION=$(git -C "$REPO_DIR" rev-parse HEAD)
+export G104_CANDIDATE_TREE=$(git -C "$REPO_DIR" rev-parse "HEAD^{tree}")
 export REPO_DIR FAKETIME APP_CPUS
 
 # --- run secrets: anchor tokens + vendor test key (never in repo) --
