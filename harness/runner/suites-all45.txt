@@ -31,18 +31,21 @@ fixf	test_g107_fixf.py	main
 fixg	test_g106_fixg.py	main
 fixh	test_g107_fixh.py	main
 # FIX-series permanent suites, in batch chronological order
-# (FIX-I .. FIX-T), all on the main stack shape.
+# (FIX-I .. FIX-T). Shape per suite binding: suites
+# written against the g103-generation stack (b4harness form,
+# hardcoded g103test containers) run on the g103 shape; the
+# g104harness suites run on main; fixd has its own shape.
 fixi	test_g107_fixi.py	main
 fixip	test_g107_fixi_parking.py	main
 fixj	test_g107_fixj.py	main
 fixjb	test_g107_fixjb.py	main
-fixk-g103	test_g107_fixk_g103.py	main
+fixk-g103	test_g107_fixk_g103.py	g103
 fixk-ws3	test_g107_fixk_ws3.py	main
-fixlb	test_g107_fixlb.py	main
-fixlc	test_g107_fixlc.py	main
-fixle	test_g107_fixle.py	main
-fixm	test_g107_fixm.py	main
-fixn	test_g107_fixn.py	main
+fixlb	test_g107_fixlb.py	g103
+fixlc	test_g107_fixlc.py	g103
+fixle	test_g107_fixle.py	g103
+fixm	test_g107_fixm.py	g103
+fixn	test_g107_fixn.py	g103
 fixo	test_fixo.py	main
 fixp	test_fixp.py	main
 fixq	test_fixq.py	main
