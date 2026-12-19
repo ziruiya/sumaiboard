@@ -1,0 +1,110 @@
+# Freeze-regression stack, fixd shape: app + mysql + anchorstore.
+# test_g107_fixd.py hardcodes its topology: the suite waits for the
+# app's health on host port 19599 after `docker restart` of the app
+# container, and its seed probe connects from INSIDE the app
+# container to MySQL at 127.0.0.1:15016. So MySQL owns the network
+# namespace (listening on port 15016) and the app and anchorstore
+# share it (network_mode: service:mysql) -- restarting the app
+# rejoins the same namespace, so 127.0.0.1:15016 keeps working. The
+# published ports live on the mysql service (the namespace owner);
+# the environment guard's HTTP-binding evidence for the app is its
+# PUBLIC_ORIGIN, a form g104harness explicitly accepts.
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: ${MYSQL_CONTAINER}
+    restart: "no"
+    cpus: 1.0
+    mem_limit: 1g
+    environment:
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASS}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+    command:
+      - --port=15016
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    ports:
+      - "127.0.0.1:${APP_PORT}:8000"
+      - "127.0.0.1:${STORE_PORT}:${STORE_RELAY_PORT}"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -P 15016 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+  app:
+    build:
+      context: ${REPO_DIR}
+      dockerfile: harness/stack/Dockerfile.faketime
+      args:
+        PRODUCT_IMAGE: ${PRODUCT_IMAGE}
+    image: ${APP_IMAGE}
+    container_name: ${APP_CONTAINER}
+    restart: "no"
+    cpus: ${APP_CPUS:-0.5}
+    mem_limit: 1g
+    network_mode: "service:mysql"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_HOST: 127.0.0.1
+      DB_PORT: "15016"
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASS}
+      DEMO_MODE: "true"
+      PUBLIC_SAMPLE_MODE: "${PUBLIC_SAMPLE_MODE:-false}"
+      DEPLOYMENT_PROFILE: sample
+      DEPLOYMENT_ID: ${DEPLOYMENT_ID}
+      DEPLOYMENT_TENANT_ID: "1"
+      DEPLOYMENT_NAME: ${DEPLOYMENT_ID}
+      PUBLIC_ORIGIN: http://127.0.0.1:${APP_PORT}
+      MFA_ENCRYPTION_KEY: ""
+      FAKETIME: ${FAKETIME}
+      ANCHOR_STORE_URL: http://127.0.0.1:${STORE_PORT}
+      ANCHOR_WRITE_TOKEN: ${ANCHOR_WRITE_TOKEN}
+      ANCHOR_READ_TOKEN: ${ANCHOR_READ_TOKEN}
+      VENDOR_NOTICE_PUBLIC_KEY: ${VENDOR_NOTICE_PUBLIC_KEY:-}
+      BUILD_REVISION: ${BUILD_REVISION:-}
+      G104_TEST_EXECUTOR_PLUGIN: /tests-live/g104_test_executor.py
+      REFERRAL_STORAGE_DIR: /app/private_storage/referral-documents
+      ATTACHMENT_STORAGE_DIR: /app/attachments
+      BACKUP_DIR: /app/backups
+    volumes:
+      - refdocs:/app/private_storage/referral-documents
+      - attach:/app/attachments
+      - backups:/app/backups
+      - apprun:/app/run
+      - appsecrets:/app/secrets
+      - ${REPO_DIR}/tests/live/g104_test_executor.py:/tests-live/g104_test_executor.py:ro
+  anchorstore:
+    image: python:3.12-slim
+    container_name: ${STORE_CONTAINER}
+    restart: "no"
+    cpus: 0.25
+    mem_limit: 256m
+    network_mode: "service:mysql"
+    depends_on:
+      - app
+    command: ["sh", "-c", "python3 /anchor-store/store_relay.py & exec python3 /anchor-store/anchor_store.py"]
+    environment:
+      ANCHOR_STORE_PORT: "${STORE_PORT}"
+      ANCHOR_STORE_DIR: /data
+      ANCHOR_STORE_WRITE_TOKEN: ${ANCHOR_WRITE_TOKEN}
+      ANCHOR_STORE_READ_TOKEN: ${ANCHOR_READ_TOKEN}
+    volumes:
+      - ${REPO_DIR}/harness/anchor:/anchor-store:ro
+      - store-data:/data
+volumes:
+  mysql-data:
+  refdocs:
+  attach:
+  backups:
+  apprun:
+  appsecrets:
+  store-data:
