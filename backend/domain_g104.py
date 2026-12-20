@@ -86,7 +86,8 @@ HISTORICAL_STATUS_TO_DB = {
     "NOT_APPLICABLE_CONFIRMED": "NOT_APPLICABLE_CONFIRMED",
 }
 DB_TO_HISTORICAL_STATUS = {v: k for k, v in HISTORICAL_STATUS_TO_DB.items()}
-CONCLUSION_EVENT_KINDS = {"INITIAL", "RENEWAL", "CHANGE"}
+CONCLUSION_EVENT_KINDS = {"INITIAL", "RENEWAL", "CHANGE", "EXPIRY", "TERMINATION"}
+CONCLUSION_END_EVENT_KINDS = {"EXPIRY", "TERMINATION"}
 CONCLUSION_EVENT_SOURCES = {
     "SYSTEM", "MANUAL", "MIGRATION", "EXTERNAL_REGISTERED",
 }
@@ -7703,6 +7704,11 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
         ce = get(db, "conclusion_events", conclusion_event_id)
         if int(ce["contract_id"]) != int(contract_id):
             invalid("conclusion_event_id が contract_id と一致しません")
+        if ce["event_kind"] in CONCLUSION_END_EVENT_KINDS:
+            # D7-08 (B): EXPIRY / TERMINATION carry no explanation
+            # compliance branch; out of scope for this check on every
+            # reach path (never fall into EXPLANATION_INITIAL).
+            return {"compliant": True, "branch": None, "applicable": False}
         # PATCH-04-09: DATE facts live in fact_date; UNKNOWN facts
         # carry no credible value (conclusion_time stays None).
         if ce["fact_precision"] == "DATE":
@@ -7907,7 +7913,18 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
             return _conclusion_event_view(existing)
 
         def operation(db):
-            get(db, "management_contracts", values["contract_id"])
+            contract = get(db, "management_contracts", values["contract_id"])
+            if values["event_kind"] in CONCLUSION_END_EVENT_KINDS:
+                # D7-08 (iii)-1 (verdict: candidate (b), fail-closed):
+                # registration of an EXPIRY / TERMINATION fact requires
+                # the contract row's confirmed end state -- status ENDED
+                # with an end_date that is set and not in the future.
+                # The check is state based, adds no write path, and
+                # applies to the two new kinds only.
+                contract_end = _as_date(contract["end_date"])
+                if contract["status"] != "ENDED" or contract_end is None \
+                        or contract_end > _today_jst():
+                    invalid("契約行の終了状態が確定していないため、満了・終止の締結事実は登録できません")
             tv_id = values.get("terms_version_id")
             if tv_id is not None:
                 tv = get(db, "contract_terms_versions", tv_id)
@@ -8009,6 +8026,20 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
     def _check_conclusion_duty(db, conclusion_event_id):
         event = get(db, "conclusion_events", conclusion_event_id)
         root_key = f"CONCL:{conclusion_event_id}"
+        if event["event_kind"] in CONCLUSION_END_EVENT_KINDS:
+            # D7-08 (B): EXPIRY / TERMINATION carry no conclusion-duty
+            # branch; out of scope on every reach path (never fall
+            # into CONCLUSION_INITIAL).
+            return {
+                "conclusion_event_id": conclusion_event_id,
+                "business_root_key": root_key,
+                "exists": True,
+                "issued": True,
+                "delivered": True,
+                "complete": True,
+                "reason": None,
+                "applicable": False,
+            }
         doc_type = ("CONCLUSION_CHANGE" if event["event_kind"] == "CHANGE"
                     else "CONCLUSION_INITIAL")
         rows = db.execute(
@@ -14549,6 +14580,28 @@ def register_g104_routes(app, connect, require_actor, audit, normalize_role=None
                             "conclusion_event_id": ce_id,
                             "event_kind": ce["event_kind"],
                         })
+
+                    if ce["event_kind"] in CONCLUSION_END_EVENT_KINDS \
+                            and contract is not None:
+                        # D7-08 (iii)-2: surface a divergence between
+                        # the event's fact date and the contract row's
+                        # end_date (the derivation supply source, C).
+                        # Fires only when both dates exist and differ;
+                        # no new persistence (scan-response gaps only).
+                        event_date = _event_fact_date(
+                            _ce_fact(ce), ce["fact_precision"])
+                        contract_end = _as_date(contract["end_date"])
+                        if event_date is not None and contract_end is not None \
+                                and event_date != contract_end:
+                            add_gap(cid, {
+                                "kind": "CONCLUSION_END_DATE_MISMATCH",
+                                "contract_id": cid,
+                                "conclusion_event_id": ce_id,
+                                "event_kind": ce["event_kind"],
+                                "event_fact_date": event_date.isoformat(),
+                                "contract_end_date": contract_end.isoformat(),
+                                "contract_status": contract["status"],
+                            })
 
                     if ce["event_kind"] == "INITIAL":
                         expl_res = _check_expl_compliant(db, cid, ce_id)
